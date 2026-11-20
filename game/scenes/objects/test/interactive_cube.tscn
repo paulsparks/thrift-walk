@@ -1,0 +1,23 @@
+[gd_scene format=3 uid="uid://44a6vdjmx5sp"]
+
+[ext_resource type="Script" path="res://scripts/lib/interactable/cube_test.gd" id="1_vnivd"]
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_vnivd"]
+albedo_color = Color(1, 0, 0, 1)
+
+[sub_resource type="BoxMesh" id="BoxMesh_i8p4n"]
+material = SubResource("StandardMaterial3D_vnivd")
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_dadqq"]
+
+[node name="InteractiveCube" type="StaticBody3D" unique_id=225710653]
+
+[node name="MeshInstance3D" type="MeshInstance3D" parent="." unique_id=536432552]
+mesh = SubResource("BoxMesh_i8p4n")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="." unique_id=790836755]
+shape = SubResource("BoxShape3D_dadqq")
+
+[node name="CubeTest" type="Node" parent="." unique_id=1098847712]
+script = ExtResource("1_vnivd")
+metadata/_custom_type_script = "uid://cg1f11smk35cc"

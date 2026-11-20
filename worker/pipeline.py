@@ -4,7 +4,7 @@ Stages:
   1. prepare_images          normalise uploads (HEIC, EXIF rotation) to JPEG
   2. reconstruct_point_cloud MASt3R: multi-view photos -> coloured 3D points
   3. build_mesh              Open3D: clean, surface-reconstruct, decimate
-  4. export_glb              trimesh: write a game/browser-ready .glb
+  4. export_textured_glb     bake dense colors onto the simplified game mesh
 
 Run it by hand to test without the queue:
 
@@ -19,10 +19,15 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
+
+from diagnostics import log_resources, stage, timed
 
 log = logging.getLogger("pipeline")
 
@@ -34,14 +39,17 @@ IMAGE_SIZE = 512  # MASt3R's native resolution
 MIN_CONFIDENCE = 1.5  # drop points MASt3R is unsure about
 # Triangle budget for the final model (roughly half as many vertices). Lower is
 # lighter for multiplayer; override per run with e.g. SCAN_TARGET_TRIANGLES=3000.
-TARGET_TRIANGLES = int(os.environ.get("SCAN_TARGET_TRIANGLES", "3000"))
+TARGET_TRIANGLES = int(os.environ.get("SCAN_TARGET_TRIANGLES", "6000"))
 # Smoothing passes before decimation. Photo scans are bumpy; smoothing flattens
 # that noise so the decimator can collapse flat areas into a few big triangles.
 # 0 turns it off; higher is flatter (and rounds sharp edges slightly more).
-SMOOTH_ITERATIONS = int(os.environ.get("SCAN_SMOOTHING", "40"))
+SMOOTH_ITERATIONS = int(os.environ.get("SCAN_SMOOTHING", "10"))
 POISSON_DEPTH = 7  # surface detail before decimation (8 = finer, slower, heavier)
 # Smoothing passes on the final low-poly mesh, to even out jagged vertices.
-SMOOTH_FINAL_ITERATIONS = int(os.environ.get("SCAN_VERTEX_SMOOTHING", "10"))
+SMOOTH_FINAL_ITERATIONS = int(os.environ.get("SCAN_VERTEX_SMOOTHING", "2"))
+POISSON_THREADS = int(os.environ.get("SCAN_POISSON_THREADS", "8"))
+if POISSON_THREADS < 1:
+    raise ValueError("SCAN_POISSON_THREADS must be positive")
 
 # Called with a 0-100 percentage as the pipeline advances.
 ProgressFn = Callable[[int], None]
@@ -51,11 +59,111 @@ def _ignore_progress(_percent: int) -> None:
     pass
 
 
+def reconstruction_subsample() -> int:
+    value = int(os.environ.get("SCAN_SUBSAMPLE", "8"))
+    if value not in (4, 8):
+        raise ValueError("SCAN_SUBSAMPLE must be 4 (dense) or 8 (default)")
+    return value
+
+
+@contextmanager
+def _alignment_progress(module, report: ProgressFn):
+    """Bridge upstream's tqdm counters without modifying the MASt3R checkout.
+
+    Workers run one reconstruction per process. Restore all hooks even when a
+    scan fails. Counts represent completed work, not estimated wall-clock time.
+    """
+    original_tqdm = module.tqdm
+    originals = {}
+    last = 10
+
+    def emit(percent):
+        nonlocal last
+        if percent > last:
+            last = percent
+            report(percent)
+
+    def wrap_stage(function, spans):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            ranges = iter(spans)
+
+            def progress_bar(*bar_args, **bar_kwargs):
+                bar = original_tqdm(*bar_args, **bar_kwargs)
+                span = next(ranges, None)
+                if span is None:
+                    return bar
+                start, end = span
+                emit(start)
+
+                class ProgressBar:
+                    completed = 0
+
+                    def __getattr__(self, name):
+                        return getattr(bar, name)
+
+                    def advance(self, count=1):
+                        self.completed += count
+                        if bar.total:
+                            emit(
+                                start
+                                + int(
+                                    (end - start) * min(self.completed / bar.total, 1)
+                                )
+                            )
+
+                    def __iter__(self):
+                        for item in bar:
+                            yield item
+                            self.advance()
+
+                    def update(self, count=1):
+                        result = bar.update(count)
+                        self.advance(count)
+                        return result
+
+                    def __enter__(self):
+                        bar.__enter__()
+                        return self
+
+                    def __exit__(self, *exc):
+                        return bar.__exit__(*exc)
+
+                return ProgressBar()
+
+            module.tqdm = progress_bar
+            try:
+                with stage(function.__name__, cuda=True):
+                    return function(*args, **kwargs)
+            finally:
+                module.tqdm = original_tqdm
+
+        return wrapped
+
+    # The pinned upstream uses one iterable per matching/preparation stage and
+    # two explicit counters for coarse/fine optimization (lora_depth is off).
+    stages = {
+        "forward_mast3r": [(10, 32)],
+        "prepare_canonical_data": [(32, 36)],
+        "sparse_scene_optimizer": [(36, 50), (50, 58)],
+    }
+    try:
+        for name, spans in stages.items():
+            originals[name] = getattr(module, name)
+            setattr(module, name, wrap_stage(originals[name], spans))
+        yield
+    finally:
+        module.tqdm = original_tqdm
+        for name, function in originals.items():
+            setattr(module, name, function)
+
+
 # --------------------------------------------------------------------------
 # 1. Input images
 # --------------------------------------------------------------------------
 
 
+@timed("prepare_images")
 def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
     """Convert uploads to upright RGB JPEGs MASt3R can read (handles HEIC)."""
     from PIL import Image, ImageOps
@@ -113,6 +221,7 @@ def get_device() -> str:
     return "cpu"
 
 
+@timed("load_model", cuda=True)
 def load_model(device: str):
     """Load the MASt3R weights once and keep them for later jobs."""
     global _model
@@ -123,13 +232,22 @@ def load_model(device: str):
         log.info(
             "Loading %s on %s (first run downloads the weights)...", MODEL_NAME, device
         )
-        _model = AsymmetricMASt3R.from_pretrained(MODEL_NAME).to(device)
+        _model = AsymmetricMASt3R.from_pretrained(
+            os.environ.get("SCAN_MODEL_PATH", MODEL_NAME)
+        ).to(device)
         _model.eval()
     return _model
 
 
+@timed("reconstruction", cuda=True)
 def reconstruct_point_cloud(
-    image_files: list[str], cache_dir: Path, device: str
+    image_files: list[str],
+    cache_dir: Path,
+    device: str,
+    report: ProgressFn = _ignore_progress,
+    *,
+    photo_views: list | None = None,
+    original_paths: Sequence[Path] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run MASt3R on the photos. Returns (points Nx3, colours Nx3 in 0..1).
 
@@ -137,35 +255,58 @@ def reconstruct_point_cloud(
     (get_reconstructed_scene + _convert_scene_output_to_glb). If a MASt3R
     update changes those APIs, that file is the reference to compare against.
     """
+    subsample = reconstruction_subsample()
     model = load_model(device)
 
     from dust3r.utils.device import to_numpy
     from dust3r.utils.image import load_images
-    from mast3r.cloud_opt.sparse_ga import sparse_global_alignment
+    from mast3r.cloud_opt import sparse_ga
     from mast3r.image_pairs import make_pairs
 
     images = load_images(image_files, size=IMAGE_SIZE, verbose=False)
-    # 3-10 photos: comparing every pair is affordable and gives the best result.
+    # Compare all pairs: uploads need not be ordered around the object.
     pairs = make_pairs(images, scene_graph="complete", prefilter=None, symmetrize=True)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    scene = sparse_global_alignment(
-        image_files,
-        pairs,
-        str(cache_dir),
-        model,
-        lr1=0.07,
-        niter1=500,
-        lr2=0.014,
-        niter2=200,
-        device=device,
-        opt_depth=True,
-        shared_intrinsics=False,
-        matching_conf_thr=5.0,
-    )
+    report(10)
+    with _alignment_progress(sparse_ga, report):
+        scene = sparse_ga.sparse_global_alignment(
+            image_files,
+            pairs,
+            str(cache_dir),
+            model,
+            subsample=subsample,
+            lr1=0.07,
+            niter1=500,
+            lr2=0.014,
+            niter2=200,
+            device=device,
+            opt_depth=True,
+            shared_intrinsics=False,
+            matching_conf_thr=5.0,
+        )
 
-    pts3d, _depthmaps, confs = to_numpy(scene.get_dense_pts3d(clean_depth=True))
+    with stage("dense_points", cuda=True):
+        pts3d, _depthmaps, confs = to_numpy(
+            scene.get_dense_pts3d(clean_depth=True, subsample=subsample)
+        )
     colours = to_numpy(scene.imgs)
+    if photo_views is not None:
+        from photo_texture import make_photo_views
+
+        photo_views.extend(
+            make_photo_views(
+                image_files,
+                original_paths or image_files,
+                colours,
+                to_numpy(scene.intrinsics),
+                to_numpy(scene.get_im_poses()),
+                _depthmaps,
+                confs,
+                IMAGE_SIZE,
+            )
+        )
+    report(59)
 
     points: list[np.ndarray] = []
     rgb: list[np.ndarray] = []
@@ -274,7 +415,11 @@ def _largest_flat_face_up(vertices: np.ndarray) -> np.ndarray | None:
     return normal if vertices.mean(axis=0) @ normal + d >= 0 else -normal
 
 
-def _stand_on_bottom(vertices: np.ndarray, support: np.ndarray | None) -> np.ndarray:
+def _stand_on_bottom(
+    vertices: np.ndarray,
+    support: np.ndarray | None,
+    companion: np.ndarray | None = None,
+) -> np.ndarray:
     """Turn the item so its bottom faces down, rest it on y=0, centre it in x/z.
 
     glTF is Y-up. The bottom is the table the item stood on if we found one,
@@ -288,11 +433,16 @@ def _stand_on_bottom(vertices: np.ndarray, support: np.ndarray | None) -> np.nda
         up = _largest_flat_face_up(vertices)
 
     if up is not None:
-        vertices = vertices @ _rotation_between(up, np.array([0.0, 1.0, 0.0])).T
+        rotation = _rotation_between(up, np.array([0.0, 1.0, 0.0])).T
+        vertices = vertices @ rotation
+        if companion is not None:
+            companion[:] = companion @ rotation
         low, high = vertices.min(axis=0), vertices.max(axis=0)
         shift = np.array([(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2])
     else:
         shift = vertices.mean(axis=0)  # nothing flat to rest on: just centre it
+    if companion is not None:
+        companion -= shift
     return vertices - shift
 
 
@@ -300,13 +450,14 @@ def _close_holes(
     vertices: np.ndarray,
     triangles: np.ndarray,
     colours: np.ndarray,
-    max_fraction: float = 0.5,
+    max_fraction: float = 0.05,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Patch holes and drop unused vertices.
 
     Each hole gets a fan of triangles around a new point at its centre, coloured
-    like the hole's rim. Holes bigger than max_fraction of the model's size are
-    left alone, because a guess that large would be a made-up lump.
+    like the hole's rim. Small holes are repaired directly. Medium holes are
+    repaired only when their rim wraps around a corner (is nonplanar); flat
+    openings and holes larger than 20% of the model diagonal are left alone.
     """
     vertices = np.asarray(vertices, dtype=np.float64)
     triangles = np.asarray(triangles, dtype=np.int64)
@@ -348,8 +499,19 @@ def _close_holes(
         next_index = n
         for hole in holes.values():
             ids = np.unique(np.array(hole).ravel())
-            if np.linalg.norm(np.ptp(vertices[ids], axis=0)) > max_fraction * size:
+            # Only a simple closed boundary can safely receive a triangle fan.
+            endpoints, counts = np.unique(np.asarray(hole).ravel(), return_counts=True)
+            if len(endpoints) < 3 or np.any(counts != 2):
                 continue
+            rim_points = vertices[ids]
+            extent = np.linalg.norm(np.ptp(rim_points, axis=0))
+            if extent > max_fraction * size:
+                singular = np.linalg.svd(
+                    rim_points - rim_points.mean(axis=0), compute_uv=False
+                )
+                corner = singular[-1] > 0.1 * singular[0]
+                if extent > 0.2 * size or not corner:
+                    continue
             new_vertices.append(vertices[ids].mean(axis=0))
             new_colours.append(colours[ids].mean(axis=0))
             # Reversed edge direction keeps the new triangles facing the same way.
@@ -404,8 +566,15 @@ def _smooth_vertices(
     return smoothed
 
 
+@timed("build_mesh")
 def build_mesh(
-    points: np.ndarray, colours: np.ndarray, report: ProgressFn = _ignore_progress
+    points: np.ndarray,
+    colours: np.ndarray,
+    report: ProgressFn = _ignore_progress,
+    *,
+    dense: dict | None = None,
+    photo_views=None,
+    device="cpu",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Returns (vertices Nx3, triangles Mx3, vertex colours Nx3 in 0..1)."""
     import open3d as o3d
@@ -440,8 +609,10 @@ def build_mesh(
 
     log.info("Cleaning %d points (voxel %.5f)...", len(pcd.points), voxel)
     pcd = pcd.voxel_down_sample(voxel)
+    report(61)
     # Stray dots floating in the air.
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+    report(62)
     # Keep the largest connected blob; drops detached background fragments.
     labels = np.asarray(pcd.cluster_dbscan(eps=voxel * 4, min_points=20))
     if labels.size and labels.max() >= 0:
@@ -468,12 +639,14 @@ def build_mesh(
     report(72)
 
     log.info("Poisson surface reconstruction...")
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        pcd, depth=POISSON_DEPTH
-    )
-    # Poisson closes every gap by inference, which is what gives a fully covered
-    # model. Only drop the sparsest 0.5% (stray bubbles), anything that bulges
-    # outside the photographed region, and loose fragments.
+    with stage("poisson"):
+        mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+            pcd, depth=POISSON_DEPTH, n_threads=POISSON_THREADS
+        )
+    report(77)
+    # First trim sparse bubbles, out-of-bounds geometry and loose fragments.
+    # Camera depth checks below also remove some gaps Poisson invented surfaces
+    # across; a scan need not be watertight when its photos show openings.
     densities = np.asarray(densities)
     mesh.remove_vertices_by_mask(densities < np.quantile(densities, 0.005))
     seen = np.asarray(pcd.points)
@@ -492,9 +665,28 @@ def build_mesh(
     log.info("Mesh is %s", "watertight" if mesh.is_watertight() else "not fully closed")
     report(80)
 
+    # Depth carving is experimental: imperfect depths can perforate real surfaces.
+    if photo_views and os.environ.get("SCAN_DEPTH_CARVING", "0") == "1":
+        from photo_texture import free_space_mask
+
+        centroids = np.asarray(mesh.vertices)[np.asarray(mesh.triangles)].mean(axis=1)
+        mesh.remove_triangles_by_mask(free_space_mask(centroids, photo_views, device))
+        mesh.remove_unreferenced_vertices()
+        if not len(mesh.triangles):
+            raise RuntimeError("Camera depths disagree with the reconstructed surface")
+
+    # Preserve surface colors before smoothing/decimation averages them away.
+    if dense is not None:
+        dense.update(
+            vertices=np.asarray(mesh.vertices).copy(),
+            triangles=np.asarray(mesh.triangles).copy(),
+            colours=np.asarray(mesh.vertex_colors).copy(),
+        )
+
     if SMOOTH_ITERATIONS > 0:
         log.info("Smoothing surfaces (%d passes)...", SMOOTH_ITERATIONS)
         mesh = mesh.filter_smooth_taubin(number_of_iterations=SMOOTH_ITERATIONS)
+    report(82)
 
     if len(mesh.triangles) > TARGET_TRIANGLES:
         log.info(
@@ -517,8 +709,13 @@ def build_mesh(
         vertices, triangles, vertex_colours
     )
     vertices = _smooth_vertices(vertices, triangles, SMOOTH_FINAL_ITERATIONS)
+    if dense is not None:
+        # Camera poses refer to reconstruction space, before game orientation.
+        dense["projection_vertices"] = vertices.copy()
     # Bottom down, resting on y=0, centred in x/z.
-    vertices = _stand_on_bottom(np.asarray(vertices), support)
+    vertices = _stand_on_bottom(
+        np.asarray(vertices), support, dense["vertices"] if dense is not None else None
+    )
     report(85)
     return vertices, triangles, vertex_colours
 
@@ -528,26 +725,32 @@ def build_mesh(
 # --------------------------------------------------------------------------
 
 
-def export_glb(
-    vertices: np.ndarray, triangles: np.ndarray, colours: np.ndarray, out_path: Path
-) -> None:
-    """Write a .glb with vertex colours (trimesh keeps colours reliably)."""
-    import trimesh
+def build_textured_model(
+    points,
+    colours,
+    output,
+    work,
+    report=_ignore_progress,
+    *,
+    photo_views=None,
+    device="cpu",
+):
+    from texture import export_textured_glb
 
-    mesh = trimesh.Trimesh(
-        vertices=vertices,
-        faces=triangles,
-        vertex_colors=(np.clip(colours, 0.0, 1.0) * 255).astype(np.uint8),
-        process=False,
+    dense = {}
+    vertices, triangles, _ = build_mesh(
+        points, colours, report, dense=dense, photo_views=photo_views, device=device
     )
-    # Computing normals makes trimesh write them, so a low-poly model shades
-    # smoothly in the game instead of looking faceted.
-    _ = mesh.vertex_normals
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Write to a temp name first so nothing ever sees a half-written model.
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
-    mesh.export(tmp_path, file_type="glb")
-    os.replace(tmp_path, out_path)
+    export_textured_glb(
+        vertices,
+        triangles,
+        dense,
+        output,
+        work,
+        report=report,
+        photo_views=photo_views,
+        device=device,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -555,23 +758,49 @@ def export_glb(
 # --------------------------------------------------------------------------
 
 
+@timed("pipeline")
 def run_pipeline(
     image_paths: Sequence[Path],
     output_glb: Path,
     report: ProgressFn = _ignore_progress,
 ) -> None:
     """Photos in, .glb out. Raises on failure with a message fit for users."""
+    if not 3 <= len(image_paths) <= 20:
+        raise ValueError("A scan requires 3 to 20 photos")
+    log_resources()
+    log.info(
+        "Scan settings: subsample=%d triangles=%d smoothing=%d final_smoothing=%d poisson_threads=%d",
+        reconstruction_subsample(),
+        TARGET_TRIANGLES,
+        SMOOTH_ITERATIONS,
+        SMOOTH_FINAL_ITERATIONS,
+        POISSON_THREADS,
+    )
     work_dir = output_glb.parent / "work"
     try:
         report(3)
         files = prepare_images(image_paths, work_dir / "images")
         report(8)
+        device = get_device()
+        photo_views = []
         points, colours = reconstruct_point_cloud(
-            files, work_dir / "mast3r-cache", get_device()
+            files,
+            work_dir / "mast3r-cache",
+            device,
+            report,
+            photo_views=photo_views,
+            original_paths=image_paths,
         )
         report(60)
-        vertices, triangles, vertex_colours = build_mesh(points, colours, report)
-        export_glb(vertices, triangles, vertex_colours, output_glb)
+        build_textured_model(
+            points,
+            colours,
+            output_glb,
+            work_dir,
+            report,
+            photo_views=photo_views,
+            device=device,
+        )
         report(95)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -603,7 +832,8 @@ def main() -> None:
 
     if args.demo_sphere:
         points, colours = _synthetic_sphere()
-        export_glb(*build_mesh(points, colours), args.output)
+        with tempfile.TemporaryDirectory() as tmp:
+            build_textured_model(points, colours, args.output, Path(tmp))
     elif args.images:
         run_pipeline(args.images, args.output, report=lambda p: log.info("%d%%", p))
     else:

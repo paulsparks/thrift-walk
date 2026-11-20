@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import Image from "next/image";
 
 import {
     isScanActive,
@@ -31,6 +32,7 @@ const STATUS_DISPLAY: Record<ScanStatus, { label: string; bar: string }> = {
     Pending: { label: "Waiting in queue", bar: "progress-info" },
     Processing: { label: "Building 3D model", bar: "progress-secondary" },
     Completed: { label: "Ready", bar: "progress-success" },
+    Cancelled: { label: "Canceled", bar: "progress-warning" },
     Failed: { label: "Scan failed", bar: "progress-error" },
 };
 
@@ -57,7 +59,11 @@ export function ScanList() {
     });
 
     function confirmDelete(scan: ScanSummary) {
-        if (window.confirm(`Permanently delete "${scan.name}"?`)) {
+        if (
+            window.confirm(
+                `${isScanActive(scan.status) ? "Cancel and permanently delete" : "Permanently delete"} "${scan.name}"?`,
+            )
+        ) {
             remove.mutate(scan.id);
         }
     }
@@ -108,19 +114,30 @@ export function ScanList() {
                                 className="card card-border flex-row items-center gap-5 border-base-content bg-base-100 p-5"
                             >
                                 <div className="grid size-16 shrink-0 place-items-center rounded-lg border-2 border-base-content bg-base-200">
-                                    <svg
-                                        className="size-8"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        strokeWidth={2}
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        aria-hidden="true"
-                                    >
-                                        <title>3D model</title>
-                                        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5" />
-                                    </svg>
+                                    {scan.status === "Completed" ? (
+                                        <Image
+                                            unoptimized
+                                            src={`/api/scan/${scan.id}/model?preview=1`}
+                                            alt={scan.name}
+                                            width={64}
+                                            height={64}
+                                            className="object-contain"
+                                        />
+                                    ) : (
+                                        <svg
+                                            className="size-8"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            stroke="currentColor"
+                                            strokeWidth={2}
+                                            strokeLinecap="round"
+                                            strokeLinejoin="round"
+                                            aria-hidden="true"
+                                        >
+                                            <title>3D model</title>
+                                            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5" />
+                                        </svg>
+                                    )}
                                 </div>
                                 <div className="min-w-0 flex-1">
                                     <h3 className="truncate font-display text-lg font-extrabold">
@@ -133,7 +150,12 @@ export function ScanList() {
                                         aria-label={`${scan.name} scan progress`}
                                     />
                                     <div className="mt-1 flex justify-between text-xs font-semibold tracking-wide uppercase opacity-70">
-                                        <span>{display.label}</span>
+                                        <span>
+                                            {scan.status === "Processing" &&
+                                            scan.progress <= 1
+                                                ? "Waiting for scanner to start"
+                                                : display.label}
+                                        </span>
                                         <span>{scan.progress}%</span>
                                     </div>
                                     {scan.status === "Failed" && scan.error && (
@@ -151,17 +173,15 @@ export function ScanList() {
                                         Download .glb
                                     </a>
                                 )}
-                                {!isScanActive(scan.status) && (
-                                    <button
-                                        type="button"
-                                        className="btn btn-ghost btn-square btn-sm"
-                                        aria-label={`Delete ${scan.name}`}
-                                        disabled={remove.isPending}
-                                        onClick={() => confirmDelete(scan)}
-                                    >
-                                        ✕
-                                    </button>
-                                )}
+                                <button
+                                    type="button"
+                                    className="btn btn-ghost btn-square btn-sm"
+                                    aria-label={`${isScanActive(scan.status) ? "Cancel and delete" : "Delete"} ${scan.name}`}
+                                    disabled={remove.isPending}
+                                    onClick={() => confirmDelete(scan)}
+                                >
+                                    ✕
+                                </button>
                             </li>
                         );
                     })}

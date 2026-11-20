@@ -5,9 +5,8 @@
 
 /** Hard limits enforced by POST /api/scan. */
 export const SCAN_MIN_PHOTOS = 3;
-export const SCAN_MAX_PHOTOS = 50;
-// 10 photos at this size is exactly the 100 MB proxyClientMaxBodySize in
-// next.config.ts, so a maximum upload is never silently truncated.
+export const SCAN_MAX_PHOTOS = 20;
+// Keep proxyClientMaxBodySize above 200 MiB plus multipart overhead.
 export const SCAN_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export const SCAN_MAX_NAME_LENGTH = 80;
 
@@ -16,7 +15,7 @@ export const SCAN_MAX_NAME_LENGTH = 80;
  * Photos are deleted once a scan finishes, so only active scans hold much disk.
  */
 export const SCAN_MAX_ACTIVE_PER_USER = 2; // waiting or being processed
-export const SCAN_MAX_QUEUED_TOTAL = 20; // across all users (one worker)
+export const SCAN_MAX_QUEUED_TOTAL = 20; // across all users
 export const SCAN_MAX_STORED_PER_USER = 20; // scans a user can keep
 
 /** What the UI recommends for good results (not enforced). */
@@ -28,7 +27,12 @@ export const SCAN_QUEUE = "scan:jobs";
 /** TanStack Query key for the signed-in user's scan list. */
 export const SCANS_QUERY_KEY = ["scans"] as const;
 
-export type ScanStatus = "Pending" | "Processing" | "Completed" | "Failed";
+export type ScanStatus =
+    | "Pending"
+    | "Processing"
+    | "Completed"
+    | "Failed"
+    | "Cancelled";
 
 /** Shape returned by GET /api/scan (dates are ISO strings after JSON). */
 export interface ScanSummary {

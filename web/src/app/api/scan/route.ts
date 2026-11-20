@@ -14,6 +14,7 @@ import {
     SCAN_QUEUE,
     type ScanStatus,
 } from "@/lib/scan-config";
+import { expireScans } from "@/lib/scan-lifecycle";
 import { resolveScanPath } from "@/lib/scan-storage";
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -84,6 +85,7 @@ export async function GET(req: NextRequest) {
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return error("Unauthorized", 401);
 
+    await expireScans(session.user.id);
     const scans = await db.scanJob.findMany({
         where: { ownerId: session.user.id },
         orderBy: { createdAt: "desc" },
@@ -108,8 +110,11 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return error("Unauthorized", 401);
+    if (process.env.SCAN_BACKEND === "disabled")
+        return error("Scan uploads are disabled on this server.", 503);
     const ownerId = session.user.id;
 
+    await expireScans(ownerId);
     const rejected = await admissionError(ownerId);
     if (rejected) return rejected;
 
@@ -187,11 +192,21 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        await db.scanJob.update({
-            where: { id: job.id },
+        const attached = await db.scanJob.updateMany({
+            where: { id: job.id, status: "Pending" },
             data: { imagePaths },
         });
-        await redis.lpush(SCAN_QUEUE, JSON.stringify({ jobId: job.id }));
+        if (!attached.count) {
+            await rm(resolveScanPath(job.id), { recursive: true, force: true });
+            return error(
+                "This scan was canceled or deleted during upload.",
+                409,
+            );
+        }
+        // Runpod's CPU dispatcher reads durable Pending rows directly.
+        if (process.env.SCAN_BACKEND !== "runpod") {
+            await redis.lpush(SCAN_QUEUE, JSON.stringify({ jobId: job.id }));
+        }
     } catch (err) {
         console.error("Scan upload failed", err);
         // Don't leave a job that will never be picked up.

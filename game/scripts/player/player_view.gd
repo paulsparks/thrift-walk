@@ -44,11 +44,14 @@ func get_pitch() -> float:
 	return _pitch
 
 
-func update_head_bob(delta: float, velocity: Vector3, grounded: bool) -> void:
+func update_head_bob(
+	delta: float, velocity: Vector3, grounded: bool, crouched: bool = false
+) -> void:
 	var is_walking := Vector2(velocity.x, velocity.z).length() > 0.01 and grounded
 	_bob_time += delta * velocity.length() * float(grounded)
 	_bob_weight = lerpf(_bob_weight, 1.0 if is_walking else 0.0, 1.0 - exp(-BOB_FADE_SPEED * delta))
-	_camera.position = _headbob(_bob_time) * _bob_weight + Vector3(0.0, 1.0, 0.0)
+	var eye_height := 0.2 if crouched else 1.0
+	_camera.position = _headbob(_bob_time) * _bob_weight + Vector3(0.0, eye_height, 0.0)
 
 
 func get_raycast(world: World3D, viewport: Viewport) -> Dictionary:

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
+import signal
 import os
 import re
 import shutil
@@ -31,10 +33,12 @@ import psycopg
 import redis
 
 from pipeline import run_pipeline
+from preview import generate_preview
 
 # Must match SCAN_QUEUE in web/src/lib/scan-config.ts
 QUEUE = "scan:jobs"
 POP_TIMEOUT_SECONDS = 5
+EXECUTION_TIMEOUT_SECONDS = 300
 JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 # Failed scans are removed after this many days (0 keeps them until the user
@@ -86,20 +90,22 @@ def claim(conn: psycopg.Connection, job_id: str) -> list[str] | None:
 
 def set_progress(conn: psycopg.Connection, job_id: str, percent: int) -> None:
     conn.execute(
-        'UPDATE scan_job SET progress = %s, "updatedAt" = now() WHERE id = %s',
+        '''UPDATE scan_job SET progress = %s, "updatedAt" = now() WHERE id = %s AND status = 'Processing' ''',
         (percent, job_id),
     )
 
 
-def complete(conn: psycopg.Connection, job_id: str, glb_path: str) -> None:
-    conn.execute(
+def complete(conn: psycopg.Connection, job_id: str, glb_path: str) -> bool:
+    result = conn.execute(
         """
         UPDATE scan_job
         SET status = 'Completed', progress = 100, "glbPath" = %s, "updatedAt" = now()
-        WHERE id = %s
+        WHERE id = %s AND status = 'Processing'
         """,
         (glb_path, job_id),
     )
+
+    return result.rowcount == 1
 
 
 def fail(conn: psycopg.Connection, job_id: str, message: str) -> None:
@@ -107,7 +113,7 @@ def fail(conn: psycopg.Connection, job_id: str, message: str) -> None:
         """
         UPDATE scan_job
         SET status = 'Failed', error = %s, "updatedAt" = now()
-        WHERE id = %s
+        WHERE id = %s AND status = 'Processing'
         """,
         (message[:500], job_id),
     )
@@ -207,6 +213,61 @@ def recover(conn: psycopg.Connection, queue: redis.Redis) -> None:
 # --- Running one job --------------------------------------------------------
 
 
+class ScanCancelled(Exception):
+    pass
+
+
+def reconstruct(photos, model, channel):
+    """Separate process so cancellation also stops a stalled native/GPU call."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    os.setsid()
+    try:
+        run_pipeline(photos, model, report=lambda p: channel.send(("progress", p)))
+        generate_preview(model)
+        channel.send(("done", None))
+    except Exception as exc:
+        channel.send(("error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        channel.close()
+
+
+def run_supervised(conn, job_id, photos, model):
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    child = context.Process(target=reconstruct, args=(photos, model, sender))
+    child.start()
+    sender.close()
+    started = time.monotonic()
+    try:
+        while True:
+            row = conn.execute("SELECT status FROM scan_job WHERE id=%s", (job_id,)).fetchone()
+            if not row or row[0] != "Processing":
+                raise ScanCancelled()
+            if time.monotonic() - started > EXECUTION_TIMEOUT_SECONDS:
+                raise TimeoutError("Scan exceeded the 5-minute processing limit")
+            if receiver.poll(1):
+                try:
+                    kind, value = receiver.recv()
+                except EOFError:
+                    raise RuntimeError("Scan process exited without a result") from None
+                if kind == "done":
+                    return
+                if kind == "error":
+                    raise RuntimeError(value)
+                set_progress(conn, job_id, value)
+            elif not child.is_alive():
+                raise RuntimeError(f"Scan process exited ({child.exitcode})")
+    finally:
+        # Kill the process group too: Blender can otherwise outlive its parent.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            if child.is_alive():
+                child.kill()  # canceled before the child called setsid()
+        child.join()
+        receiver.close()
+
+
 def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
     image_paths = claim(conn, job_id)
     if image_paths is None:
@@ -223,14 +284,14 @@ def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
         if not all(p.is_relative_to(storage_root) for p in photos):
             raise ValueError("A photo path points outside the storage folder")
 
-        run_pipeline(
-            photos,
-            storage_root / job_id / "model.glb",
-            report=lambda percent: set_progress(conn, job_id, percent),
-        )
-        complete(conn, job_id, f"{job_id}/model.glb")
+        run_supervised(conn, job_id, photos, storage_root / job_id / "model.glb")
+        if not complete(conn, job_id, f"{job_id}/model.glb"):
+            raise ScanCancelled()
         discard_photos(conn, storage_root, job_id, image_paths)
         log.info("Finished %s in %.0fs", job_id, time.monotonic() - started)
+    except ScanCancelled:
+        remove_job_folders(storage_root, [job_id])
+        log.info("Stopped canceled or deleted scan %s", job_id)
     except psycopg.OperationalError:
         raise  # database went away: let the outer loop reconnect and recover
     except Exception as exc:  # noqa: BLE001 - any failure should fail the job, not the worker
@@ -253,7 +314,13 @@ def main() -> None:
     )
     storage_root = Path(require_env("SCAN_STORAGE_DIR")).resolve()
     database_url = postgres_url(require_env("DATABASE_URL"))
-    queue = redis.Redis.from_url(require_env("REDIS_URL"), decode_responses=True)
+    queue = redis.Redis.from_url(
+        require_env("REDIS_URL"),
+        decode_responses=True,
+        # BRPOP needs time to return an empty result before the socket expires.
+        socket_timeout=POP_TIMEOUT_SECONDS + 5,
+        socket_connect_timeout=5,
+    )
 
     log.info("Worker started; storage at %s", storage_root)
     try:
@@ -275,7 +342,11 @@ def main() -> None:
                             log.warning("Ignoring malformed queue item: %r", item[1])
                             continue
                         process(conn, storage_root, job_id)
-            except (psycopg.OperationalError, redis.ConnectionError) as exc:
+            except (
+                psycopg.OperationalError,
+                redis.ConnectionError,
+                redis.TimeoutError,
+            ) as exc:
                 log.warning("Lost a connection (%s); retrying in 3s", exc)
                 time.sleep(3)
     except KeyboardInterrupt:

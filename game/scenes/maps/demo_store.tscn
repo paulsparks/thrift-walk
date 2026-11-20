@@ -5,6 +5,7 @@
 [ext_resource type="Texture2D" uid="uid://1btvyl6spmwd" path="res://resources/textures/skybox-night.png" id="2_skybox"]
 [ext_resource type="PackedScene" uid="uid://3au548inor5b" path="res://resources/models/city/city.fbx" id="3_iq8gy"]
 [ext_resource type="Texture2D" uid="uid://c2jxch7yhm4li" path="res://resources/textures/ground.JPG" id="4_1fv73"]
+[ext_resource type="PackedScene" uid="uid://dvehgo1b5bcpc" path="res://scenes/objects/store/lobby_table.tscn" id="7_0lquw"]
 [ext_resource type="PackedScene" uid="uid://2pumg07aiwbl" path="res://resources/models/barricade/Concrete+Barricade.fbx" id="8_lrkhj"]
 
 [sub_resource type="BoxShape3D" id="BoxShape3D_lrkhj"]
@@ -263,8 +264,5 @@ shape = SubResource("DisplayShape")
 material_override = SubResource("DisplayMaterial")
 mesh = SubResource("DisplayMesh")
 
-[node name="Label" type="Label3D" parent="SharedDisplayWall" unique_id=798094817]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.7, 0.06)
-pixel_size = 0.004
-text = "COMMUNITY FINDS • SHARED DISPLAY"
-font_size = 48
+[node name="LobbyTable" parent="." unique_id=1523846494 instance=ExtResource("7_0lquw")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 2.4)

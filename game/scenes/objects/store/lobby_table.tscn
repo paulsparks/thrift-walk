@@ -1,0 +1,65 @@
+[gd_scene format=3 uid="uid://dvehgo1b5bcpc"]
+
+[sub_resource type="StandardMaterial3D" id="TableWood"]
+albedo_color = Color(0.35, 0.19, 0.09, 1)
+roughness = 0.75
+
+[sub_resource type="BoxMesh" id="TableTopMesh"]
+size = Vector3(3.6, 0.12, 1.4)
+
+[sub_resource type="BoxShape3D" id="TableTopShape"]
+size = Vector3(3.6, 0.12, 1.4)
+
+[sub_resource type="BoxMesh" id="TableLegMesh"]
+size = Vector3(0.12, 0.78, 0.12)
+
+[sub_resource type="BoxShape3D" id="TableLegShape"]
+size = Vector3(0.12, 0.78, 0.12)
+
+[node name="LobbyTable" type="StaticBody3D" unique_id=1523846494 groups=["display_surface"]]
+metadata/surface_id = "lobby-table"
+
+[node name="Top" type="MeshInstance3D" parent="." unique_id=1044983493]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.84, 0)
+material_override = SubResource("TableWood")
+mesh = SubResource("TableTopMesh")
+
+[node name="TopCollision" type="CollisionShape3D" parent="." unique_id=893140472]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.84, 0)
+shape = SubResource("TableTopShape")
+
+[node name="FrontLeft" type="MeshInstance3D" parent="." unique_id=35798853]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.6, 0.39, 0.5)
+material_override = SubResource("TableWood")
+mesh = SubResource("TableLegMesh")
+
+[node name="FrontLeftCollision" type="CollisionShape3D" parent="." unique_id=478226752]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.6, 0.39, 0.5)
+shape = SubResource("TableLegShape")
+
+[node name="FrontRight" type="MeshInstance3D" parent="." unique_id=789697630]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.6, 0.39, 0.5)
+material_override = SubResource("TableWood")
+mesh = SubResource("TableLegMesh")
+
+[node name="FrontRightCollision" type="CollisionShape3D" parent="." unique_id=1681702269]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.6, 0.39, 0.5)
+shape = SubResource("TableLegShape")
+
+[node name="BackLeft" type="MeshInstance3D" parent="." unique_id=258016186]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.6, 0.39, -0.5)
+material_override = SubResource("TableWood")
+mesh = SubResource("TableLegMesh")
+
+[node name="BackLeftCollision" type="CollisionShape3D" parent="." unique_id=802748099]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.6, 0.39, -0.5)
+shape = SubResource("TableLegShape")
+
+[node name="BackRight" type="MeshInstance3D" parent="." unique_id=576889076]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.6, 0.39, -0.5)
+material_override = SubResource("TableWood")
+mesh = SubResource("TableLegMesh")
+
+[node name="BackRightCollision" type="CollisionShape3D" parent="." unique_id=352999194]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.6, 0.39, -0.5)
+shape = SubResource("TableLegShape")

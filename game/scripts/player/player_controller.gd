@@ -1,8 +1,8 @@
 class_name PlayerController
 extends CharacterBody3D
 
-## Movement is simulated only by the multiplayer server. The owning client
-## submits intent, then every client receives the server's resulting state.
+## The server owns movement and collision. The owning client predicts its input
+## and reconciles against snapshots; other clients interpolate the server state.
 const RECONCILIATION_SPEED := 14.0
 const HARD_SNAP_DISTANCE := 1.5
 
@@ -17,17 +17,19 @@ var _nameplate: Label3D
 var _move_input := Vector2.ZERO
 var _wants_jump := false
 var _wants_sprint := false
+var _wants_crouch := false
 var _look_yaw := 0.0
 var _look_pitch := 0.0
 var _last_received_input_sequence := -1
 var _last_input_ms := 0
 
-# State received from the server. Clients interpolate it but never simulate it.
+# Remote clients interpolate this state; the owner rewinds and replays input.
 var _server_position := Vector3.ZERO
 var _server_velocity := Vector3.ZERO
 var _server_yaw := 0.0
 var _server_pitch := 0.0
 var _server_on_floor := false
+var _server_crouched := false
 var _has_server_state := false
 var _has_unreconciled_server_state := false
 
@@ -112,6 +114,7 @@ func _physics_process(delta: float) -> void:
 					"yaw": rotation.y,
 					"pitch": camera.rotation.x,
 					"on_floor": is_on_floor(),
+					"crouched": _movement.crouched,
 					"sequence": _last_received_input_sequence,
 				}
 			)
@@ -134,6 +137,7 @@ func _submit_and_predict_local_input(delta: float) -> void:
 	)
 	input_frame.jump = InputMode.controls_active() and Input.is_action_just_pressed("jump")
 	input_frame.sprint = InputMode.controls_active() and Input.is_action_pressed("sprint")
+	input_frame.crouch = InputMode.controls_active() and Input.is_action_pressed("crouch")
 	input_frame.yaw = _view.get_yaw()
 	input_frame.pitch = _view.get_pitch()
 	input_frame.delta = delta
@@ -146,7 +150,8 @@ func _submit_and_predict_local_input(delta: float) -> void:
 		input_frame.jump,
 		input_frame.sprint,
 		input_frame.yaw,
-		input_frame.pitch
+		input_frame.pitch,
+		input_frame.crouch
 	)
 	_simulate_input(delta, input_frame)
 	_reconcile_prediction(delta)
@@ -159,7 +164,8 @@ func _submit_input(
 	jump_pressed: bool,
 	sprint_pressed: bool,
 	yaw: float,
-	pitch: float
+	pitch: float,
+	crouch_pressed: bool
 ) -> void:
 	if not multiplayer.is_server():
 		return
@@ -179,6 +185,7 @@ func _submit_input(
 	_move_input = input_dir.limit_length(1.0)
 	_wants_jump = _wants_jump or jump_pressed
 	_wants_sprint = sprint_pressed
+	_wants_crouch = crouch_pressed
 	_look_yaw = wrapf(yaw, -PI, PI)
 	_look_pitch = clamp(pitch, deg_to_rad(-90.0), deg_to_rad(90.0))
 
@@ -188,10 +195,12 @@ func _simulate_server(delta: float) -> void:
 		_move_input = Vector2.ZERO
 		_wants_jump = false
 		_wants_sprint = false
+		_wants_crouch = false
 	var input_frame := PlayerInputFrame.new()
 	input_frame.move = _move_input
 	input_frame.jump = _wants_jump
 	input_frame.sprint = _wants_sprint
+	input_frame.crouch = _wants_crouch
 	input_frame.yaw = _look_yaw
 	input_frame.pitch = _look_pitch
 	_simulate_input(delta, input_frame)
@@ -209,13 +218,15 @@ func _sync_state(
 	server_yaw: float,
 	server_pitch: float,
 	server_on_floor: bool,
-	acknowledged_input_sequence: int
+	acknowledged_input_sequence: int,
+	server_crouched: bool
 ) -> void:
 	_server_position = server_position
 	_server_velocity = server_velocity
 	_server_yaw = server_yaw
 	_server_pitch = server_pitch
 	_server_on_floor = server_on_floor
+	_server_crouched = server_crouched
 	_last_received_input_sequence = acknowledged_input_sequence
 	_has_server_state = true
 	_has_unreconciled_server_state = true
@@ -227,6 +238,7 @@ func _apply_remote_server_state(delta: float) -> void:
 	var weight := 1.0 - exp(-20.0 * delta)
 	global_position = global_position.lerp(_server_position, weight)
 	velocity = _server_velocity
+	_movement.set_crouched(_server_crouched)
 	rotation.y = lerp_angle(rotation.y, _server_yaw, weight)
 	camera.rotation.x = lerp(camera.rotation.x, _server_pitch, weight)
 	_view.set_server_look(_server_yaw, camera.rotation.x)
@@ -247,8 +259,10 @@ func _reconcile_prediction(delta: float) -> void:
 	# reusing the current frame time, which is especially important for jumping.
 	var predicted_position := global_position
 	var predicted_velocity := velocity
+	var predicted_crouched := _movement.crouched
 	global_position = _server_position
 	velocity = _server_velocity
+	_movement.set_crouched(_server_crouched)
 	rotation.y = _server_yaw
 	_view.set_server_look(_server_yaw, _server_pitch)
 	for input_frame in _pending_inputs:
@@ -260,7 +274,7 @@ func _reconcile_prediction(delta: float) -> void:
 	var replayed_position := global_position
 	var replayed_velocity := velocity
 	var error_distance := predicted_position.distance_to(replayed_position)
-	if error_distance > HARD_SNAP_DISTANCE:
+	if error_distance > HARD_SNAP_DISTANCE or predicted_crouched != _movement.crouched:
 		return
 
 	# Small corrections are blended instead of snapping the camera every server
@@ -271,8 +285,14 @@ func _reconcile_prediction(delta: float) -> void:
 
 
 func _update_head_bob(delta: float) -> void:
-	var grounded := is_on_floor() if _is_local_controller() else _server_on_floor
-	_view.update_head_bob(delta, velocity, grounded)
+	var grounded := (
+		is_on_floor() if multiplayer.is_server() or _is_local_controller() else _server_on_floor
+	)
+	_view.update_head_bob(delta, velocity, grounded, _movement.crouched)
+	# Match the remaining 1.4-unit collider while keeping the feet at y=-1.2.
+	playermodel.scale.y = 1.4 / 2.2 if _movement.crouched else 1.0
+	playermodel.position.y = -0.5 if _movement.crouched else -0.1
+	_nameplate.position.y = 0.85 if _movement.crouched else 1.65
 
 
 func _input(event: InputEvent) -> void:
