@@ -1,3 +1,4 @@
+import { getSessionCookie } from "better-auth/cookies";
 import { type NextRequest, NextResponse } from "next/server";
 
 import { currentSession } from "@/lib/approval";
@@ -26,6 +27,40 @@ function isPublic(pathname: string) {
     );
 }
 
+// Static files of the game export (index.wasm, index.pck, index.js, the audio
+// worklets, icons). The page itself (/game/, /game/index.html) is not an asset.
+function isGameAsset(pathname: string) {
+    return /^\/game\/[^/]+\.(wasm|pck|js|png)$/.test(pathname);
+}
+
+// The game page loads ~8 static assets (wasm, pck, js, images). Checking the
+// session in the database for each one multiplies load, so remember for a
+// short time which session cookies were just verified as signed-in and
+// approved. Only game assets trust this; pages and APIs always check the
+// database. A revoked session can therefore still fetch static game files for
+// at most this long.
+const VERIFIED_TTL_MS = 60_000;
+const VERIFIED_MAX = 5000;
+const verifiedSessions = new Map<string, number>();
+
+function isVerified(cookie: string) {
+    const expires = verifiedSessions.get(cookie);
+    if (expires === undefined) return false;
+    if (expires > Date.now()) return true;
+    verifiedSessions.delete(cookie);
+    return false;
+}
+
+function rememberVerified(cookie: string) {
+    if (verifiedSessions.size >= VERIFIED_MAX) {
+        const now = Date.now();
+        for (const [key, expires] of verifiedSessions)
+            if (expires <= now) verifiedSessions.delete(key);
+        if (verifiedSessions.size >= VERIFIED_MAX) verifiedSessions.clear();
+    }
+    verifiedSessions.set(cookie, Date.now() + VERIFIED_TTL_MS);
+}
+
 async function signOut(request: NextRequest) {
     const response = NextResponse.redirect(new URL("/sign-in", request.url));
 
@@ -47,7 +82,11 @@ async function signOut(request: NextRequest) {
 
 export default async function proxy(request: NextRequest) {
     const { pathname, search } = request.nextUrl;
+    const cookie = getSessionCookie(request);
 
+    if (pathname === "/sign-out" || pathname === "/api/auth/sign-out") {
+        if (cookie) verifiedSessions.delete(cookie);
+    }
     if (pathname === "/sign-out") {
         return signOut(request);
     }
@@ -61,10 +100,27 @@ export default async function proxy(request: NextRequest) {
         return NextResponse.next();
     }
 
+    const gameAsset = isGameAsset(pathname);
+    if (gameAsset && cookie && isVerified(cookie)) {
+        return NextResponse.next();
+    }
+
     const session = await currentSession(request.headers);
 
-    if (session?.user.approved || (session && pathname === "/approval")) {
+    if (session?.user.approved) {
+        if (cookie) rememberVerified(cookie);
         return NextResponse.next();
+    }
+    if (cookie) verifiedSessions.delete(cookie);
+    if (session && pathname === "/approval") {
+        return NextResponse.next();
+    }
+
+    if (gameAsset) {
+        return new NextResponse(null, {
+            status: session ? 403 : 401,
+            headers: { "Cache-Control": "no-store" },
+        });
     }
 
     if (pathname.startsWith("/api/")) {

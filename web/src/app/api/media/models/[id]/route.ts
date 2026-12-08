@@ -1,7 +1,5 @@
 import { db } from "@/lib/db";
-import { resolveScanPath } from "@/lib/scan-storage";
-
-import { readFile } from "node:fs/promises";
+import { readScanAsset } from "@/lib/scan-storage";
 
 export const runtime = "nodejs";
 
@@ -22,19 +20,17 @@ export async function GET(
     });
     if (!scan?.glbPath)
         return new Response("Model unavailable", { status: 404 });
-    try {
-        const preview = new URL(req.url).searchParams.get("preview") === "1";
-        const bytes = await readFile(
-            resolveScanPath(preview ? `${id}/preview.png` : scan.glbPath),
-        );
-        return new Response(new Uint8Array(bytes), {
-            headers: {
-                "Content-Type": preview ? "image/png" : "model/gltf-binary",
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
-        });
-    } catch {
-        return new Response("Model unavailable", { status: 404 });
-    }
+    const asset = await readScanAsset(
+        id,
+        scan.glbPath,
+        new URL(req.url).searchParams.get("preview") === "1",
+    );
+    if (!asset) return new Response("Model unavailable", { status: 404 });
+    return new Response(asset.data, {
+        headers: {
+            "Content-Type": asset.contentType,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    });
 }

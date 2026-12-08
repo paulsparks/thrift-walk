@@ -9,7 +9,7 @@ export async function GET(
             (await ctx.params).id,
             new URL(req.url).searchParams.get("thumb") === "1",
         );
-        return new Response(new Uint8Array(bytes), {
+        return new Response(bytes, {
             headers: {
                 "Content-Type": "image/webp",
                 "X-Content-Type-Options": "nosniff",

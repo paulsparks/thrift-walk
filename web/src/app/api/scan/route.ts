@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { redis } from "@/lib/redis";
 import {
+    SCAN_ACTIVE_STATUSES,
     SCAN_MAX_ACTIVE_PER_USER,
     SCAN_MAX_NAME_LENGTH,
     SCAN_MAX_PHOTO_BYTES,
@@ -12,12 +13,11 @@ import {
     SCAN_MAX_STORED_PER_USER,
     SCAN_MIN_PHOTOS,
     SCAN_QUEUE,
-    type ScanStatus,
 } from "@/lib/scan-config";
 import { expireScans } from "@/lib/scan-lifecycle";
-import { resolveScanPath } from "@/lib/scan-storage";
+import { removeScanFiles, resolveScanPath } from "@/lib/scan-storage";
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 
 export const runtime = "nodejs";
 
@@ -28,8 +28,6 @@ const MIME_EXTENSIONS: Record<string, string> = {
     "image/heif": "heif",
 };
 const NAME_EXTENSIONS = new Set(["jpg", "jpeg", "png", "heic", "heif"]);
-
-const ACTIVE_STATUSES: ScanStatus[] = ["Pending", "Processing"];
 
 /**
  * Browsers often report HEIC files as "" or application/octet-stream, so fall
@@ -48,6 +46,19 @@ function error(message: string, status: number) {
     return NextResponse.json({ error: message }, { status });
 }
 
+const tooManyActive = () =>
+    error(
+        `You already have ${SCAN_MAX_ACTIVE_PER_USER} scans in progress. Wait for one to finish.`,
+        429,
+    );
+const tooManyStored = () =>
+    error(
+        `You can keep ${SCAN_MAX_STORED_PER_USER} scans. Delete some to add more.`,
+        409,
+    );
+const canceledDuringUpload = () =>
+    error("This scan was canceled or deleted during upload.", 409);
+
 /**
  * Cheap checks that run before the upload body is read, so a rejected request
  * never costs memory, disk or worker time. Returns an error response, or null
@@ -56,27 +67,17 @@ function error(message: string, status: number) {
 async function admissionError(ownerId: string) {
     const [active, queued, stored] = await Promise.all([
         db.scanJob.count({
-            where: { ownerId, status: { in: ACTIVE_STATUSES } },
+            where: { ownerId, status: { in: SCAN_ACTIVE_STATUSES } },
         }),
-        db.scanJob.count({ where: { status: { in: ACTIVE_STATUSES } } }),
+        db.scanJob.count({ where: { status: { in: SCAN_ACTIVE_STATUSES } } }),
         db.scanJob.count({ where: { ownerId } }),
     ]);
 
-    if (active >= SCAN_MAX_ACTIVE_PER_USER) {
-        return error(
-            `You already have ${SCAN_MAX_ACTIVE_PER_USER} scans in progress. Wait for one to finish.`,
-            429,
-        );
-    }
+    if (active >= SCAN_MAX_ACTIVE_PER_USER) return tooManyActive();
     if (queued >= SCAN_MAX_QUEUED_TOTAL) {
         return error("The scanner is busy right now. Try again soon.", 503);
     }
-    if (stored >= SCAN_MAX_STORED_PER_USER) {
-        return error(
-            `You can keep ${SCAN_MAX_STORED_PER_USER} scans. Delete some to add more.`,
-            409,
-        );
-    }
+    if (stored >= SCAN_MAX_STORED_PER_USER) return tooManyStored();
     return null;
 }
 
@@ -164,17 +165,22 @@ export async function POST(req: NextRequest) {
     // Two uploads can pass the early check at the same moment. Count again now
     // that this job exists, and back out (before saving any photo) if the user
     // went over. At worst both back out; neither can slip past the limit.
-    const activeNow = await db.scanJob.count({
-        where: { ownerId, status: { in: ACTIVE_STATUSES } },
-    });
-    if (activeNow > SCAN_MAX_ACTIVE_PER_USER) {
+    const [activeNow, storedNow] = await Promise.all([
+        db.scanJob.count({
+            where: { ownerId, status: { in: SCAN_ACTIVE_STATUSES } },
+        }),
+        db.scanJob.count({ where: { ownerId } }),
+    ]);
+    if (
+        activeNow > SCAN_MAX_ACTIVE_PER_USER ||
+        storedNow > SCAN_MAX_STORED_PER_USER
+    ) {
         await db.scanJob
             .delete({ where: { id: job.id } })
             .catch(() => undefined);
-        return error(
-            `You already have ${SCAN_MAX_ACTIVE_PER_USER} scans in progress. Wait for one to finish.`,
-            429,
-        );
+        return activeNow > SCAN_MAX_ACTIVE_PER_USER
+            ? tooManyActive()
+            : tooManyStored();
     }
 
     try {
@@ -197,23 +203,24 @@ export async function POST(req: NextRequest) {
             data: { imagePaths },
         });
         if (!attached.count) {
-            await rm(resolveScanPath(job.id), { recursive: true, force: true });
-            return error(
-                "This scan was canceled or deleted during upload.",
-                409,
-            );
+            await removeScanFiles(job.id);
+            return canceledDuringUpload();
         }
         // Runpod's CPU dispatcher reads durable Pending rows directly.
         if (process.env.SCAN_BACKEND !== "runpod") {
             await redis.lpush(SCAN_QUEUE, JSON.stringify({ jobId: job.id }));
         }
     } catch (err) {
+        await removeScanFiles(job.id);
+        // Canceling removes the scan folder, which makes the next photo write
+        // fail. That is not an upload error: keep the Cancelled row.
+        const current = await db.scanJob
+            .findUnique({ where: { id: job.id }, select: { status: true } })
+            .catch(() => undefined);
+        if (current === null || (current && current.status !== "Pending"))
+            return canceledDuringUpload();
         console.error("Scan upload failed", err);
         // Don't leave a job that will never be picked up.
-        await rm(resolveScanPath(job.id), {
-            recursive: true,
-            force: true,
-        }).catch(() => undefined);
         await db.scanJob
             .delete({ where: { id: job.id } })
             .catch(() => undefined);

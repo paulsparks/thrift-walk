@@ -2,6 +2,7 @@
 !worker/
 !worker/requirements-runpod.txt
 !worker/pipeline.py
+!worker/blender.py
 !worker/diagnostics.py
 !worker/photo_texture.py
 !worker/test_photo_texture.py

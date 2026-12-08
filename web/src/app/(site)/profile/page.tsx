@@ -15,6 +15,7 @@ import { ItemPrice } from "@/components/item-price";
 import { ShareButton } from "@/components/share-button";
 import { WishlistRemoveButton } from "@/components/wishlist-remove-button";
 import { listCodes } from "@/lib/approval";
+import { itemThumbnailUrl } from "@/lib/format";
 import { getProfileData, type ProfileData } from "@/lib/profile";
 import { getSessionDb } from "@/lib/session-db";
 
@@ -41,11 +42,7 @@ function ItemPhoto({
     return imageAssetId || scanJobId ? (
         <Image
             unoptimized
-            src={
-                scanJobId
-                    ? `/api/media/models/${encodeURIComponent(scanJobId)}?preview=1`
-                    : `/api/media/${encodeURIComponent(imageAssetId || "")}?thumb=1`
-            }
+            src={itemThumbnailUrl({ scanJobId, imageAssetId })}
             alt={name}
             fill
             sizes="(max-width: 639px) 100vw, (max-width: 1023px) 50vw, 25vw"

@@ -10,8 +10,8 @@ import {
     type ScanSummary,
 } from "@/lib/scan-config";
 
-async function fetchScans(): Promise<ScanSummary[]> {
-    const res = await fetch("/api/scan");
+export async function fetchScans(): Promise<ScanSummary[]> {
+    const res = await fetch("/api/scan", { cache: "no-store" });
     if (!res.ok) throw new Error("Could not load your scans.");
     const data = (await res.json()) as { scans: ScanSummary[] };
     return data.scans;

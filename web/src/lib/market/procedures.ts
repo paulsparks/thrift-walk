@@ -10,7 +10,15 @@ import {
 import type { MarketReceipt } from "~/zenstack/models";
 import type { SchemaType } from "~/zenstack/schema";
 
-import { fail, listingUrl, placement, text } from "./validation";
+import {
+    fail,
+    footprintHalf,
+    listingUrl,
+    placement,
+    surfaceKind,
+    text,
+    WORLD_ID,
+} from "./validation";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 // These procedures run on the internal client, after the HTTP adapter authenticates
@@ -140,7 +148,7 @@ async function placementWrite<T>(
         await tx.$qb
             .selectFrom("WorldRevision")
             .select("id")
-            .where("id", "=", "demo_store")
+            .where("id", "=", WORLD_ID)
             .forUpdate()
             .executeTakeFirstOrThrow();
         const item = await tx.$qb
@@ -362,7 +370,7 @@ export const marketProcedures = {
                 data: {
                     hash: digest(ticket),
                     sessionId: sid,
-                    worldId: "demo_store",
+                    worldId: WORLD_ID,
                     expiresAt: new Date(now.getTime() + 30000),
                 },
             });
@@ -373,11 +381,11 @@ export const marketProcedures = {
         client.$transaction(
             async (tx) => {
                 const rev = await tx.worldRevision.findUniqueOrThrow({
-                    where: { id: "demo_store" },
+                    where: { id: WORLD_ID },
                 });
                 const frames = await tx.itemPlacement.findMany({
                     where: {
-                        worldId: "demo_store",
+                        worldId: WORLD_ID,
                         item: { storeId: { not: null } },
                     },
                     include: { item: { include: { store: true } } },
@@ -434,10 +442,10 @@ export const marketProcedures = {
         placementWrite(client, args, async (tx, item) => {
             if ((!item.imageAssetId && !item.scanJobId) || !item.externalUrl)
                 fail(422, "INCOMPLETE_ITEM", "Finish setup in browser.");
-            const expectedSurface = item.scanJobId
-                ? "lobby-table"
-                : "demo-board";
-            if (args.surfaceId !== expectedSurface)
+            if (
+                surfaceKind(args.surfaceId) !==
+                (item.scanJobId ? "table" : "wall")
+            )
                 fail(
                     422,
                     "WRONG_SURFACE",
@@ -461,12 +469,10 @@ export const marketProcedures = {
                 where: { worldId: args.worldId, surfaceId: args.surfaceId },
                 select: { x: true, y: true, z: true, yaw: true },
             });
-            const halfWidth = (yaw: number) =>
-                0.3 * (Math.abs(Math.cos(yaw)) + Math.abs(Math.sin(yaw)));
             if (
                 neighbors.some((other) => {
                     const separation = item.scanJobId
-                        ? halfWidth(p.yaw) + halfWidth(other.yaw) + 0.01
+                        ? footprintHalf(p.yaw) + footprintHalf(other.yaw) + 0.01
                         : 0.61;
                     return (
                         Math.abs(other.x - p.x) < separation &&

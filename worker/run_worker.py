@@ -20,26 +20,24 @@ from __future__ import annotations
 import json
 import logging
 import multiprocessing
-import signal
 import os
-import re
-import shutil
+import signal
 import sys
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import redis
 
+import scan_jobs
 from pipeline import run_pipeline
 from preview import generate_preview
+from scan_jobs import JOB_ID, complete, postgres_url, remove_job_folders
 
 # Must match SCAN_QUEUE in web/src/lib/scan-config.ts
 QUEUE = "scan:jobs"
 POP_TIMEOUT_SECONDS = 5
 EXECUTION_TIMEOUT_SECONDS = 300
-JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 # Failed scans are removed after this many days (0 keeps them until the user
 # deletes them). Finished models are never expired automatically.
@@ -62,16 +60,10 @@ def require_env(name: str) -> str:
     return value
 
 
-def postgres_url(url: str) -> str:
-    """DATABASE_URL carries Prisma's `?schema=public`, which libpq rejects."""
-    parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query) if k != "schema"]
-    return urlunsplit(parts._replace(query=urlencode(query)))
-
-
 # --- ScanJob table access ---------------------------------------------------
 # Columns keep their camelCase names, so they need quoting. Writes bypass
 # ZenStack here (plain SQL), which is why ScanJob has no client write policies.
+# complete() and the shared helpers live in scan_jobs.
 
 
 def claim(conn: psycopg.Connection, job_id: str) -> list[str] | None:
@@ -90,33 +82,13 @@ def claim(conn: psycopg.Connection, job_id: str) -> list[str] | None:
 
 def set_progress(conn: psycopg.Connection, job_id: str, percent: int) -> None:
     conn.execute(
-        '''UPDATE scan_job SET progress = %s, "updatedAt" = now() WHERE id = %s AND status = 'Processing' ''',
+        """UPDATE scan_job SET progress = %s, "updatedAt" = now() WHERE id = %s AND status = 'Processing' """,
         (percent, job_id),
     )
 
 
-def complete(conn: psycopg.Connection, job_id: str, glb_path: str) -> bool:
-    result = conn.execute(
-        """
-        UPDATE scan_job
-        SET status = 'Completed', progress = 100, "glbPath" = %s, "updatedAt" = now()
-        WHERE id = %s AND status = 'Processing'
-        """,
-        (glb_path, job_id),
-    )
-
-    return result.rowcount == 1
-
-
 def fail(conn: psycopg.Connection, job_id: str, message: str) -> None:
-    conn.execute(
-        """
-        UPDATE scan_job
-        SET status = 'Failed', error = %s, "updatedAt" = now()
-        WHERE id = %s AND status = 'Processing'
-        """,
-        (message[:500], job_id),
-    )
+    scan_jobs.fail(conn, job_id, message[:500])
 
 
 def discard_photos(
@@ -131,21 +103,12 @@ def discard_photos(
     scan into a failed one.
     """
     try:
-        for rel in image_paths:
-            path = (storage_root / rel).resolve()
-            if path.is_relative_to(storage_root):
-                path.unlink(missing_ok=True)
+        scan_jobs.delete_photos(storage_root, image_paths)
         conn.execute(
             """UPDATE scan_job SET "imagePaths" = '{}' WHERE id = %s""", (job_id,)
         )
     except OSError:
         log.warning("Could not delete the photos for %s", job_id, exc_info=True)
-
-
-def remove_job_folders(storage_root: Path, job_ids: list[str]) -> None:
-    for job_id in job_ids:
-        if JOB_ID.fullmatch(job_id):
-            shutil.rmtree(storage_root / job_id, ignore_errors=True)
 
 
 def expire_stale(conn: psycopg.Connection, storage_root: Path) -> None:
@@ -219,7 +182,9 @@ class ScanCancelled(Exception):
 
 def reconstruct(photos, model, channel):
     """Separate process so cancellation also stops a stalled native/GPU call."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
     os.setsid()
     try:
         run_pipeline(photos, model, report=lambda p: channel.send(("progress", p)))
@@ -240,7 +205,9 @@ def run_supervised(conn, job_id, photos, model):
     started = time.monotonic()
     try:
         while True:
-            row = conn.execute("SELECT status FROM scan_job WHERE id=%s", (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT status FROM scan_job WHERE id=%s", (job_id,)
+            ).fetchone()
             if not row or row[0] != "Processing":
                 raise ScanCancelled()
             if time.monotonic() - started > EXECUTION_TIMEOUT_SECONDS:
@@ -290,7 +257,7 @@ def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
         discard_photos(conn, storage_root, job_id, image_paths)
         log.info("Finished %s in %.0fs", job_id, time.monotonic() - started)
     except ScanCancelled:
-        remove_job_folders(storage_root, [job_id])
+        scan_jobs.remove_job_folder(storage_root, job_id)
         log.info("Stopped canceled or deleted scan %s", job_id)
     except psycopg.OperationalError:
         raise  # database went away: let the outer loop reconnect and recover

@@ -168,12 +168,17 @@ func _ready() -> void:
 			"itemId": item_id,
 			"requestId": Api.request_id(),
 			"x": snappedf(get_viewport().get_camera_3d().global_position.x, 0.1),
-			"y": 2.3
+			# Local to the display wall: 0.5 m above its center, on the front face.
+			"y": 0.5,
+			"z": 0.06,
+			"surfaceId": "demo-board"
 		}
 		if not ui_item.is_empty():
 			await AppUI._place(ui_item)
 			check(InputMode.mode == InputMode.Mode.PLACING, "inventory action starts preview")
-			Market.set("_position", Vector3(command.x as float, command.y as float, -1.94))
+			Market.set(
+				"_position", Vector3(command.x as float, command.y as float, command.z as float)
+			)
 			Market.set("_valid", true)
 			var click := InputEventMouseButton.new()
 			click.button_index = MOUSE_BUTTON_LEFT

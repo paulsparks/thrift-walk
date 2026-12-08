@@ -1,17 +1,14 @@
-import { auth } from "@/lib/auth";
-import { db } from "@/lib/db";
+import { currentSession } from "@/lib/approval";
+import { authContext, db } from "@/lib/db";
 
 import { digest, rate as enforceRate } from "./procedures";
-import { fail, placement, text } from "./validation";
+import { fail, placement, requireGameProtocol, text } from "./validation";
 import { timingSafeEqual } from "node:crypto";
 
 // HTTP authentication and compatibility adapter. Business operations live in
 // registered ZenStack procedures; the game keeps its existing URL/JSON protocol.
 export async function session(req: Request) {
-    const s = await auth.api.getSession({
-        headers: req.headers,
-        query: { disableCookieCache: true },
-    });
+    const s = await currentSession(req.headers);
     if (!s) fail(401, "SESSION_ENDED", "Your session ended. Sign in again.");
     if (!s.user.approved)
         fail(403, "APPROVAL_REQUIRED", "Account approval required.");
@@ -43,14 +40,8 @@ export async function clientOperation(
     b: Record<string, unknown>,
 ) {
     const s = await session(req);
-    const procs = db.$setAuth({
-        ...s.user,
-        bio: s.user.bio ?? "",
-        sessions: [s.session],
-    }).$procs;
+    const procs = db.$setAuth(authContext(s)).$procs;
     switch (op) {
-        case "session":
-            return { user: { id: s.user.id, name: s.user.name } };
         case "stores": {
             if (req.method === "GET") return procs.marketStores();
             if (req.method === "DELETE") {
@@ -138,6 +129,10 @@ export async function serverOperation(
     b: Record<string, unknown>,
 ) {
     trusted(req);
+    // An old dedicated game server must not keep running against the new
+    // data format: its world reads, admissions and placements all fail until
+    // it is redeployed, so it cannot serve stale world-space positions.
+    requireGameProtocol(req);
     const procs = db.$procs;
     switch (op) {
         case "world":

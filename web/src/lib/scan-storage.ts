@@ -1,3 +1,4 @@
+import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
 /** Absolute root folder for scan photos and finished models. */
@@ -20,4 +21,38 @@ export function resolveScanPath(relativePath: string): string {
         throw new Error("Scan path escapes the storage directory");
     }
     return resolved;
+}
+
+/**
+ * Deletes a scan's folder. Never throws: resolveScanPath can throw
+ * synchronously (e.g. unset root), which a `.catch()` on rm() would miss.
+ */
+export async function removeScanFiles(jobId: string): Promise<void> {
+    try {
+        await rm(resolveScanPath(jobId), { recursive: true, force: true });
+    } catch (err) {
+        console.error("Could not remove scan files", err);
+    }
+}
+
+/**
+ * Reads a finished scan's model, or its preview image when `preview` is set.
+ * Returns null if the file is missing or unreadable.
+ */
+export async function readScanAsset(
+    jobId: string,
+    glbPath: string,
+    preview: boolean,
+): Promise<{ data: Buffer<ArrayBuffer>; contentType: string } | null> {
+    try {
+        const data = await readFile(
+            resolveScanPath(preview ? `${jobId}/preview.png` : glbPath),
+        );
+        return {
+            data,
+            contentType: preview ? "image/png" : "model/gltf-binary",
+        };
+    } catch {
+        return null;
+    }
 }

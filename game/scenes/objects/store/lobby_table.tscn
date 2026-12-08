@@ -18,6 +18,7 @@ size = Vector3(0.12, 0.78, 0.12)
 
 [node name="LobbyTable" type="StaticBody3D" unique_id=1523846494 groups=["display_surface"]]
 metadata/surface_id = "lobby-table"
+metadata/surface_kind = "table"
 
 [node name="Top" type="MeshInstance3D" parent="." unique_id=1044983493]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.84, 0)

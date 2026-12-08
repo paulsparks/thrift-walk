@@ -7,3 +7,16 @@ export function formatPrice(cents: number | null) {
         minimumFractionDigits: cents % 100 === 0 ? 0 : 2,
     }).format(cents / 100);
 }
+
+/** Thumbnail for a store item: its 3D scan's preview, else its listing image. */
+export function itemThumbnailUrl({
+    scanJobId,
+    imageAssetId,
+}: {
+    scanJobId: string | null;
+    imageAssetId: string | null;
+}) {
+    return scanJobId
+        ? `/api/media/models/${encodeURIComponent(scanJobId)}?preview=1`
+        : `/api/media/${encodeURIComponent(imageAssetId || "")}?thumb=1`;
+}

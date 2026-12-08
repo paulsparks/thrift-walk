@@ -3,6 +3,16 @@ signal refreshed
 signal preview_changed(message: String)
 const FRAME := preload("res://scenes/objects/store/product_frame.tscn")
 const ROTATION_STEP := PI / 12.0
+# Placements are stored in their surface's local space: a node in the
+# "display_surface" group with metadata/surface_id and metadata/surface_kind.
+# These bounds mirror web/src/lib/market/validation.ts.
+const TABLE_HALF_X := 1.8
+const TABLE_HALF_Z := 0.7
+const TABLE_TOP := 0.9
+const WALL_HALF_X := 2.7
+const WALL_HALF_Y := 1.1
+const WALL_FRONT := 0.06
+const AIM_REACH := 3.0
 var placements: Dictionary = {}
 var frames: Dictionary[String, ProductFrame] = {}
 var revision := -1
@@ -16,7 +26,9 @@ var _preview_elapsed := 0.0
 var _preview_message := ""
 var _preview: MeshInstance3D
 var _position := Vector3.ZERO
-var _surface_id := "demo-board"
+var _surface_id := ""
+# World transform of the surface the preview was last placed on.
+var _surface_xf := Transform3D.IDENTITY
 var _yaw := 0.0
 var _valid := false
 var _preview_ready := false
@@ -25,6 +37,7 @@ var _pending := false
 var _request_id := ""
 var _last_command: Dictionary = {}
 var _failed_position := Vector3(INF, INF, INF)
+var _scale_warned: Dictionary = {}
 
 
 func _ready() -> void:
@@ -49,7 +62,7 @@ func _process(_delta: float) -> void:
 	if world != _world:
 		clear()
 		_world = world
-	if world == null or world.name != "DemoStore":
+	if Server.current_world() == null:
 		return
 	if not _polling and Time.get_ticks_msec() >= _next_poll:
 		poll_world()
@@ -80,22 +93,22 @@ func poll_world() -> void:
 		and epoch == Api.generation
 		and (result.status as int) == 200
 	):
-		apply_snapshot(result.data as Dictionary)
-		if Server.is_dedicated():
+		if apply_snapshot(result.data as Dictionary) and Server.is_dedicated():
 			Server.broadcast_snapshot(result.data as Dictionary)
 	_polling = false
 
 
-func apply_snapshot(data: Dictionary) -> void:
-	var world := get_tree().current_scene
-	if world == null or world.name != "DemoStore":
-		return
+## Returns true when the snapshot was newer than the current revision and was applied.
+func apply_snapshot(data: Dictionary) -> bool:
+	var world := Server.current_world()
+	if world == null:
+		return false
 	if _world != world:
 		clear()
 		_world = world
 	var next := str(data.get("revision", -1)).to_int()
 	if next <= revision:
-		return
+		return false
 	revision = next
 	var seen: Dictionary = {}
 	for entry: Dictionary in data.get("placements", []):
@@ -114,6 +127,7 @@ func apply_snapshot(data: Dictionary) -> void:
 			frames.erase(id)
 	placements = seen
 	refreshed.emit()
+	return true
 
 
 func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture2D:
@@ -122,36 +136,17 @@ func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture
 		return _textures[key]
 	if id.is_empty():
 		return null
-	var epoch := Api.generation
-	var http := HTTPRequest.new()
-	http.timeout = 10
-	http.body_size_limit = 10 * 1024 * 1024
-	add_child(http)
 	var url := Api.base_url + "/api/media/"
 	url += (
 		"models/" + id.uri_encode() + "?preview=1"
 		if scan
 		else id.uri_encode() + ("?thumb=1" if thumbnail else "")
 	)
-	http.max_redirects = 0
-	if http.request(url, Api.cookie_headers()) != OK:
-		http.queue_free()
-		return null
-
-	var result: Array = await http.request_completed
-	http.queue_free()
-	if (
-		epoch != Api.generation
-		or (result[0] as int) != HTTPRequest.RESULT_SUCCESS
-		or (result[1] as int) != 200
-	):
+	var body := await _download(url, 10, 10 * 1024 * 1024)
+	if body.is_empty():
 		return null
 	var image := Image.new()
-	var error := (
-		image.load_png_from_buffer(result[3] as PackedByteArray)
-		if scan
-		else image.load_webp_from_buffer(result[3] as PackedByteArray)
-	)
+	var error := image.load_png_from_buffer(body) if scan else image.load_webp_from_buffer(body)
 	if error != OK:
 		return null
 	var loaded := ImageTexture.create_from_image(image)
@@ -167,24 +162,12 @@ func model(id: String) -> Node3D:
 		return _models[id].instantiate() as Node3D
 	if id.is_empty():
 		return null
-	var epoch := Api.generation
-	var http := HTTPRequest.new()
-	http.timeout = 30
-	http.body_size_limit = 32 * 1024 * 1024
-	add_child(http)
-	http.max_redirects = 0
-	if http.request(Api.base_url + "/api/media/models/" + id.uri_encode(), Api.cookie_headers()) != OK:
-		http.queue_free()
+	var body := await _download(
+		Api.base_url + "/api/media/models/" + id.uri_encode(), 30, 32 * 1024 * 1024
+	)
+	if body.is_empty():
 		return null
-	var result: Array = await http.request_completed
-	http.queue_free()
-	if (
-		epoch != Api.generation
-		or (result[0] as int) != HTTPRequest.RESULT_SUCCESS
-		or (result[1] as int) != 200
-	):
-		return null
-	var loaded := ScanModel.from_glb(result[3] as PackedByteArray)
+	var loaded := ScanModel.from_glb(body)
 	if loaded == null:
 		return null
 	var packed := PackedScene.new()
@@ -195,13 +178,100 @@ func model(id: String) -> Node3D:
 	return loaded
 
 
+## GETs an authenticated media URL. Empty on any failure or if the session
+## generation changed while the request was in flight.
+func _download(url: String, timeout: float, limit: int) -> PackedByteArray:
+	var epoch := Api.generation
+	var http := HTTPRequest.new()
+	http.timeout = timeout
+	http.body_size_limit = limit
+	add_child(http)
+	http.max_redirects = 0
+	if http.request(url, Api.cookie_headers()) != OK:
+		http.queue_free()
+		return PackedByteArray()
+	var result: Array = await http.request_completed
+	http.queue_free()
+	if (
+		epoch != Api.generation
+		or (result[0] as int) != HTTPRequest.RESULT_SUCCESS
+		or (result[1] as int) != 200
+	):
+		return PackedByteArray()
+	return result[3] as PackedByteArray
+
+
+func find_surface(surface_id: String) -> Node3D:
+	for node: Node in get_tree().get_nodes_in_group("display_surface"):
+		if node is Node3D and str(node.get_meta("surface_id", "")) == surface_id:
+			return node as Node3D
+	return null
+
+
+func surface_kind(surface: Node) -> String:
+	return str(surface.get_meta("surface_kind", "")) if surface else ""
+
+
+## World transform of a surface's local space (scale removed, so local units are meters).
+## Placement bounds are fixed sizes (TABLE_* / WALL_*), so a scaled surface would
+## look bigger or smaller than the area items can actually use.
+func surface_transform(surface: Node3D) -> Transform3D:
+	var xf := surface.global_transform
+	if not xf.basis.get_scale().is_equal_approx(Vector3.ONE):
+		var id := str(surface.get_meta("surface_id", surface.name))
+		if not _scale_warned.has(id):
+			_scale_warned[id] = true
+			push_warning(
+				(
+					(
+						"Display surface '%s' is scaled; placement ignores scale. Move or rotate "
+						+ "display surfaces, but change their size in market.gd and validation.ts."
+					)
+					% id
+				)
+			)
+	return xf.orthonormalized()
+
+
+func _first_surface(kind: String) -> Node3D:
+	for node: Node in get_tree().get_nodes_in_group("display_surface"):
+		if node is Node3D and surface_kind(node) == kind:
+			return node as Node3D
+	return null
+
+
+func _wanted_kind() -> String:
+	return "table" if _item.get("scanJobId") != null else "wall"
+
+
+## The surface the camera is aimed at if it is the right kind, otherwise the
+## last surface used, otherwise any surface of that kind.
+func _aimed_surface(origin: Vector3, ray: Vector3, player: PlayerController) -> Node3D:
+	var kind := _wanted_kind()
+	var world := get_tree().current_scene as Node3D
+	if world:
+		var query := PhysicsRayQueryParameters3D.create(origin, origin + ray * AIM_REACH, 1)
+		if player:
+			query.exclude = [player.get_rid()]
+		var collider := (
+			world.get_world_3d().direct_space_state.intersect_ray(query).get("collider") as Node
+		)
+		if collider and collider.is_in_group("display_surface") and surface_kind(collider) == kind:
+			return collider as Node3D
+	var current := find_surface(_surface_id)
+	if surface_kind(current) == kind:
+		return current
+	return _first_surface(kind)
+
+
 func begin(item: Dictionary) -> void:
 	cancel()
 	_item = item.duplicate(true)
-	_surface_id = "lobby-table" if item.get("scanJobId") != null else "demo-board"
+	var first := _first_surface(_wanted_kind())
+	_surface_id = str(first.get_meta("surface_id")) if first else ""
 	_preview = MeshInstance3D.new()
 	var mesh := BoxMesh.new()
-	mesh.size = Vector3(0.6, 0.8, 0.06)
+	mesh.size = ProductFrame.FRAME_SIZE
 	_preview.mesh = mesh
 	_preview.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_preview_material = StandardMaterial3D.new()
@@ -240,6 +310,8 @@ func cancel() -> void:
 	_preview = null
 	_valid = false
 	_yaw = 0.0
+	_position = Vector3.ZERO
+	_surface_xf = Transform3D.IDENTITY
 	_preview_ready = false
 	_item.clear()
 	_failed_position = Vector3(INF, INF, INF)
@@ -255,25 +327,32 @@ func validate_position(
 	origin: Vector3,
 	player: PlayerController = null,
 	check_overlap: bool = true,
-	surface_id: String = "demo-board",
+	surface_id: String = "",
 	yaw: float = 0.0
 ) -> String:
-	var table := surface_id == "lobby-table"
-	if not table and surface_id != "demo-board":
+	# pos and yaw are in the surface's local space; origin is in world space.
+	var surface := find_surface(surface_id)
+	var kind := surface_kind(surface)
+	var table := kind == "table"
+	if not table and kind != "wall":
 		return "Choose a display surface"
 	if not pos.is_finite():
 		return "Invalid item position"
 	if not is_finite(yaw) or absf(yaw) > PI + 0.00001 or (not table and yaw != 0.0):
 		return "Invalid item rotation"
-	var half := 0.3 * (absf(cos(yaw)) + absf(sin(yaw)))
+	var half := footprint_half(yaw)
 	if table:
 		if (
-			absf(pos.x) > 1.8 - half
-			or absf(pos.z - 2.4) > 0.7 - half + 0.00001
-			or absf(pos.y - 0.9) > 0.001
+			absf(pos.x) > TABLE_HALF_X - half
+			or absf(pos.z) > TABLE_HALF_Z - half + 0.00001
+			or absf(pos.y - TABLE_TOP) > 0.001
 		):
 			return "Keep the model on the table"
-	elif absf(pos.x) > 2.7 or pos.y < 0.7 or pos.y > 2.9 or absf(pos.z + 1.94) > 0.001:
+	elif (
+		absf(pos.x) > WALL_HALF_X + 0.00001
+		or absf(pos.y) > WALL_HALF_Y + 0.00001
+		or absf(pos.z - WALL_FRONT) > 0.001
+	):
 		return "Keep the frame inside the display wall"
 	var second := pos.z if table else pos.y
 	if (
@@ -281,17 +360,20 @@ func validate_position(
 		or absf(second * 10 - roundf(second * 10)) > 0.001
 	):
 		return "Choose a display surface"
-	if origin.distance_to(pos) > 2.0:
+	var xf := surface_transform(surface)
+	var world_pos := xf * pos
+	if origin.distance_to(world_pos) > 2.0:
 		return (
 			"Move within two meters of the table" if table else "Move within two meters of the wall"
 		)
-	if (table and origin.y <= pos.y) or (not table and origin.z <= pos.z):
+	var local_origin := xf.affine_inverse() * origin
+	if (table and local_origin.y <= pos.y) or (not table and local_origin.z <= pos.z):
 		return "Aim at the tabletop" if table else "Use the front of the display wall"
 	var world := get_tree().current_scene as Node3D
 	if world == null:
 		return "World unavailable"
-	var inward := Vector3(0, 0.06, 0) if table else Vector3(0, 0, 0.15)
-	var query := PhysicsRayQueryParameters3D.create(origin, pos - inward, 1)
+	var inward := xf.basis * (Vector3(0, 0.06, 0) if table else Vector3(0, 0, 0.15))
+	var query := PhysicsRayQueryParameters3D.create(origin, world_pos - inward, 1)
 	if player:
 		query.exclude = [player.get_rid()]
 	var hit := world.get_world_3d().direct_space_state.intersect_ray(query)
@@ -307,15 +389,20 @@ func validate_position(
 			absf((entry.z as float) - pos.z) if table else absf((entry.y as float) - pos.y)
 		)
 		var other_yaw := entry.get("yaw", 0.0) as float
-		var separation := half + 0.3 * (absf(cos(other_yaw)) + absf(sin(other_yaw))) + 0.01
+		var separation := half + footprint_half(other_yaw) + 0.01
 		if (
 			check_overlap
-			and str(entry.get("surfaceId", "demo-board")) == surface_id
+			and str(entry.get("surfaceId", "")) == surface_id
 			and absf((entry.x as float) - pos.x) < (separation if table else 0.61)
 			and delta_second < (separation if table else 0.81)
 		):
 			return "That space is occupied"
 	return ""
+
+
+## Half the axis-aligned width of a 0.6 m square footprint rotated by yaw.
+func footprint_half(yaw: float) -> float:
+	return 0.3 * (absf(cos(yaw)) + absf(sin(yaw)))
 
 
 func _update_preview() -> void:
@@ -326,32 +413,46 @@ func _update_preview() -> void:
 		return
 	var origin := camera.global_position
 	var ray := -camera.global_basis.z
-	var table := _surface_id == "lobby-table"
+	var player := camera.get_parent() as PlayerController
+	var table := _wanted_kind() == "table"
+	var surface := _aimed_surface(origin, ray, player)
+	if surface == null:
+		_valid = false
+		var missing := "Aim at a table" if table else "Choose a display wall"
+		if missing != _preview_message:
+			_preview_message = missing
+			preview_changed.emit(missing)
+		return
+	var surface_id := str(surface.get_meta("surface_id"))
+	# Intersect the aim ray with the surface plane in the surface's local space.
+	var xf := surface_transform(surface)
+	var inverse := xf.affine_inverse()
+	var local_origin := inverse * origin
+	var local_ray := inverse.basis * ray
 	var distance := -1.0
-	if table and absf(ray.y) > 0.001:
-		distance = (0.9 - origin.y) / ray.y
-	elif not table and absf(ray.z) > 0.001:
-		distance = (-1.94 - origin.z) / ray.z
-	var pos := origin + ray * maxf(distance, 0.0)
+	if table and absf(local_ray.y) > 0.001:
+		distance = (TABLE_TOP - local_origin.y) / local_ray.y
+	elif not table and absf(local_ray.z) > 0.001:
+		distance = (WALL_FRONT - local_origin.z) / local_ray.z
+	var pos := local_origin + local_ray * maxf(distance, 0.0)
 	pos = (
-		Vector3(snappedf(pos.x, 0.1), 0.9, snappedf(pos.z, 0.1))
+		Vector3(snappedf(pos.x, 0.1), TABLE_TOP, snappedf(pos.z, 0.1))
 		if table
-		else Vector3(snappedf(pos.x, 0.1), snappedf(pos.y, 0.1), -1.94)
+		else Vector3(snappedf(pos.x, 0.1), snappedf(pos.y, 0.1), WALL_FRONT)
 	)
-	if pos == _failed_position:
+	if pos == _failed_position and surface_id == _surface_id:
 		return
 	_failed_position = Vector3(INF, INF, INF)
+	_surface_id = surface_id
 	var reason := (
-		validate_position(
-			pos, origin, camera.get_parent() as PlayerController, true, _surface_id, _yaw
-		)
+		validate_position(pos, origin, player, true, _surface_id, _yaw)
 		if distance > 0
 		else ("Aim at a table" if table else "Choose a display wall")
 	)
 	_valid = reason.is_empty()
 	_position = pos
-	_preview.position = pos
-	_preview.rotation.y = _yaw
+	_surface_xf = xf
+	_preview.global_transform = xf * Transform3D(Basis(Vector3.UP, _yaw), pos)
 	var color := Color(0.3, 0.65, 0.4, 0.55) if _valid else Color(0.9, 0.3, 0.2, 0.55)
 	if _preview_material.albedo_color != color:
 		_preview_material.albedo_color = color
@@ -370,12 +471,14 @@ func _update_preview() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if InputMode.mode != InputMode.Mode.PLACING or _pending:
 		return
-	if event is InputEventMouseButton and _surface_id == "lobby-table" and _preview_ready:
+	if event is InputEventMouseButton and _wanted_kind() == "table" and _preview_ready:
 		var mouse := event as InputEventMouseButton
 		if mouse.pressed and mouse.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
 			var direction := 1.0 if mouse.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0
 			_yaw = wrapf(_yaw + direction * ROTATION_STEP, -PI, PI)
-			_preview.rotation.y = _yaw
+			_preview.global_transform = (
+				_surface_xf * Transform3D(Basis(Vector3.UP, _yaw), _position)
+			)
 			_failed_position = Vector3(INF, INF, INF)
 			_update_preview()
 			get_viewport().set_input_as_handled()
@@ -389,7 +492,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 			get_viewport().set_input_as_handled()
 			return
-		if not _valid:
+		if not _valid or _surface_id.is_empty():
 			return
 		_pending = true
 		_request_id = Api.request_id()

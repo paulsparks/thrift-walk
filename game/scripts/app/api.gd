@@ -2,6 +2,9 @@ extends Node
 ## Browser requests use HttpOnly cookies via fetch. Native cookies live only in RAM.
 signal session_ended
 signal account_changed
+signal client_outdated(message: String)
+# Must match GAME_PROTOCOL in web/src/lib/market/validation.ts.
+const PROTOCOL := 2
 var user: Dictionary = {}
 var generation := 0
 var cookies: Dictionary = {}
@@ -30,16 +33,19 @@ func _ready() -> void:
 		(
 			JavaScriptBridge
 			. eval(
-				"""
+				(
+					"""
 		window.thriftApi = {request: async function(path, method, body, cb) {
 			try {
 				const r = await fetch(path, {method, credentials:'same-origin', cache:'no-store',
-					headers:{'Content-Type':'application/json'}, body: method==='GET'?undefined:body,
+					headers:{'Content-Type':'application/json','X-Thrift-Protocol':'__PROTOCOL__'}, body: method==='GET'?undefined:body,
 					signal:AbortSignal.timeout(12000)});
 				cb(r.status, await r.text());
 			} catch (_) { cb(0, '{"message":"Connection failed. Retry."}'); }
 		}};
-		""",
+		"""
+					. replace("__PROTOCOL__", str(PROTOCOL))
+				),
 				true
 			)
 		)
@@ -75,7 +81,13 @@ func request(
 		http.max_redirects = 0
 		http.body_size_limit = 8 * 1024 * 1024
 		add_child(http)
-		var headers := PackedStringArray(["Content-Type: application/json", "Origin: " + base_url])
+		var headers := PackedStringArray(
+			[
+				"Content-Type: application/json",
+				"Origin: " + base_url,
+				"X-Thrift-Protocol: " + str(PROTOCOL)
+			]
+		)
 		if server:
 			headers.append("Authorization: Bearer " + OS.get_environment("GAME_SERVER_SECRET"))
 		else:
@@ -114,11 +126,13 @@ func request(
 		}
 	if epoch != generation and not server:
 		return {"status": 0, "data": {"message": "Session changed."}}
-	if not result.get("data") is Dictionary:
-		result["data"] = {"message": "Service unavailable. Retry."}
 	if not server and (result.data as Dictionary).has("accountId"):
 		if not accept_account(str(result.data.accountId)):
 			return _account_changed_result()
+	if (result.status as int) == 426 and not server:
+		# The backend moved to a newer protocol than this build speaks. Report
+		# every time so each retry ends on the update screen, never a hang.
+		client_outdated.emit(message(result))
 	if (result.status as int) == 401 and path.begins_with("/api/market/") and not server:
 		user.clear()
 		session_ended.emit()

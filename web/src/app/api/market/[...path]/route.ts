@@ -10,19 +10,24 @@ import {
     boundedBody,
     fail,
     MarketError,
+    requireGameProtocol,
     sameOrigin,
 } from "@/lib/market/validation";
 
 export const runtime = "nodejs";
-const methods: Record<string, string[]> = {
-    session: ["GET"],
-    stores: ["GET", "POST", "DELETE"],
-    inventory: ["GET"],
-    item: ["POST", "DELETE"],
-    wishlist: ["GET", "POST"],
-    ticket: ["POST"],
-    world: ["GET"],
-    upload: ["POST"],
+// Client operations. `protocol` marks the ones only the game calls: a tab still
+// running an older build sends no (or an older) version and must reload before
+// it can join or read the world. (server/* calls are checked in
+// serverOperation, after the game server has authenticated.)
+const operations: Record<string, { methods: string[]; protocol?: true }> = {
+    session: { methods: ["GET"] },
+    stores: { methods: ["GET", "POST", "DELETE"] },
+    inventory: { methods: ["GET"] },
+    item: { methods: ["POST", "DELETE"] },
+    wishlist: { methods: ["GET", "POST"] },
+    ticket: { methods: ["POST"], protocol: true },
+    world: { methods: ["GET"], protocol: true },
+    upload: { methods: ["POST"] },
 };
 async function handle(
     req: Request,
@@ -32,13 +37,15 @@ async function handle(
         const { path } = await ctx.params;
         const internal = path.length === 2 && path[0] === "server";
         const op = path.at(-1) || "";
+        const operation = operations[op];
         if (
             internal
                 ? req.method !== "POST"
-                : path.length !== 1 || !methods[op]?.includes(req.method)
+                : path.length !== 1 || !operation?.methods.includes(req.method)
         )
             fail(405, "METHOD_NOT_ALLOWED", "Method not allowed.");
         if (!internal && req.method !== "GET") sameOrigin(req);
+        if (!internal && operation?.protocol) requireGameProtocol(req);
         if (op === "session" && !internal) {
             const { response: current, headers } = await auth.api.getSession({
                 headers: req.headers,

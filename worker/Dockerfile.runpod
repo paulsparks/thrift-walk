@@ -19,7 +19,7 @@ RUN MODEL_REVISION="$MODEL_REVISION" python -c 'import os; from huggingface_hub 
 RUN apt-get update && apt-get install -y --no-install-recommends python3-numpy \
     && rm -rf /var/lib/apt/lists/*
 COPY worker/pipeline.py worker/preview.py worker/render_preview.py worker/runpod_handler.py ./
-COPY worker/diagnostics.py worker/photo_texture.py ./
+COPY worker/blender.py worker/diagnostics.py worker/photo_texture.py ./
 COPY worker/texture.py worker/unwrap_texture.py worker/smoke_texture.py worker/smoke_preview.py ./
 COPY worker/test_photo_texture.py ./
 RUN python test_photo_texture.py

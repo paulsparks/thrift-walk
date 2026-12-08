@@ -68,7 +68,7 @@ func _ready() -> void:
 		"externalUrl": null,
 		"x": 0.0,
 		"y": 0.9,
-		"z": 2.4,
+		"z": 0.0,
 		"surfaceId": "lobby-table",
 		"imageAssetId": null,
 		"scanJobId": "fixture",
@@ -127,7 +127,8 @@ func _ready() -> void:
 	lobby.free()
 	await get_tree().physics_frame
 	await get_tree().physics_frame
-	var tabletop := Vector3(0, 0.9, 2.4)
+	# Placement positions are local to the surface node; eyes are world positions.
+	var tabletop := Vector3(0, 0.9, 0)
 	var eye := Vector3(0, 1.6, 1.0)
 	check(
 		Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
@@ -136,7 +137,7 @@ func _ready() -> void:
 	check(
 		not (
 			Market
-			. validate_position(Vector3(1.6, 0.9, 2.4), eye, null, true, "lobby-table")
+			. validate_position(Vector3(1.6, 0.9, 0), eye, null, true, "lobby-table")
 			. is_empty()
 		),
 		"table rejects overhang"
@@ -148,12 +149,12 @@ func _ready() -> void:
 	check(
 		not (
 			Market
-			. validate_position(Vector3(1.5, 0.9, 2.4), eye, null, true, "lobby-table", PI / 4.0)
+			. validate_position(Vector3(1.5, 0.9, 0), eye, null, true, "lobby-table", PI / 4.0)
 			. is_empty()
 		),
 		"rotation cannot overhang table edge"
 	)
-	Market.placements["occupied"] = {"surfaceId": "lobby-table", "x": 0.0, "y": 0.9, "z": 2.4}
+	Market.placements["occupied"] = {"surfaceId": "lobby-table", "x": 0.0, "y": 0.9, "z": 0.0}
 	check(
 		(
 			Market.validate_position(tabletop, eye, null, true, "lobby-table")
@@ -162,8 +163,34 @@ func _ready() -> void:
 		"table checks X/Z overlap"
 	)
 	check(
-		Market.validate_position(Vector3(0, 1.5, -1.94), Vector3(0, 1.5, -0.5)).is_empty(),
+		(
+			Market
+			. validate_position(
+				Vector3(0, -0.3, 0.06), Vector3(0, 1.5, -0.5), null, true, "demo-board"
+			)
+			. is_empty()
+		),
 		"table does not block wall slots"
+	)
+	# Moving and rotating the table in the scene must not break placement.
+	Market.placements.clear()
+	var table := get_node("LobbyTable") as Node3D
+	table.global_transform = Transform3D(Basis(Vector3.UP, PI / 2.0), Vector3(5, 0, -3))
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var moved_eye := Market.surface_transform(table) * Vector3(0, 1.6, -1.4)
+	check(
+		Market.validate_position(tabletop, moved_eye, null, true, "lobby-table").is_empty(),
+		"moved table accepts model position"
+	)
+	check(
+		not Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
+		"moved table rejects reach from its old spot"
+	)
+	frame.update_data(entry)
+	check(
+		frame.global_position.is_equal_approx(Vector3(5, 0.9, -3)),
+		"saved placement follows moved table"
 	)
 	frame.queue_free()
 	await get_tree().process_frame
