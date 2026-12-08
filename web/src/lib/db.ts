@@ -1,4 +1,5 @@
 import {
+    type AuthType,
     type ClientContract,
     type ClientOptions,
     ZenStackClient,
@@ -9,6 +10,7 @@ import { Pool } from "pg";
 
 import { type SchemaType, schema } from "~/zenstack/schema";
 
+import type { auth } from "./auth";
 import { marketProcedures } from "./market/procedures";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -29,3 +31,14 @@ const policyOptions: ClientOptions<SchemaType> = {
 export const dbWithAuth = db
     .$setOptions(policyOptions)
     .$use(new PolicyPlugin());
+
+// The $setAuth context for a Better Auth session.
+export function authContext(
+    session: typeof auth.$Infer.Session,
+): AuthType<SchemaType> {
+    return {
+        ...session.user,
+        bio: session.user.bio ?? "",
+        sessions: [session.session],
+    };
+}

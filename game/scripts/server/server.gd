@@ -5,6 +5,9 @@ signal placement_result(result: Dictionary)
 const PORT := 8080
 const PLAYER_SCENE := preload("res://scenes/objects/player/player.tscn")
 const PLAYER_NODE_PREFIX := "Player_"
+const WORLD_SCENE := "res://scenes/maps/demo_store.tscn"
+# A spawn point is taken while any player stands within this distance of it.
+const SPAWN_CLEARANCE := 0.8
 
 
 class PlayerSpawn:
@@ -26,6 +29,8 @@ var _validating: Dictionary = {}
 var _next_check := 0
 var _attempt := 0
 var _world_ready := false
+# Initialized at construction so it is valid before any autoload's _ready.
+var _dedicated := OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args()
 
 
 func _ready() -> void:
@@ -34,12 +39,21 @@ func _ready() -> void:
 	multiplayer.server_disconnected.connect(_failed)
 	multiplayer.peer_connected.connect(_peer_connected)
 	multiplayer.peer_disconnected.connect(_peer_disconnected)
-	if OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args():
+	# Api emits this before returning the 426 result, so bumping _attempt here
+	# makes each pending connection step stop at its attempt check.
+	Api.client_outdated.connect(func(_message: String) -> void: disconnect_game())
+	if _dedicated:
 		_start_server.call_deferred()
 
 
 func is_dedicated() -> bool:
-	return OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args()
+	return _dedicated
+
+
+## The current scene if it is the market world, otherwise null.
+func current_world() -> Node:
+	var scene := get_tree().current_scene
+	return scene if scene != null and scene.name == "DemoStore" else null
 
 
 func _start_server() -> void:
@@ -49,7 +63,7 @@ func _start_server() -> void:
 		)
 		get_tree().quit(1)
 		return
-	get_tree().change_scene_to_file("res://scenes/maps/demo_store.tscn")
+	get_tree().change_scene_to_file(WORLD_SCENE)
 	await get_tree().process_frame
 	var peer := WebSocketMultiplayerPeer.new()
 	if (
@@ -160,9 +174,17 @@ func admitted(id: int) -> bool:
 
 
 func sync_player(id: int, state: Dictionary) -> void:
-	for other: int in _identities:
-		if admitted(other) and (_identities[other].ready as bool):
-			_player_state.rpc_id(other, id, state)
+	for other in _ready_peers():
+		_player_state.rpc_id(other, id, state)
+
+
+## Admitted peers which have loaded the world and announced readiness.
+func _ready_peers() -> Array[int]:
+	var peers: Array[int] = []
+	for id: int in _identities:
+		if admitted(id) and (_identities[id].ready as bool):
+			peers.append(id)
+	return peers
 
 
 @rpc("authority", "unreliable_ordered")
@@ -171,8 +193,8 @@ func _player_state(id: int, state: Dictionary) -> void:
 	# exists, so an early/late snapshot can safely be discarded without node RPC errors.
 	if not _world_ready:
 		return
-	var world := get_tree().current_scene
-	if world == null or world.name != "DemoStore":
+	var world := current_world()
+	if world == null:
 		return
 	var player := (
 		world.get_node_or_null(NodePath("%s%s" % [PLAYER_NODE_PREFIX, id])) as PlayerController
@@ -254,7 +276,7 @@ func _admission_accepted(user_id: String) -> void:
 		return
 	account_id = user_id
 	var attempt := _attempt
-	get_tree().change_scene_to_file("res://scenes/maps/demo_store.tscn")
+	get_tree().change_scene_to_file(WORLD_SCENE)
 	await get_tree().process_frame
 	var result := await Api.request("/api/market/world")
 	if attempt != _attempt:
@@ -279,14 +301,36 @@ func _client_ready() -> void:
 		_spawn_player.rpc_id(
 			id, peer_id, _players[peer_id].global_position, _players[peer_id].display_name
 		)
-	var spawn := Vector3(
-		float(_players.size() % 5) * 1.2 - 2.4, 1, floorf(float(_players.size()) / 5.0) * 1.2
-	)
+	var spawn := _choose_spawn()
 	_spawn_player_local(id, spawn, str(_identities[id].name))
-	for other: int in _identities:
-		if admitted(other) and (_identities[other].ready as bool):
-			_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
+	for other in _ready_peers():
+		_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
 	_entered.rpc_id(id)
+
+
+## Picks a Marker3D in the "spawn_point" group (placed in the map scene) that no
+## player is standing on. When every point is taken, players share them in turn.
+func _choose_spawn() -> Vector3:
+	var points: Array[Vector3] = []
+	for node: Node in get_tree().get_nodes_in_group("spawn_point"):
+		if node is Node3D:
+			points.append((node as Node3D).global_position)
+	if points.is_empty():
+		push_warning("No spawn_point markers in the current scene; spawning at the origin.")
+		return Vector3(0, 1, 0)
+	for point in points:
+		var free := true
+		# Untyped: a freed node in _players would error on a typed loop variable.
+		for player: Variant in _players.values():
+			if (
+				is_instance_valid(player)
+				and (player as Node3D).global_position.distance_to(point) < SPAWN_CLEARANCE
+			):
+				free = false
+				break
+		if free:
+			return point
+	return points[_players.size() % points.size()]
 
 
 @rpc("authority", "reliable")
@@ -296,6 +340,7 @@ func _entered() -> void:
 
 
 func _process(_delta: float) -> void:
+	_flush_pending_spawns()
 	if not is_dedicated() or not multiplayer.has_multiplayer_peer():
 		return
 	for id: int in _connected_at.keys():
@@ -303,6 +348,20 @@ func _process(_delta: float) -> void:
 			multiplayer.multiplayer_peer.disconnect_peer(id)
 	if Time.get_ticks_msec() >= _next_check:
 		_revalidate()
+
+
+func _flush_pending_spawns() -> void:
+	# Spawns received before DemoStore was the current scene are queued by
+	# _spawn_player_local; replay them once the world exists.
+	if _pending_spawns.is_empty():
+		return
+	if current_world() == null:
+		return
+	var spawns := _pending_spawns
+	var empty: Array[PlayerSpawn] = []
+	_pending_spawns = empty
+	for spawn in spawns:
+		_spawn_player_local(spawn.peer_id, spawn.position, spawn.display_name)
 
 
 func _revalidate() -> void:
@@ -356,46 +415,33 @@ func _command(command: Dictionary) -> void:
 	if previous.get("command") == command:
 		payload = previous.payload as Dictionary
 	elif op == "place":
-		if (
-			typeof(command.get("x")) not in [TYPE_FLOAT, TYPE_INT]
-			or typeof(command.get("y")) not in [TYPE_FLOAT, TYPE_INT]
-			or typeof(command.get("z", -1.94)) not in [TYPE_FLOAT, TYPE_INT]
-			or typeof(command.get("yaw", 0.0)) not in [TYPE_FLOAT, TYPE_INT]
-		):
-			_command_result.rpc_id(
-				id,
-				{
-					"requestId": command.get("requestId"),
-					"status": 422,
-					"data": {"message": "Invalid frame transform"}
-				}
-			)
-			_commands.erase(id)
+		for key: String in ["x", "y", "z"]:
+			if typeof(command.get(key)) not in [TYPE_FLOAT, TYPE_INT]:
+				_reject_command(id, command.get("requestId"), "Invalid frame transform")
+				return
+		if typeof(command.get("yaw", 0.0)) not in [TYPE_FLOAT, TYPE_INT]:
+			_reject_command(id, command.get("requestId"), "Invalid frame transform")
 			return
 		var position := Vector3(
 			command.get("x", NAN) as float,
 			command.get("y", NAN) as float,
-			command.get("z", -1.94) as float
+			command.get("z", NAN) as float
 		)
 		var reason := Market.validate_position(
 			position,
 			_players[id].camera.global_position,
 			_players[id],
 			false,
-			str(command.get("surfaceId", "demo-board")),
+			str(command.get("surfaceId", "")),
 			command.get("yaw", 0.0) as float
 		)
 		if not reason.is_empty():
-			_command_result.rpc_id(
-				id,
-				{"requestId": command.get("requestId"), "status": 422, "data": {"message": reason}}
-			)
-			_commands.erase(id)
+			_reject_command(id, command.get("requestId"), reason)
 			return
 		payload.merge(
 			{
 				"worldId": "demo_store",
-				"surfaceId": str(command.get("surfaceId", "demo-board")),
+				"surfaceId": str(command.get("surfaceId", "")),
 				"x": position.x,
 				"y": position.y,
 				"z": position.z,
@@ -421,6 +467,13 @@ func _command(command: Dictionary) -> void:
 		Market.poll_world()
 
 
+func _reject_command(id: int, request_id: Variant, message: String) -> void:
+	_command_result.rpc_id(
+		id, {"requestId": request_id, "status": 422, "data": {"message": message}}
+	)
+	_commands.erase(id)
+
+
 @rpc("authority", "reliable")
 func _command_result(result: Dictionary) -> void:
 	if not result.get("requestId") is String:
@@ -441,9 +494,8 @@ func world_snapshot(data: Dictionary) -> void:
 
 
 func broadcast_snapshot(data: Dictionary) -> void:
-	for id: int in _identities:
-		if admitted(id) and (_identities[id].ready as bool):
-			world_snapshot.rpc_id(id, data)
+	for id in _ready_peers():
+		world_snapshot.rpc_id(id, data)
 
 
 @rpc("authority", "reliable")
@@ -452,8 +504,8 @@ func _spawn_player(peer_id: int, spawn_position: Vector3, display_name: String) 
 
 
 func _spawn_player_local(peer_id: int, spawn_position: Vector3, display_name: String) -> void:
-	var world := get_tree().current_scene
-	if world == null or world.name != "DemoStore":
+	var world := current_world()
+	if world == null:
 		var pending_spawn := PlayerSpawn.new()
 		pending_spawn.peer_id = peer_id
 		pending_spawn.position = spawn_position
@@ -486,8 +538,8 @@ func _despawn_player_local(peer_id: int) -> void:
 		if pending_spawn.peer_id != peer_id:
 			remaining_spawns.append(pending_spawn)
 	_pending_spawns = remaining_spawns
-	var world := get_tree().current_scene
-	if world == null or world.name != "DemoStore":
+	var world := current_world()
+	if world == null:
 		return
 	var player := world.get_node_or_null(NodePath("%s%s" % [PLAYER_NODE_PREFIX, peer_id]))
 	if player != null:

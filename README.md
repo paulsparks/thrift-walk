@@ -226,3 +226,44 @@ Make sure to use Visual Studio Code as your editor:
 - Exec Path: (Your VSCode executable path)
 - Exec Flags: {project} --goto {file}:{line}:{col}
 - Use External Editor: On
+
+##### Display surfaces (tables and walls)
+
+Items are placed on nodes in the `display_surface` group, each with
+`metadata/surface_id` (unique, e.g. `lobby-table`) and `metadata/surface_kind`
+(`table` for 3D models, `wall` for image frames). Placements are saved relative
+to their surface, so you can move or rotate a table or wall in the editor and
+saved items follow it.
+
+- **Adding a surface:** add the node with a new `surface_id`, then add that ID
+  to `SURFACES` in `web/src/lib/market/validation.ts`.
+- **Don't scale surfaces.** The usable area is a fixed size (3.6 × 1.4 m for
+  tables, 5.4 × 2.2 m on walls), set by `TABLE_*` / `WALL_*` in
+  `game/scripts/store/market.gd` and the matching constants in `validation.ts`.
+  A scaled surface logs a warning, and its usable area doesn't change. To
+  resize, change those numbers in both files.
+- **Player spawns** are the `Marker3D` nodes in the `spawn_point` group (under
+  `SpawnPoints` in `demo_store.tscn`). Move or add markers to change where
+  players appear.
+
+##### Game/API version check
+
+The game and the web API share a protocol version, so a browser tab still
+running an old game build can't misread data after a deploy. It is defined in
+two places, which must match:
+
+- `GAME_PROTOCOL` in `web/src/lib/market/validation.ts`
+- `PROTOCOL` in `game/scripts/app/api.gd`
+
+The game sends it in an `X-Thrift-Protocol` header. The API checks it when the
+game joins the world (`/api/market/ticket`) and reads it (`/api/market/world`).
+On a mismatch it returns `426` and the game shows an "Update required" screen
+with a Reload button. The dedicated game server sends the same header, and every
+`/api/market/server/*` call checks it too, so an old game server stops working
+rather than serving data in the old format.
+
+Bump both numbers in the same change whenever a deploy changes what the game
+sends or how it reads responses (for example, version 2 moved placements to
+surface-local coordinates). Deploy the web app and the dedicated game server
+together: the old game server can't reach the API once the web app is updated,
+and restarting it is what disconnects open tabs so they see the reload message.

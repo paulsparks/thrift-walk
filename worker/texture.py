@@ -6,12 +6,12 @@ transfer the wrong side's color where simplification moves surfaces together.
 
 import logging
 import os
-import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
 
+from blender import run_blender
 from diagnostics import stage, timed
 
 log = logging.getLogger("pipeline")
@@ -152,23 +152,7 @@ def export_textured_glb(
     np.savez(source, vertices=vertices, triangles=triangles)
     report(86)
     with stage("uv_unwrap"):
-        subprocess.run(
-            [
-                os.environ.get("BLENDER_BIN", "blender"),
-                "--background",
-                "-noaudio",
-                "--factory-startup",
-                "--python-exit-code",
-                "1",
-                "--python",
-                str(Path(__file__).with_name("unwrap_texture.py")),
-                "--",
-                str(source.resolve()),
-                str(unwrapped.resolve()),
-            ],
-            check=True,
-            timeout=120,
-        )
+        run_blender("unwrap_texture.py", source, unwrapped, timeout=120)
     with np.load(unwrapped) as data:
         uv, indices = data["uv"], data["indices"]
     if len(indices) != triangles.size or not np.array_equal(indices, triangles.ravel()):

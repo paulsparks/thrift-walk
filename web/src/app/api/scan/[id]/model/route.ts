@@ -2,9 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { resolveScanPath } from "@/lib/scan-storage";
-
-import { readFile } from "node:fs/promises";
+import { readScanAsset } from "@/lib/scan-storage";
 
 export const runtime = "nodejs";
 
@@ -29,20 +27,16 @@ export async function GET(
     }
 
     const preview = req.nextUrl.searchParams.get("preview") === "1";
-    let file: Buffer;
-    try {
-        file = await readFile(
-            resolveScanPath(preview ? `${id}/preview.png` : job.glbPath),
-        );
-    } catch {
+    const asset = await readScanAsset(id, job.glbPath, preview);
+    if (!asset) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
 
     const filename = `${job.name.replace(/[^\w.-]+/g, "_") || "model"}.glb`;
 
-    return new Response(new Uint8Array(file), {
+    return new Response(asset.data, {
         headers: {
-            "Content-Type": preview ? "image/png" : "model/gltf-binary",
+            "Content-Type": asset.contentType,
             "Content-Disposition": `inline; filename="${preview ? "preview.png" : filename}"`,
             "Cache-Control": "private, max-age=0, must-revalidate",
         },

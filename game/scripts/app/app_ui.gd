@@ -43,6 +43,7 @@ func _ready() -> void:
 	InputMode.store_requested.connect(refresh_inventory)
 	Api.session_ended.connect(_expired)
 	Api.account_changed.connect(_account_changed)
+	Api.client_outdated.connect(_outdated)
 	Server.connection_error.connect(_connection_error)
 	Server.placement_result.connect(_placement_result)
 	Market.refreshed.connect(_world_refreshed)
@@ -87,13 +88,7 @@ func _build_root() -> void:
 	wash.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	wash.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_loading_overlay.add_child(wash)
-	var spinner := LoadingSpinner.new()
-	_loading_overlay.add_child(spinner)
-	spinner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
-	spinner.offset_left = -20
-	spinner.offset_top = -20
-	spinner.offset_right = 20
-	spinner.offset_bottom = 20
+	_centered_spinner(_loading_overlay)
 	_hint = Label.new()
 	_hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
 	_hint.position = Vector2(-340, -88)
@@ -102,6 +97,17 @@ func _build_root() -> void:
 	_hint.add_theme_stylebox_override("normal", MarketTheme.surface(MarketTheme.PAPER, 18, 12))
 	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_root.add_child(_hint)
+
+
+func _centered_spinner(parent: Control) -> LoadingSpinner:
+	var spinner := LoadingSpinner.new()
+	parent.add_child(spinner)
+	spinner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	spinner.offset_left = -20
+	spinner.offset_top = -20
+	spinner.offset_right = 20
+	spinner.offset_bottom = 20
+	return spinner
 
 
 func _reset(title: String, height: float = 360.0) -> void:
@@ -161,7 +167,13 @@ func label(text: String, parent: Node = null) -> Label:
 	return node
 
 
-func button(text: String, action: Callable, parent: Node = null, disabled: bool = false) -> Button:
+func button(
+	text: String,
+	action: Callable,
+	parent: Node = null,
+	disabled: bool = false,
+	primary: bool = false
+) -> Button:
 	var node := Button.new()
 	node.text = text
 	node.disabled = disabled
@@ -169,11 +181,7 @@ func button(text: String, action: Callable, parent: Node = null, disabled: bool 
 	node.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	node.pressed.connect(action)
 	(parent if parent else _box).add_child(node)
-	if (
-		text in ["Resume", "Sign in", "Create store", "Place", "Add items in browser"]
-		or text.begins_with("Continue as")
-		or text.begins_with("View listing")
-	):
+	if primary:
 		MarketTheme.primary(node)
 	return node
 
@@ -199,7 +207,16 @@ func _mode_changed() -> void:
 	if mode == InputMode.Mode.PAUSE:
 		_reset("Paused")
 		label("The market is still live.")
-		button("Resume", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING)).grab_focus()
+		(
+			button(
+				"Resume",
+				func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING),
+				null,
+				false,
+				true
+			)
+			. grab_focus()
+		)
 		button("Exit", sign_out)
 	elif mode == InputMode.Mode.CONNECTING:
 		_reset("Connecting")
@@ -227,7 +244,7 @@ func _check_login() -> void:
 		return
 	if (result.status as int) == 200:
 		_reset("Welcome back", WELCOME_HEIGHT)
-		button("Continue as " + str(Api.user.name), _connect_world).grab_focus()
+		button("Continue as " + str(Api.user.name), _connect_world, null, false, true).grab_focus()
 		button("Use another account", sign_out)
 	elif (result.status as int) == 401:
 		_login_form()
@@ -245,7 +262,7 @@ func _login_form(message: String = "") -> void:
 	label("Password")
 	_password = field("Password")
 	_password.secret = true
-	button("Sign in", _sign_in)
+	button("Sign in", _sign_in, null, false, true)
 	var links := HBoxContainer.new()
 	_box.add_child(links)
 	button("Create account", func() -> void: Api.open_browser("/sign-up"), links)
@@ -312,6 +329,18 @@ func _connection_error(message: String) -> void:
 			get_tree().change_scene_to_file("res://scenes/app/login.tscn")
 			_check_login()
 	)
+
+
+func _outdated(message: String) -> void:
+	Server.disconnect_game()
+	Market.cancel()
+	InputMode.set_mode(InputMode.Mode.CONNECTING)
+	_reset("Update required")
+	_status.text = message
+	if OS.has_feature("web"):
+		button("Reload", func() -> void: JavaScriptBridge.eval("window.location.reload()"))
+	else:
+		_status.text = "The game was updated. Install the latest version to keep playing."
 
 
 func _account_changed() -> void:
@@ -522,13 +551,9 @@ func _render_inventory(stale: bool = false) -> void:
 			or item.get("externalUrl") == null
 			or item.get("_image_unavailable", false)
 		):
-			action = button(
-				"Finish setup ↗",
-				func() -> void: Api.open_browser("/my-store?store=" + _selected.uri_encode()),
-				row
-			)
+			action = button("Finish setup ↗", _open_store_page, row)
 		else:
-			action = button("Place", func() -> void: _place(item), row, stale)
+			action = button("Place", func() -> void: _place(item), row, stale, true)
 		action.custom_minimum_size.x = 112
 		action.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	var footer := HBoxContainer.new()
@@ -536,12 +561,12 @@ func _render_inventory(stale: bool = false) -> void:
 	label("Manage your items on the website.", footer).add_theme_color_override(
 		"font_color", MarketTheme.MUTED
 	)
-	button(
-		"Add items in browser",
-		func() -> void: Api.open_browser("/my-store?store=" + _selected.uri_encode()),
-		footer
-	)
+	button("Add items in browser", _open_store_page, footer, false, true)
 	_inventory_scroll.set_deferred("scroll_vertical", _scroll)
+
+
+func _open_store_page() -> void:
+	Api.open_browser("/my-store?store=" + _selected.uri_encode())
 
 
 func _thumbnail(id: String, parent: Node, large: bool = false, scan: bool = false) -> void:
@@ -550,13 +575,7 @@ func _thumbnail(id: String, parent: Node, large: bool = false, scan: bool = fals
 	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	parent.add_child(rect)
-	var spinner := LoadingSpinner.new()
-	rect.add_child(spinner)
-	spinner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
-	spinner.offset_left = -20
-	spinner.offset_top = -20
-	spinner.offset_right = 20
-	spinner.offset_bottom = 20
+	var spinner := _centered_spinner(rect)
 	var loaded := await Market.texture(id, not large, scan)
 	if is_instance_valid(rect):
 		spinner.queue_free()
@@ -575,7 +594,7 @@ func _new_store() -> void:
 	label("Store name")
 	var name_field := field("Store name", str(Api.user.get("name", "My")) + "’s Store")
 	name_field.max_length = 120
-	button("Create store", func() -> void: _create_store(name_field.text))
+	button("Create store", func() -> void: _create_store(name_field.text), null, false, true)
 	button("Back", refresh_inventory)
 	name_field.grab_focus()
 
@@ -734,7 +753,13 @@ func _render_details() -> void:
 		_status.text = _error
 	var url := str(_details.get("externalUrl", ""))
 	if url.begins_with("https://") and not url.get_slice("/", 2).contains("@"):
-		button("View listing on " + url.get_slice("/", 2), func() -> void: Api.open_browser(url))
+		button(
+			"View listing on " + url.get_slice("/", 2),
+			func() -> void: Api.open_browser(url),
+			null,
+			false,
+			true
+		)
 	button(
 		"Remove from wishlist" if _wishlist_saved else "Add to wishlist",
 		_toggle_wishlist,

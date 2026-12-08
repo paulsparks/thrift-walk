@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { trusted } from "@/lib/market/service";
+import { WORLD_ID } from "@/lib/market/validation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +16,7 @@ export async function GET(req: Request) {
     }
     try {
         await db.worldRevision.findUniqueOrThrow({
-            where: { id: "demo_store" },
+            where: { id: WORLD_ID },
             select: { id: true },
         });
         return Response.json(

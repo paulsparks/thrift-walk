@@ -12,10 +12,19 @@ import os
 import re
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import psycopg
 import requests
+
+from scan_jobs import (
+    JOB_ID,
+    complete,
+    delete_photos,
+    fail,  # keeps photos for investigation; the user can delete the failed scan
+    postgres_url,
+    remove_job_folder,
+)
 
 log = logging.getLogger("runpod-dispatcher")
 ORIGIN = os.environ.get("PUBLIC_ORIGIN", "").rstrip("/")
@@ -35,19 +44,11 @@ if (
 LOCK_ID = 684391572
 TTL = 3600
 START_TIMEOUT = 180
-
-
-def postgres_url(url):
-    """Remove Prisma's schema option, which psycopg/libpq does not accept."""
-    parts = urlsplit(url)
-    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "schema"]
-    return urlunsplit(parts._replace(query=urlencode(query)))
+MAX_ACTIVE = 3  # concurrent Runpod jobs; matches the endpoint's worker limit
 
 
 def signed_url(secret, method, job_id, filename, expires):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id) or not re.fullmatch(
-        r"[A-Za-z0-9.-]+", filename
-    ):
+    if not JOB_ID.fullmatch(job_id) or not re.fullmatch(r"[A-Za-z0-9.-]+", filename):
         raise ValueError("Invalid transfer path")
     message = f"{method}\n{job_id}\n{filename}\n{expires}"
     token = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
@@ -59,50 +60,37 @@ def signed_url(secret, method, job_id, filename, expires):
 def receipt_valid(folder):
     try:
         manifest = json.loads((folder / "result.json").read_text())
+        files = {}
         for name in ("model.glb", "preview.png"):
-            if (
-                hashlib.sha256((folder / name).read_bytes()).hexdigest()
-                != manifest[name]
-            ):
+            files[name] = (folder / name).read_bytes()
+            if hashlib.sha256(files[name]).hexdigest() != manifest[name]:
                 return False
-        model = (folder / "model.glb").read_bytes()
-        preview = (folder / "preview.png").read_bytes()
-        return model[:4] == b"glTF" and preview[:8] == b"\x89PNG\r\n\x1a\n"
+        return (
+            files["model.glb"][:4] == b"glTF"
+            and files["preview.png"][:8] == b"\x89PNG\r\n\x1a\n"
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
 def finish(conn, root, job_id, photos):
-    conn.execute(
-        "UPDATE scan_job SET status='Completed', progress=100, \"glbPath\"=%s, \"updatedAt\"=now() WHERE id=%s AND status='Processing'",
-        (f"{job_id}/model.glb", job_id),
-    )
-    for rel in photos:
-        path = (root / rel).resolve()
-        if path.is_relative_to(root):
-            path.unlink(missing_ok=True)
+    # Also resumes cleanup of an already Completed scan, so the result is unused.
+    complete(conn, job_id, f"{job_id}/model.glb")
+    delete_photos(root, photos)
     conn.execute(
         "UPDATE scan_job SET \"imagePaths\"='{}' WHERE id=%s AND status='Completed'",
         (job_id,),
     )
 
 
-def fail(conn, job_id, message):
-    # Preserve photos for investigation; user can delete the failed scan.
-    conn.execute(
-        "UPDATE scan_job SET status='Failed', error=%s, \"updatedAt\"=now() WHERE id=%s AND status='Processing'",
-        (message, job_id),
-    )
-
-
-def cancel_inactive(conn, base, session):
+def cancel_inactive(conn, base, session, root):
     # The journal deliberately survives scan deletion. Retrying cancellation is
     # safe; never discard a remote ID just because the user's row is gone.
-    rows = conn.execute("""SELECT d.job_id, d.remote_id FROM scan_runpod_dispatch d
+    rows = conn.execute("""SELECT d.job_id, d.remote_id, j.status FROM scan_runpod_dispatch d
         LEFT JOIN scan_job j ON j.id=d.job_id
         WHERE (j.id IS NULL OR j.status IN ('Cancelled','Failed'))
         AND d.remote_id IS NOT NULL AND d.cancelled_at IS NULL""").fetchall()
-    for job_id, remote_id in rows:
+    for job_id, remote_id, status in rows:
         try:
             response = session.post(
                 f"{base}/cancel/{quote(remote_id, safe='')}", timeout=10
@@ -113,6 +101,11 @@ def cancel_inactive(conn, base, session):
                 "UPDATE scan_runpod_dispatch SET cancelled_at=now() WHERE job_id=%s",
                 (job_id,),
             )
+            # The web app leaves a canceled in-progress scan's folder for us,
+            # since the remote job was still using it. It has stopped now, and
+            # transfers are refused for non-Processing jobs.
+            if status == "Cancelled":
+                remove_job_folder(root, job_id)
         except requests.RequestException:
             log.warning("Remote cancellation pending for scan %s", job_id)
     # Unknown submissions remain recoverable until their remote TTL has passed.
@@ -123,6 +116,13 @@ def cancel_inactive(conn, base, session):
 
 def tick(conn, root, endpoint, secret, session):
     base = f"https://api.runpod.ai/v2/{endpoint}"
+    _poll_processing(conn, root, base, session)
+    cancel_inactive(conn, base, session, root)
+    _resume_cleanup(conn, root)
+    _submit_pending(conn, base, secret, session)
+
+
+def _poll_processing(conn, root, base, session):
     rows = conn.execute("""SELECT j.id, j."imagePaths", d.remote_id,
         extract(epoch from d.expires_at)::bigint,
         extract(epoch from d.created_at)::bigint, j.progress FROM scan_job j
@@ -193,16 +193,21 @@ def tick(conn, root, endpoint, secret, session):
                 "UPDATE scan_job SET progress=GREATEST(progress,%s), \"updatedAt\"=now() WHERE id=%s AND status='Processing'",
                 (min(95, max(5, progress)), job_id),
             )
-    cancel_inactive(conn, base, session)
-    # Resume cleanup after a crash between publishing and deleting originals.
+
+
+def _resume_cleanup(conn, root):
+    """Resume cleanup after a crash between publishing and deleting originals."""
     for job_id, photos in conn.execute("""SELECT j.id,j."imagePaths" FROM scan_job j
         JOIN scan_runpod_dispatch d ON d.job_id=j.id
         WHERE j.status='Completed' AND cardinality(j."imagePaths")>0""").fetchall():
         finish(conn, root, job_id, photos)
+
+
+def _submit_pending(conn, base, secret, session):
     active = conn.execute(
         "SELECT count(*) FROM scan_job j JOIN scan_runpod_dispatch d ON d.job_id=j.id WHERE j.status='Processing'"
     ).fetchone()[0]
-    for _ in range(max(0, 3 - active)):
+    for _ in range(max(0, MAX_ACTIVE - active)):
         # Durable journal precedes the network request. Restart never re-submits it.
         with conn.transaction():
             row = conn.execute("""SELECT id,"imagePaths" FROM scan_job WHERE status='Pending'

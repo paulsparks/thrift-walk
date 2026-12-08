@@ -4,7 +4,9 @@ import Image from "next/image";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { SCANS_QUERY_KEY, type ScanSummary } from "@/lib/scan-config";
+import { fetchScans } from "@/components/scan-list";
+import { itemThumbnailUrl } from "@/lib/format";
+import { SCANS_QUERY_KEY } from "@/lib/scan-config";
 
 type Store = { id: string; name: string };
 type Item = {
@@ -84,17 +86,31 @@ export function OwnerInventory({ name }: { name: string }) {
             window.removeEventListener("focus", focus);
         };
     }, [refresh]);
+    // Runs one store/item change with the shared busy and error handling.
+    async function mutate(
+        fn: () => Promise<void>,
+        onError?: () => Promise<void>,
+    ) {
+        setBusy(true);
+        setError("");
+        try {
+            await fn();
+        } catch (e) {
+            setError((e as Error).message);
+            await onError?.();
+        } finally {
+            setBusy(false);
+        }
+    }
     async function createStore(e: React.FormEvent) {
         e.preventDefault();
         if (busy) return;
-        setBusy(true);
-        setError("");
         if (createRequest.current.name !== storeName)
             createRequest.current = {
                 name: storeName,
                 id: crypto.randomUUID(),
             };
-        try {
+        await mutate(async () => {
             const s = await api("stores", "POST", {
                 name: storeName,
                 requestId: createRequest.current.id,
@@ -103,11 +119,7 @@ export function OwnerInventory({ name }: { name: string }) {
             await refresh();
             createRequest.current = { name: "", id: "" };
             setCreating(false);
-        } catch (e) {
-            setError((e as Error).message);
-        } finally {
-            setBusy(false);
-        }
+        });
     }
     async function remove(item: Item) {
         if (
@@ -117,32 +129,23 @@ export function OwnerInventory({ name }: { name: string }) {
             )
         )
             return;
-        setBusy(true);
-        setError("");
-        try {
+        await mutate(async () => {
             await api("item", "DELETE", {
                 id: item.id,
                 storeId: selected,
                 requestId: crypto.randomUUID(),
             });
             await refresh();
-        } catch (e) {
-            setError((e as Error).message);
-            await refresh();
-        } finally {
-            setBusy(false);
-        }
+        }, refresh);
     }
     async function deleteStore() {
         if (!deleting || busy) return;
-        setBusy(true);
-        setError("");
         if (deleteRequest.current.storeId !== deleting.id)
             deleteRequest.current = {
                 storeId: deleting.id,
                 id: crypto.randomUUID(),
             };
-        try {
+        await mutate(async () => {
             await api("stores", "DELETE", {
                 id: deleting.id,
                 requestId: deleteRequest.current.id,
@@ -153,11 +156,7 @@ export function OwnerInventory({ name }: { name: string }) {
             setSelected("");
             setItems([]);
             await refresh();
-        } catch (e) {
-            setError((e as Error).message);
-        } finally {
-            setBusy(false);
-        }
+        });
     }
     return (
         <main className="mx-auto w-full max-w-6xl space-y-8 px-4 py-10 sm:px-6 sm:py-14">
@@ -344,11 +343,7 @@ export function OwnerInventory({ name }: { name: string }) {
                             {item.imageAssetId || item.scanJobId ? (
                                 <Image
                                     unoptimized
-                                    src={
-                                        item.scanJobId
-                                            ? `/api/media/models/${item.scanJobId}?preview=1`
-                                            : `/api/media/${item.imageAssetId}?thumb=1`
-                                    }
+                                    src={itemThumbnailUrl(item)}
                                     alt={item.name}
                                     fill
                                     sizes="(max-width: 639px) 100vw, (max-width: 1023px) 50vw, 33vw"
@@ -487,11 +482,7 @@ function ItemForm({
     const [scanJobId, setScanJobId] = useState(item.scanJobId || "");
     const scans = useQuery({
         queryKey: SCANS_QUERY_KEY,
-        queryFn: async (): Promise<ScanSummary[]> => {
-            const response = await fetch("/api/scan", { cache: "no-store" });
-            if (!response.ok) throw new Error("Could not load your scans.");
-            return (await response.json()).scans;
-        },
+        queryFn: fetchScans,
         enabled: mediaType === "model",
     });
     const completedScans = (scans.data || []).filter(

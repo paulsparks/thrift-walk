@@ -44,6 +44,9 @@ export interface ScanSummary {
     createdAt: string;
 }
 
+/** Statuses of a scan that is waiting or being processed. */
+export const SCAN_ACTIVE_STATUSES: ScanStatus[] = ["Pending", "Processing"];
+
 export function isScanActive(status: ScanStatus) {
-    return status === "Pending" || status === "Processing";
+    return SCAN_ACTIVE_STATUSES.includes(status);
 }

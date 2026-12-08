@@ -31,13 +31,60 @@ export function listingUrl(value: unknown): string {
         fail(422, "INVALID_URL", "Use HTTPS without embedded credentials.");
     return url.href;
 }
-// These bounds mirror the lobby surfaces and game-side reach/occlusion checks.
+// The only world. Its WorldRevision row is created by migrations.
+export const WORLD_ID = "demo_store";
+
+// Version of the contract between the game client and this API. Bump it (here
+// and PROTOCOL in game/scripts/app/api.gd) whenever a deploy changes what the
+// game sends or how it must read responses, so tabs still running the old
+// build are told to reload instead of misreading data.
+//   2: placements are stored in surface-local coordinates.
+export const GAME_PROTOCOL = 2;
+export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
+export function requireGameProtocol(req: Request) {
+    if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))
+        fail(
+            426,
+            "CLIENT_OUTDATED",
+            "The game was updated. Reload this page to keep playing.",
+        );
+}
+
+// Display surfaces in the world. Each must match a node in the game scene in the
+// "display_surface" group with the same metadata/surface_id and surface_kind.
+// Placements are stored in that node's local space, so a surface can be moved
+// or rotated in the editor without changing anything here. Adding a new surface
+// means adding a scene node with a unique surface_id and listing it here.
+export type SurfaceKind = "table" | "wall";
+const SURFACES: Record<string, SurfaceKind> = {
+    "lobby-table": "table",
+    "demo-board": "wall",
+};
+export function surfaceKind(surfaceId: unknown): SurfaceKind | undefined {
+    return typeof surfaceId === "string" && Object.hasOwn(SURFACES, surfaceId)
+        ? SURFACES[surfaceId]
+        : undefined;
+}
+
+// Surface-local bounds by kind. These mirror market.gd (TABLE_* / WALL_*).
+// Table: local origin at the base center, top at y = 0.9, 3.6 × 1.4 m top.
+// Wall: local origin at the wall center, frames sit on the front face at z = 0.06.
+const TABLE_HALF_X = 1.8;
+const TABLE_HALF_Z = 0.7;
+const TABLE_TOP = 0.9;
+const WALL_HALF_X = 2.7;
+const WALL_HALF_Y = 1.1;
+const WALL_FRONT = 0.06;
+
+// Half of an item's axis-aligned footprint (0.6 m square) rotated by yaw.
+export function footprintHalf(yaw: number) {
+    return 0.3 * (Math.abs(Math.cos(yaw)) + Math.abs(Math.sin(yaw)));
+}
+
 export function placement(value: Record<string, unknown>) {
-    const table = value.surfaceId === "lobby-table";
-    if (
-        value.worldId !== "demo_store" ||
-        (!table && value.surfaceId !== "demo-board")
-    )
+    const kind = surfaceKind(value.surfaceId);
+    const table = kind === "table";
+    if (value.worldId !== WORLD_ID || !kind)
         fail(422, "INVALID_SURFACE", "Choose a display wall or table.");
     const { x, y, z, yaw } = value;
     if (
@@ -53,15 +100,14 @@ export function placement(value: Record<string, unknown>) {
         yaw: yaw as number,
     };
     const grid = table ? [p.x, p.z] : [p.x, p.y];
-    const half = 0.3 * (Math.abs(Math.cos(p.yaw)) + Math.abs(Math.sin(p.yaw)));
+    const half = footprintHalf(p.yaw);
     const outside = table
-        ? Math.abs(p.x) > 1.8 - half ||
-          Math.abs(p.z - 2.4) > 0.7 - half + 0.00001 ||
-          Math.abs(p.y - 0.9) > 0.001
-        : Math.abs(p.x) > 2.7 ||
-          p.y < 0.7 ||
-          p.y > 2.9 ||
-          Math.abs(p.z + 1.94) > 0.001;
+        ? Math.abs(p.x) > TABLE_HALF_X - half ||
+          Math.abs(p.z) > TABLE_HALF_Z - half + 0.00001 ||
+          Math.abs(p.y - TABLE_TOP) > 0.001
+        : Math.abs(p.x) > WALL_HALF_X + 0.00001 ||
+          Math.abs(p.y) > WALL_HALF_Y + 0.00001 ||
+          Math.abs(p.z - WALL_FRONT) > 0.001;
     if (
         outside ||
         (table ? Math.abs(p.yaw) > Math.PI + 0.00001 : p.yaw !== 0) ||

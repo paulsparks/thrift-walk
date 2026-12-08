@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { Pool } from "pg";
 import sharp from "sharp";
 
-import { listingUrl, placement } from "@/lib/market/validation";
+import { GAME_PROTOCOL, listingUrl, placement } from "@/lib/market/validation";
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -30,7 +30,10 @@ const request = (cookie: string, method = "POST") =>
 const serverRequest = () =>
     new Request(`${origin}/api/market/server/place`, {
         method: "POST",
-        headers: { authorization: `Bearer ${secret}` },
+        headers: {
+            authorization: `Bearer ${secret}`,
+            "x-thrift-protocol": String(GAME_PROTOCOL),
+        },
     });
 async function rejects(fn: () => Promise<unknown>, status: number) {
     await assert.rejects(
@@ -394,8 +397,8 @@ test("marketplace authorization, persistence and races", async (t) => {
         worldId: "demo_store",
         surfaceId: "demo-board",
         x: 0,
-        y: 1.5,
-        z: -1.94,
+        y: -0.3,
+        z: 0.06,
         yaw: 0,
     };
     const placements = await Promise.allSettled(
@@ -1160,7 +1163,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                     surfaceId: "lobby-table",
                     x: 0,
                     y: 0.9,
-                    z: 2.4,
+                    z: 0,
                     yaw: Math.PI / 4,
                     itemId: modelItem?.id,
                     sessionId: b.sessionId,
@@ -1213,7 +1216,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                             surfaceId: "lobby-table",
                             x: 0,
                             y: 0.9,
-                            z: 2.4,
+                            z: 0,
                             itemId: modelItem?.id,
                             sessionId: b.sessionId,
                             requestId: randomUUID(),
@@ -1396,7 +1399,7 @@ test("reject unsafe links and forged geometry", () => {
         { x: NaN },
         { x: Infinity },
         { x: 2.8 },
-        { y: 0.6 },
+        { y: -1.2 },
         { x: 0.15 },
         { yaw: 1 },
         { surfaceId: "anywhere" },
@@ -1406,8 +1409,8 @@ test("reject unsafe links and forged geometry", () => {
                 worldId: "demo_store",
                 surfaceId: "demo-board",
                 x: 0,
-                y: 1.5,
-                z: -1.94,
+                y: -0.3,
+                z: 0.06,
                 yaw: 0,
                 ...bad,
             }),
@@ -1420,20 +1423,20 @@ test("table geometry rejects edge overhang and forged heights", () => {
         surfaceId: "lobby-table",
         x: 0,
         y: 0.9,
-        z: 2.4,
+        z: 0,
         yaw: 0,
     };
-    assert.deepEqual(placement(valid), { x: 0, y: 0.9, z: 2.4, yaw: 0 });
+    assert.deepEqual(placement(valid), { x: 0, y: 0.9, z: 0, yaw: 0 });
     for (const invalid of [
         { x: 1.6 },
-        { z: 1.9 },
-        { z: 2.9 },
+        { z: -0.5 },
+        { z: 0.5 },
         { y: 1 },
-        { z: 2.45 },
+        { z: 0.05 },
         { yaw: 7 },
         { yaw: NaN },
         { x: 1.5, yaw: Math.PI / 4 },
-        { z: 2.8, yaw: Math.PI / 4 },
+        { z: 0.4, yaw: Math.PI / 4 },
     ])
         assert.throws(() => placement({ ...valid, ...invalid }));
 });
