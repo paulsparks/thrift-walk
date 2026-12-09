@@ -60,10 +60,8 @@ func _ready() -> void:
 	player.velocity = Vector3.ZERO
 	player._update_head_bob(1.0 / 60)
 	check(is_equal_approx(player.camera.position.y, 0.2), "lowered eye height")
-	check(
-		is_equal_approx(player.playermodel.position.y - 1.1 * player.playermodel.scale.y, -1.2),
-		"remote model feet stay fixed"
-	)
+	check(is_equal_approx(player.playermodel.position.y, -1.19), "model feet stay on the floor")
+	check(player.playermodel.crouch_weight > 0.0, "the body starts to crouch with the stance")
 	var ceiling_a := obstacle(Vector3(0.15, 0.6, 0), Vector3(0.3, 0.2, 1))
 	var ceiling_b := obstacle(Vector3(-0.15, 0.6, 0), Vector3(0.3, 0.2, 1))
 	await settle()

@@ -2,6 +2,7 @@
 
 [ext_resource type="Script" uid="uid://bpfqwc2r0ndb6" path="res://scripts/player/player_controller.gd" id="1_u1fqc"]
 [ext_resource type="PackedScene" uid="uid://dlk2mefjr4hyc" path="res://scenes/objects/player/player_ui.tscn" id="2_ykyjo"]
+[ext_resource type="Script" path="res://scripts/player/player_avatar.gd" id="3_avatar"]
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_3nt6g"]
 radius = 0.3
@@ -14,10 +15,6 @@ radius = 0.3
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_rgylw"]
 radius = 0.3
 height = 1.4
-
-[sub_resource type="CapsuleMesh" id="CapsuleMesh_2cf6m"]
-radius = 0.3
-height = 2.2
 
 [node name="Player" type="CharacterBody3D" unique_id=424197166]
 script = ExtResource("1_u1fqc")
@@ -38,8 +35,8 @@ shape = SubResource("CapsuleShape3D_rgylw")
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
 fov = 81.9
 
-[node name="Playermodel" type="MeshInstance3D" parent="." unique_id=1989190144]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.09999998, 0)
-mesh = SubResource("CapsuleMesh_2cf6m")
+[node name="Playermodel" type="Node3D" parent="." unique_id=1989190144]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -1.19, 0)
+script = ExtResource("3_avatar")
 
 [node name="PlayerUI" parent="." unique_id=1317581980 instance=ExtResource("2_ykyjo")]

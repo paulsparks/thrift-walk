@@ -51,7 +51,7 @@ var _last_collider: CollisionObject3D = null
 
 @onready var camera: Camera3D = $Camera3D
 @onready var ui: Control = $PlayerUI
-@onready var playermodel: MeshInstance3D = $Playermodel
+@onready var playermodel: PlayerAvatar = $Playermodel
 
 
 func _ready() -> void:
@@ -81,6 +81,8 @@ func _ready() -> void:
 	_server_position = global_position
 	_movement = PlayerMovement.new(self, camera)
 	_view = PlayerView.new(camera, ui)
+	playermodel.set_shirt(PlayerAvatar.shirt_for(display_name))
+	playermodel.set_animating(not Server.is_dedicated())
 	InputMode.look.connect(_touch_look)
 	_update_local_presentation()
 
@@ -97,11 +99,7 @@ func _update_local_presentation() -> void:
 	var is_local := _is_local_controller()
 	_view.set_local_control(is_local)
 	# Your own body is never drawn, but it still casts a shadow.
-	playermodel.cast_shadow = (
-		GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
-		if is_local
-		else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	)
+	playermodel.set_first_person(is_local)
 	_nameplate.visible = not is_local
 
 
@@ -332,9 +330,10 @@ func _update_head_bob(delta: float) -> void:
 		is_on_floor() if multiplayer.is_server() or _is_local_controller() else _server_on_floor
 	)
 	_view.update_head_bob(delta, velocity, grounded, _movement.crouched)
-	# Match the remaining 1.4-unit collider while keeping the feet at y=-1.2.
-	playermodel.scale.y = 1.4 / 2.2 if _movement.crouched else 1.0
-	playermodel.position.y = -0.5 if _movement.crouched else -0.1
+	if playermodel.is_animating():
+		# The body turns with the yaw, so its animation wants the velocity in
+		# the player's own frame (walking backwards plays the walk in reverse).
+		playermodel.update_motion(delta, basis.inverse() * velocity, _movement.crouched)
 	_nameplate.position.y = 0.85 if _movement.crouched else 1.65
 	_speech.position.y = _nameplate.position.y + 0.14
 	if _speech.visible and Time.get_ticks_msec() >= _speech_until:
