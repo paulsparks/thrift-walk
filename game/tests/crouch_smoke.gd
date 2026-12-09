@@ -136,10 +136,16 @@ func network_check(host_player: PlayerController) -> void:
 	var id := client.get_unique_id()
 	host_player.controlling_peer_id = id
 	client_player.controlling_peer_id = id
-	Server._identities[id] = {"checked": Time.get_ticks_msec(), "ready": false}
+	Server._identities[id] = {
+		"checked": Time.get_ticks_msec(), "ready": false, "userId": "user-a", "sessionId": "s"
+	}
 	check(Server.admitted(id), "fixture satisfies server admission")
 	client_player._submit_input.rpc_id(1, 10, Vector2.ZERO, false, true, 0.0, 0.0, true)
 	await settle()
+	check(
+		(Server._identities[id] as Dictionary).has("heard"),
+		"the server notes when a player's input arrives"
+	)
 	host_player._simulate_server(1.0 / 60)
 	check(host_player._movement.crouched, "crouch intent reaches authoritative simulation")
 	host_player._sync_state.rpc_id(id, host_player.position, Vector3.ZERO, 0.0, 0.0, true, 10, true)
@@ -166,8 +172,56 @@ func network_check(host_player: PlayerController) -> void:
 		not host_player._wants_crouch and not host_player._movement.crouched,
 		"stale connection releases intent safely"
 	)
+	await session_checks(id, client)
 	Server._identities.clear()
 	client.close()
 	host.close()
 	multiplayer.multiplayer_peer = null
 	get_tree().set_multiplayer(null, client_root.get_path())
+
+
+## What the server does with a player when the backend is away, and when the
+## same account joins a second time.
+func session_checks(id: int, client: WebSocketMultiplayerPeer) -> void:
+	for status: int in [0, 408, 429, 500, 502, 503]:
+		check(Api.is_outage(status), "%d is the backend being away" % status)
+	for status: int in [200, 401, 403, 404, 409, 426]:
+		check(not Api.is_outage(status), "%d is an answer" % status)
+	var base_url := Api.base_url
+	# Nothing listens here, so every request fails without an answer.
+	Api.base_url = "http://127.0.0.1:1"
+	Server._next_check = Time.get_ticks_msec() + 60000
+	await Server._validate_peer(id)
+	check(Server.admitted(id), "a backend outage does not drop a freshly confirmed player")
+	check(
+		Server._next_check <= Time.get_ticks_msec() + Server.SESSION_RETRY_MS,
+		"and the session is asked about again soon"
+	)
+	# Another tab on the same account is turned away while this one is live.
+	Server.heard(id)
+	check(not Server._make_room("user-a"), "a live connection keeps its account's place")
+	check(Server._make_room("user-b"), "another account is not in the way")
+	check(Server.admitted(id), "and the live connection is left alone")
+	# A connection that has gone quiet gives way: its player is rejoining.
+	Server._identities[id].heard = Time.get_ticks_msec() - Server.SILENT_MS
+	check(Server._make_room("user-a"), "a silent connection gives way to its account")
+	check(not Server._identities.has(id), "and is forgotten")
+	for tick in 120:
+		await get_tree().physics_frame
+		if client.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
+			break
+	check(
+		client.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED,
+		"and is disconnected"
+	)
+	check(not id in multiplayer.get_peers(), "and is gone from the server's peers")
+	# An outage only excuses a session for as long as it was recently confirmed,
+	# and an answer of "no" is never excused.
+	var now := Time.get_ticks_msec()
+	Server._identities[id] = {"checked": now - Server.SESSION_WINDOW_MS + 1000}
+	check(Server._rides_out(id, 502, now), "an outage is ridden out inside the window")
+	check(not Server._rides_out(id, 401, now), "an ended session is not")
+	check(not Server._rides_out(id, 403, now), "nor a refused one")
+	check(not Server._rides_out(id, 502, now + 1000), "nor an outage past the window")
+	Server._identities.erase(id)
+	Api.base_url = base_url

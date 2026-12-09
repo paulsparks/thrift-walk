@@ -31,6 +31,7 @@ func _ready() -> void:
 	_check_signs(stalls)
 	_check_placement_rules()
 	_check_snapshots()
+	_check_panel()
 	print("STALL_SMOKE_PASS" if not _failed else "STALL_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
 
@@ -270,6 +271,46 @@ func _check_snapshots() -> void:
 	check(Market.apply_snapshot(personal), "personal snapshot applies")
 	check(str(Market.my_stall().get("storeId", "")) == "store-a", "claim read from snapshot")
 	Market.clear()
+
+
+## The claim panel has to know the player's stores before it says they have none.
+func _check_panel() -> void:
+	var panel := StallPanel.new()
+	var base_url := Api.base_url
+	# Refused before anything is sent, so the store list fails to load at once.
+	Api.base_url = "http://stores.invalid"
+	Market.stalls = {
+		"stall-4": {"stallId": "stall-4", "storeName": "Mine", "mine": true, "storeId": "store-a"}
+	}
+	panel.open("stall-4")
+	check(_panel_says("This is your stall"), "own stall opens")
+	check(not panel._stores_failed, "own stall does not ask for the store list")
+	# The player gives it up while its sign is still open.
+	Market.stalls.clear()
+	panel.world_refreshed()
+	check(panel._stores_failed, "a stall freed while its sign is open asks for the store list")
+	check(not _panel_says("You need a store"), "an unknown store list is not taken for no store")
+	check(_panel_says("could not be loaded"), "a failed store list says so")
+	panel.world_refreshed()
+	check(_panel_says("could not be loaded"), "a failed store list is not asked for in a loop")
+	panel._stores_known = true
+	panel._stores_failed = false
+	panel.world_refreshed()
+	check(_panel_says("You need a store"), "a loaded, empty store list means no store")
+	panel._stores = [{"id": "store-a", "name": "Vinyl Vault"}]
+	panel.world_refreshed()
+	check(_panel_says("Choose which of your stores"), "a loaded store can be chosen")
+	panel.open("stall-2")
+	check(panel._stores_failed, "opening a free stall asks for the store list again")
+	Api.base_url = base_url
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+
+
+func _panel_says(text: String) -> bool:
+	for node: Node in (AppUI.get("_box") as Node).find_children("*", "Label", true, false):
+		if text in (node as Label).text:
+			return true
+	return false
 
 
 func check(ok: bool, description: String) -> void:

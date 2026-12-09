@@ -15,6 +15,14 @@ const CLAIM_REACH := 5.0
 # A stall is kept this long after its holder disconnects, so a dropped
 # connection or a page reload does not empty it.
 const STALL_GRACE_MS := 120000
+# A player stays admitted this long after their session was last confirmed.
+const SESSION_WINDOW_MS := 30000
+# How soon a session check is repeated when the backend could not be reached.
+const SESSION_RETRY_MS := 5000
+# Players send their input every frame. A connection that has sent nothing for
+# this long is taken for dead when its account joins again: a phone that lost
+# its signal leaves its socket open here for minutes.
+const SILENT_MS := 10000
 
 
 class PlayerSpawn:
@@ -175,14 +183,49 @@ func _peer_disconnected(id: int) -> void:
 
 
 func admitted(id: int) -> bool:
-	if not _identities.has(id) or Time.get_ticks_msec() - (_identities[id].checked as int) >= 30000:
+	if (
+		not _identities.has(id)
+		or Time.get_ticks_msec() - (_identities[id].checked as int) >= SESSION_WINDOW_MS
+	):
 		return false
+	return _open(id)
+
+
+## Whether this peer's socket is connected and open.
+func _open(id: int) -> bool:
 	if not multiplayer.has_multiplayer_peer() or not id in multiplayer.get_peers():
 		return false
 	var transport := multiplayer.multiplayer_peer as WebSocketMultiplayerPeer
-	return (
-		transport != null and transport.get_peer(id).get_ready_state() == WebSocketPeer.STATE_OPEN
-	)
+	var socket := transport.get_peer(id) if transport != null else null
+	return socket != null and socket.get_ready_state() == WebSocketPeer.STATE_OPEN
+
+
+## Notes that this player just sent something.
+func heard(id: int) -> void:
+	if _identities.has(id):
+		_identities[id].heard = Time.get_ticks_msec()
+
+
+## Makes sure no other connection is playing as this account. A live one stays,
+## and the answer is false. One that has gone quiet is dropped: its player is
+## most likely the one joining now, after losing the connection.
+func _make_room(user_id: String) -> bool:
+	for other: int in _identities.keys():
+		if str((_identities[other] as Dictionary).get("userId", "")) != user_id:
+			continue
+		var silent := (
+			Time.get_ticks_msec() - ((_identities[other] as Dictionary).get("heard", 0) as int)
+		)
+		if _open(other) and silent < SILENT_MS:
+			return false
+		if multiplayer.has_multiplayer_peer() and other in multiplayer.get_peers():
+			(multiplayer as SceneMultiplayer).disconnect_peer(other)
+			# Forced as well: a dead connection never answers a closing handshake,
+			# and would otherwise linger in the transport.
+			multiplayer.multiplayer_peer.disconnect_peer(other, true)
+		# Neither call is sure to announce the disconnect. Tidying up twice is harmless.
+		_peer_disconnected(other)
+	return true
 
 
 func sync_player(id: int, state: Dictionary) -> void:
@@ -263,19 +306,15 @@ func _admit(ticket: String) -> void:
 	var user_id := str(result.data.userId)
 	# No await between checking and recording identity: simultaneous redemptions
 	# are serialized here, including peers which have not announced readiness yet.
-	for other: int in _identities:
-		if str(_identities[other].userId) == user_id:
-			(
-				_admission_rejected
-				. rpc_id(
-					id,
-					"You are already in the market in another tab or window. Close it before joining here."
-				)
-			)
-			await get_tree().create_timer(0.5).timeout
-			if id in multiplayer.get_peers():
-				multiplayer.multiplayer_peer.disconnect_peer(id)
-			return
+	if not _make_room(user_id):
+		_admission_rejected.rpc_id(
+			id,
+			"You are already in the market in another tab or window. Close it before joining here."
+		)
+		await get_tree().create_timer(0.5).timeout
+		if id in multiplayer.get_peers():
+			multiplayer.multiplayer_peer.disconnect_peer(id)
+		return
 	_identities[id] = {
 		"sessionId": result.data.sessionId,
 		"userId": user_id,
@@ -287,6 +326,7 @@ func _admit(ticket: String) -> void:
 			. left(80)
 		),
 		"checked": Time.get_ticks_msec(),
+		"heard": Time.get_ticks_msec(),
 		"ready": false
 	}
 	_admission_accepted.rpc_id(id, user_id)
@@ -324,6 +364,7 @@ func _client_ready() -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if not admitted(id) or (_identities[id].ready as bool):
 		return
+	heard(id)
 	_identities[id].ready = true
 	for peer_id in _players:
 		_spawn_player.rpc_id(
@@ -408,12 +449,24 @@ func _validate_peer(id: int) -> void:
 	_validating.erase(id)
 	if not _identities.has(id) or str(_identities[id].sessionId) != sid:
 		return
-	if (result.status as int) == 200:
-		_identities[id].checked = Time.get_ticks_msec()
+	var status := result.status as int
+	var now := Time.get_ticks_msec()
+	if status == 200:
+		_identities[id].checked = now
+	elif _rides_out(id, status, now):
+		_next_check = mini(_next_check, now + SESSION_RETRY_MS)
 	else:
-		_identities[id].checked = -30000
-		_session_failed.rpc_id(id, (result.status as int) == 401)
+		_identities[id].checked = -SESSION_WINDOW_MS
+		_session_failed.rpc_id(id, status == 401)
 		multiplayer.multiplayer_peer.disconnect_peer(id)
+
+
+## Whether a player whose session check failed this way stays for now. The
+## backend not answering (a restart, a deploy) says nothing about the session,
+## so it is asked again soon. That only lasts while the last good answer is
+## recent: admitted() already stops trusting the player once it is not.
+func _rides_out(id: int, status: int, now: int) -> bool:
+	return Api.is_outage(status) and now - (_identities[id].checked as int) < SESSION_WINDOW_MS
 
 
 @rpc("authority", "reliable")

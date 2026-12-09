@@ -1,4 +1,5 @@
 """Transfer boundaries, isolated artifacts, and restart-safe dispatch behavior."""
+import ast
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ os.environ.setdefault("PUBLIC_ORIGIN", "https://app.example.com")
 
 import runpod_dispatcher as dispatch
 import runpod_handler as worker
+import scan_jobs
 
 
 class Transfers(unittest.TestCase):
@@ -93,7 +95,7 @@ class Transfers(unittest.TestCase):
 class DispatchRecovery(unittest.TestCase):
     def test_prisma_schema_option_is_removed_without_losing_libpq_options(self):
         self.assertEqual(
-            dispatch.postgres_url("postgresql://user:pass@localhost/db?schema=public&sslmode=require"),
+            scan_jobs.postgres_url("postgresql://user:pass@localhost/db?schema=public&sslmode=require"),
             "postgresql://user:pass@localhost/db?sslmode=require",
         )
 
@@ -127,6 +129,78 @@ class DispatchRecovery(unittest.TestCase):
         session = MagicMock()
         dispatch.tick(conn, Path("/tmp"), "endpoint", "s" * 32, session)
         session.post.assert_not_called()
+
+    def test_canceled_scan_without_a_remote_id_still_loses_its_folder(self):
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = [("scan-1", None, "Cancelled")]
+        session = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "scan-1"
+            folder.mkdir()
+            (folder / "0.jpg").write_bytes(b"original")
+            dispatch.cancel_inactive(conn, "https://api.example.com", session, Path(tmp))
+            self.assertFalse(folder.exists())
+        # Nothing to stop remotely, and the journal must not select it again.
+        session.post.assert_not_called()
+        self.assertIn("cancelled_at IS NULL", conn.execute.call_args_list[0].args[0])
+        self.assertIn("SET cancelled_at", conn.execute.call_args_list[1].args[0])
+
+    def test_a_folder_waits_for_its_remote_job_to_be_canceled(self):
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = [("scan-1", "remote-1", "Cancelled")]
+        session = MagicMock()
+        session.post.side_effect = requests.Timeout()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "scan-1"
+            folder.mkdir()
+            dispatch.cancel_inactive(conn, "https://api.example.com", session, Path(tmp))
+            self.assertTrue(folder.exists())
+
+
+class Connection(unittest.TestCase):
+    def test_the_session_clock_is_set_to_utc(self):
+        with patch.object(scan_jobs.psycopg, "connect") as connect:
+            conn = scan_jobs.connect("postgresql://localhost/db?schema=public")
+        connect.assert_called_once_with("postgresql://localhost/db", autocommit=True)
+        conn.execute.assert_called_once_with("SET TIME ZONE 'UTC'")
+
+    def test_a_connection_that_cannot_be_set_up_is_closed(self):
+        with patch.object(scan_jobs.psycopg, "connect") as connect:
+            connect.return_value.execute.side_effect = RuntimeError("refused")
+            with self.assertRaises(RuntimeError):
+                scan_jobs.connect("postgresql://localhost/db")
+        connect.return_value.close.assert_called_once_with()
+
+
+class Image(unittest.TestCase):
+    def test_every_module_the_image_runs_is_copied_into_it(self):
+        """A module the pipeline imports but the image lacks only fails at scan time."""
+        worker_dir = Path(__file__).parent
+        copied = set()
+        for line in (worker_dir / "Dockerfile.runpod").read_text().splitlines():
+            if line.startswith("COPY "):
+                copied.update(
+                    Path(word).name for word in line.split()[1:-1] if word.endswith(".py")
+                )
+        allowed = {
+            Path(line[1:]).name
+            for line in (worker_dir / "Dockerfile.runpod.dockerignore").read_text().splitlines()
+            if line.startswith("!") and line.endswith(".py")
+        }
+        self.assertIn("pipeline.py", copied)
+        self.assertEqual(copied - allowed, set(), "copied but excluded by the dockerignore")
+        for name in sorted(copied):
+            for node in ast.walk(ast.parse((worker_dir / name).read_text())):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    modules = [node.module]
+                else:
+                    continue
+                for module in modules:
+                    local = module.split(".")[0] + ".py"
+                    if (worker_dir / local).exists():
+                        self.assertIn(local, copied, f"{name} imports {local}")
 
 
 if __name__ == "__main__":

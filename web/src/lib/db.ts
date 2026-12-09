@@ -13,7 +13,13 @@ import { type SchemaType, schema } from "~/zenstack/schema";
 import type { auth } from "./auth";
 import { marketProcedures } from "./market/procedures";
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// Times are stored as UTC in columns without a time zone, and SQL that reads
+// the clock (now(), CURRENT_TIMESTAMP defaults) does so in the session's zone.
+// Pin it, or a server set to any other zone compares them hours apart.
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    options: "-c timezone=UTC",
+});
 
 export const db: ClientContract<SchemaType> = new ZenStackClient(schema, {
     procedures: marketProcedures,

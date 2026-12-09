@@ -219,6 +219,7 @@ func _submit_input(
 		return
 	if multiplayer.get_remote_sender_id() != controlling_peer_id:
 		return
+	Server.heard(controlling_peer_id)
 	if sequence <= _last_received_input_sequence:
 		return
 	if (

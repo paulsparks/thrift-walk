@@ -37,6 +37,7 @@ func _ready() -> void:
 	_check_buttons()
 	await _check_use()
 	await _check_menus()
+	_check_held()
 	await _check_placing()
 	await _check_layout()
 	_check_mouse()
@@ -174,6 +175,29 @@ func _check_menus() -> void:
 	check(column.anchor_top == 0.0 and column.anchor_bottom == 0.0, "chat sits at the top by touch")
 	InputMode.set_mode(InputMode.Mode.PLAYING)
 	await get_tree().process_frame
+
+
+## A menu opening lets go of what the touch controls hold, and nothing else:
+## the same actions held from a keyboard are not theirs to release.
+func _check_held() -> void:
+	var held: Array[String] = ["forwards", "jump", "sprint", "crouch"]
+	for action in held:
+		Input.action_press(action)
+	InputMode.set_mode(InputMode.Mode.STORE)
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	for action in held:
+		check(Input.is_action_pressed(action), action + " held by a key outlasts a menu")
+		Input.action_release(action)
+	var center: Vector2 = _controls.call("_stick_center")
+	var jump := _at("jump")
+	_touch(0, center, true)
+	_drag(0, center + Vector2(0, -90), Vector2(0, -90))
+	_touch(2, jump, true)
+	check(_walk().y < -0.8 and Input.is_action_pressed("jump"), "walking and jumping by touch")
+	InputMode.set_mode(InputMode.Mode.STORE)
+	check(_walk() == Vector2.ZERO, "the stick is let go when a menu opens")
+	check(not Input.is_action_pressed("jump"), "and so is jump")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
 
 
 func _check_placing() -> void:

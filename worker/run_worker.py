@@ -32,7 +32,7 @@ import redis
 import scan_jobs
 from pipeline import run_pipeline
 from preview import generate_preview
-from scan_jobs import JOB_ID, complete, postgres_url, remove_job_folders
+from scan_jobs import JOB_ID, complete, remove_job_folders
 
 # Must match SCAN_QUEUE in web/src/lib/scan-config.ts
 QUEUE = "scan:jobs"
@@ -280,7 +280,7 @@ def main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     storage_root = Path(require_env("SCAN_STORAGE_DIR")).resolve()
-    database_url = postgres_url(require_env("DATABASE_URL"))
+    database_url = require_env("DATABASE_URL")
     queue = redis.Redis.from_url(
         require_env("REDIS_URL"),
         decode_responses=True,
@@ -293,7 +293,7 @@ def main() -> None:
     try:
         while True:
             try:
-                with psycopg.connect(database_url, autocommit=True) as conn:
+                with scan_jobs.connect(database_url) as conn:
                     recover(conn, queue)
                     log.info("Waiting for scans on %s...", QUEUE)
                     last_cleanup = float("-inf")

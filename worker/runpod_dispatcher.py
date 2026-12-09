@@ -14,15 +14,14 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-import psycopg
 import requests
 
 from scan_jobs import (
     JOB_ID,
     complete,
+    connect,
     delete_photos,
     fail,  # keeps photos for investigation; the user can delete the failed scan
-    postgres_url,
     remove_job_folder,
 )
 
@@ -86,17 +85,22 @@ def finish(conn, root, job_id, photos):
 def cancel_inactive(conn, base, session, root):
     # The journal deliberately survives scan deletion. Retrying cancellation is
     # safe; never discard a remote ID just because the user's row is gone.
+    # A canceled scan with no remote ID has nothing to stop remotely, but its
+    # folder is still ours to remove. Submission runs on this same loop, so a
+    # missing ID here will not arrive later.
     rows = conn.execute("""SELECT d.job_id, d.remote_id, j.status FROM scan_runpod_dispatch d
         LEFT JOIN scan_job j ON j.id=d.job_id
         WHERE (j.id IS NULL OR j.status IN ('Cancelled','Failed'))
-        AND d.remote_id IS NOT NULL AND d.cancelled_at IS NULL""").fetchall()
+        AND (d.remote_id IS NOT NULL OR j.status='Cancelled')
+        AND d.cancelled_at IS NULL""").fetchall()
     for job_id, remote_id, status in rows:
         try:
-            response = session.post(
-                f"{base}/cancel/{quote(remote_id, safe='')}", timeout=10
-            )
-            if response.status_code != 404:
-                response.raise_for_status()
+            if remote_id:
+                response = session.post(
+                    f"{base}/cancel/{quote(remote_id, safe='')}", timeout=10
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
             conn.execute(
                 "UPDATE scan_runpod_dispatch SET cancelled_at=now() WHERE job_id=%s",
                 (job_id,),
@@ -291,7 +295,7 @@ def main():
         )
     with (
         requests.Session() as session,
-        psycopg.connect(postgres_url(database_url), autocommit=True) as conn,
+        connect(database_url) as conn,
     ):
         session.headers["Authorization"] = "Bearer " + os.environ["RUNPOD_API_KEY"]
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_ID,)).fetchone()[

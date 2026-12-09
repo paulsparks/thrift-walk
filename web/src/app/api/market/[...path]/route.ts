@@ -37,7 +37,10 @@ async function handle(
         const { path } = await ctx.params;
         const internal = path.length === 2 && path[0] === "server";
         const op = path.at(-1) || "";
-        const operation = operations[op];
+        // Own entries only: "constructor" and the like are on every object.
+        const operation = Object.hasOwn(operations, op)
+            ? operations[op]
+            : undefined;
         if (
             internal
                 ? req.method !== "POST"
