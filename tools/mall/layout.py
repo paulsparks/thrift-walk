@@ -95,10 +95,15 @@ MATERIALS: dict[str, Surface] = {
     "blue_dark": Surface(_BLUE_DARK, 0.8, detail="grain"),
     # The building itself.
     "wall_cream": Surface(_CREAM, 0.85, detail="plaster"),
+    "wall_night": Surface(_BLUE_DARK, 0.85, detail="plaster"),
     "panel_blue": Surface(_BLUE, 0.55, detail="panel"),
+    "panel_teal_dark": Surface(_TEAL_DARK, 0.55, detail="panel"),
     "ceiling": Surface(_CHARCOAL_SOFT, 0.95, detail="ceiling"),
     "carpet_blue": Surface(_BLUE, 1.0, detail="carpet"),
     "carpet_blue_dark": Surface(_BLUE_DARK, 1.0, detail="carpet"),
+    "carpet_charcoal": Surface(_CHARCOAL_SOFT, 1.0, detail="carpet"),
+    "carpet_coral": Surface(_CORAL, 1.0, detail="carpet"),
+    "carpet_teal": Surface(_TEAL_DARK, 1.0, detail="carpet"),
     "tile_cream": _tile(_CREAM),
     "tile_cream_shade": _tile(_CREAM_SHADE),
     "tile_blue": _tile(_BLUE),
@@ -114,6 +119,8 @@ MATERIALS: dict[str, Surface] = {
     "water": Surface(mix("secondary", "neutral", 0.15), 0.08, 0.35),
     "glass_night": Surface(mix("muted", "primary", 0.55), 0.1, 0.25),
     "leaf": Surface(_TEAL, 0.6, two_sided=True),
+    # The roulette table's cloth.
+    "felt": Surface(_TEAL_DARK, 1.0, detail="carpet"),
 }
 
 # --- Fixed display surface sizes --------------------------------------------
@@ -243,3 +250,99 @@ LOBBY_BENCHES = [
     (4.7, 1.0, -90.0),
 ]
 LOBBY_ARCADES = [(-10.55, 0.4, 90.0), (-10.55, 1.5, 90.0), (-10.55, 2.6, 90.0)]
+
+# --- The casino ----------------------------------------------------------------
+# A room beyond the lobby's front wall, reached through the entrance doors
+# under the EXIT sign. It runs from CASINO_START_Z towards +Z.
+
+DOOR_HALF_WIDTH = 1.6  # the doorway through the lobby's front wall
+DOOR_HEIGHT = 3.0
+CASINO_HALF_WIDTH = 8.4
+CASINO_DEPTH = 13.2
+CASINO_START_Z = LOBBY_FRONT_Z + WALL  # 10.2
+CASINO_END_Z = CASINO_START_Z + CASINO_DEPTH  # 23.4
+CASINO_CEILING = 5.0
+CASINO_LINING = 0.06  # the casino's own face on the lobby's front wall
+
+# Slot machines stand against the side walls, facing the room: 1-4 on the
+# left as you come in from the lobby (x > 0), 5-8 on the right. (x, z, yaw).
+SLOT_SIZE = (0.8, 1.95, 0.7)  # width, height, depth; a machine faces +Z
+_SLOT_X = CASINO_HALF_WIDTH - 0.42
+SLOT_MACHINES = [(_SLOT_X, z, -90.0) for z in (13.0, 15.0, 17.0, 19.0)] + [
+    (-_SLOT_X, z, 90.0) for z in (13.0, 15.0, 17.0, 19.0)
+]
+# The reel window on a machine's front, in the machine's own space: its
+# center, and the width and height of the glass. game/scripts/casino draws
+# the reels there.
+SLOT_WINDOW = (0.0, 1.2, 0.152)
+SLOT_WINDOW_SIZE = (0.6, 0.42)
+
+# The roulette table stands in the middle of the room, its long side along X.
+# In its own space the wheel is at the -X end and the betting layout runs
+# towards +X, to be read from the +Z side; the map turns the table half way
+# round so that side faces the door. (x, y, z, yaw).
+ROULETTE_TABLE = (0.0, 0.0, 17.2, 180.0)
+ROULETTE_TOP = 0.92  # height of the felt
+ROULETTE_HALF = (2.5, 0.95)  # half length (x) and half width (z) of the top
+ROULETTE_RAIL = 0.12  # width of the padded rail around the top
+ROULETTE_WHEEL = (-1.58, 0.0)  # wheel center on the table (x, z)
+ROULETTE_WHEEL_RADIUS = 0.6  # of the spinning part
+ROULETTE_BALL_RADIUS = 0.47  # where the ball rests in a pocket
+ROULETTE_BALL_TRACK = 0.66  # where it runs before it drops
+# Pockets clockwise as seen from above, the way a European wheel is numbered.
+# game/scripts/casino/roulette.gd has the same list.
+ROULETTE_POCKETS = [
+    0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36, 11, 30, 8, 23, 10,
+    5, 24, 16, 33, 1, 20, 14, 31, 9, 22, 18, 29, 7, 28, 12, 35, 3, 26,
+]  # fmt: skip
+ROULETTE_REDS = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+
+# The betting layout painted on the felt, in the table's own space. Numbers
+# run 1-36 in twelve columns of three along +X; a player standing at the +Z
+# side reads 1, 2, 3 going away from them. Zero sits at the wheel end.
+ROULETTE_CELL = (0.22, 0.26)  # a number's box: along x, along z
+ROULETTE_GRID_X = -0.56  # where the first column starts
+ROULETTE_GRID_Z = 0.19  # the near edge of the number grid (numbers go to -Z)
+ROULETTE_OUTSIDE = 0.2  # depth (z) of each row of outside bets
+
+
+def roulette_spots() -> list[tuple[str, float, float, float, float]]:
+    """Every place a bet can go: (name, center x, center z, size x, size z) in
+    the table's space, in the order the game numbers them: the numbers 0-36,
+    then red, black, odd, even, low, high, the three dozens and the three
+    columns (see game/scripts/casino/roulette.gd)."""
+    cw, cd = ROULETTE_CELL
+    gx, gz = ROULETTE_GRID_X, ROULETTE_GRID_Z
+    spots = [("0", gx - cw / 2, gz - 1.5 * cd, cw, 3 * cd)]
+    for number in range(1, 37):
+        column, row = (number - 1) // 3, (number - 1) % 3
+        spots.append(
+            (str(number), gx + (column + 0.5) * cw, gz - (row + 0.5) * cd, cw, cd)
+        )
+    out = ROULETTE_OUTSIDE
+    # Even-money bets in the row nearest the player, dozens between them and
+    # the numbers.
+    even_z, dozen_z = gz + 1.5 * out, gz + 0.5 * out
+    order = {"low": 0, "even": 1, "red": 2, "black": 3, "odd": 4, "high": 5}
+    for name in ("red", "black", "odd", "even", "low", "high"):
+        spots.append((name, gx + (order[name] + 0.5) * 2 * cw, even_z, 2 * cw, out))
+    for dozen in range(3):
+        spots.append(
+            (f"dozen{dozen + 1}", gx + (dozen + 0.5) * 4 * cw, dozen_z, 4 * cw, out)
+        )
+    # Column bets at the far end of each row of numbers.
+    for row in range(3):
+        spots.append(
+            (f"column{row + 1}", gx + 12.5 * cw, gz - (row + 0.5) * cd, cw, cd)
+        )
+    return spots
+
+
+# The board hanging over the table that says how the round stands: its
+# center and size (width, height, thickness), in the table's space.
+ROULETTE_SIGN = (0.4, 2.75, 0.0)
+ROULETTE_SIGN_SIZE = (2.6, 0.62, 0.08)
+
+# Furniture: (x, z) of the palms in the corners by the back wall.
+CASINO_PALMS = [(-7.5, 22.5), (7.5, 22.5)]
+CASINO_LIGHT = (0.0, 4.4, 17.3)  # the one light that casts shadows

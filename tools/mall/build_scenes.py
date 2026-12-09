@@ -30,6 +30,7 @@ MATERIALS = "res://resources/materials/mall/"
 TEXTURES = "res://resources/textures/mall/"
 STORE = "res://scenes/objects/store/"
 PROPS = "res://scenes/objects/mall/"
+CASINO = "res://scenes/objects/casino/"
 FONT = "res://resources/fonts/SimplyMono-Bold.ttf"
 
 
@@ -434,6 +435,183 @@ def stall() -> Scene:
     return scene
 
 
+# --- The casino ----------------------------------------------------------------------
+
+
+def interact(scene: Scene, parent: str, tooltip: str) -> None:
+    scene.node(
+        "InteractComponent",
+        "Node",
+        parent,
+        script=scene.ext("Script", "res://scripts/interactive/interact_component.gd"),
+        tooltip=quote(tooltip),
+    )
+
+
+def slot_machine() -> Scene:
+    """A slot machine. Its cabinet is plain scenery (the map merges all of
+    them into one mesh); the panel under Body is what lights up when a player
+    looks at the machine. slot_machine.gd draws the reels at Window."""
+    scene = Scene()
+    scene.node(
+        "SlotMachine",
+        "Node3D",
+        groups=["slot_machine"],
+        script=scene.ext("Script", "res://scripts/casino/slot_machine.gd"),
+        window_size=f"Vector2({num(L.SLOT_WINDOW_SIZE[0])}, {num(L.SLOT_WINDOW_SIZE[1])})",
+    )
+    scene.node("Model", parent=".", instance=MODELS + "slot_machine.glb")
+    body = scene.node("Body", "StaticBody3D", ".")
+    scene.colliders("slot_machine", body)
+    scene.node("Panel", parent=body, instance=MODELS + "slot_panel.glb")
+    interact(scene, body, "Play the slots")
+    scene.node("Window", "Marker3D", ".", transform=transform(*L.SLOT_WINDOW))
+    return scene
+
+
+def roulette_table() -> Scene:
+    """The roulette table. Model is scenery, merged into one mesh; the rail
+    under Body lights up when a player looks at the table; Wheel turns.
+    roulette_table.gd puts chips on the Spots and writes on the two signs."""
+    scene = Scene()
+    scene.node(
+        "RouletteTable",
+        "Node3D",
+        groups=["roulette_table"],
+        script=scene.ext("Script", "res://scripts/casino/roulette_table.gd"),
+        ball_track=num(L.ROULETTE_BALL_TRACK),
+        ball_pocket=num(L.ROULETTE_BALL_RADIUS),
+    )
+    scene.node(
+        "Model",
+        parent=".",
+        instance=MODELS + "roulette_table.glb",
+        groups=["batch_unit"],
+    )
+    body = scene.node("Body", "StaticBody3D", ".")
+    scene.colliders("roulette_table", body)
+    scene.node("Rail", parent=body, instance=MODELS + "roulette_rail.glb")
+    interact(scene, body, "Play roulette")
+    wx, wz = L.ROULETTE_WHEEL
+    scene.node(
+        "Wheel",
+        parent=".",
+        instance=MODELS + "roulette_wheel.glb",
+        transform=transform(wx, L.ROULETTE_TOP, wz),
+    )
+    spots = scene.node("Spots", "Node3D", ".")
+    for index, (_name, cx, cz, _sx, _sz) in enumerate(L.roulette_spots()):
+        scene.node(
+            f"Spot{index}",
+            "Marker3D",
+            spots,
+            transform=transform(cx, L.ROULETTE_TOP + 0.004, cz),
+        )
+    sx, sy, sz = L.ROULETTE_SIGN
+    face = L.ROULETTE_SIGN_SIZE[2] / 2 + 0.012
+    for name, side, yaw in (("Front", 1.0, 0.0), ("Back", -1.0, 180.0)):
+        label(
+            scene,
+            f"Sign{name}",
+            ".",
+            "PLACE YOUR BETS",
+            56,
+            0.004,
+            transform=transform(sx, sy + 0.09, sz + side * face, yaw),
+            modulate=color(L.PALETTE["neutral"]),
+        )
+        label(
+            scene,
+            f"Note{name}",
+            ".",
+            "Walk up and press E",
+            30,
+            0.004,
+            transform=transform(sx, sy - 0.17, sz + side * face, yaw),
+            modulate=color(L.PALETTE["secondary"]),
+        )
+    return scene
+
+
+def casino(scene: Scene, lights: str) -> None:
+    """Adds the casino beyond the lobby's front wall to the map."""
+    scene.node("CasinoShell", parent=".", instance=MODELS + "casino_shell.glb")
+    body = scene.node("CasinoBody", "StaticBody3D", ".")
+    scene.colliders("casino_shell", body)
+
+    warm = color(L.PALETTE["neutral"])
+    z0, z1 = L.CASINO_START_Z, L.CASINO_END_Z
+    # The one light here that casts shadows. Its range stops short of the
+    # lobby, so the lobby's models are not drawn again for it.
+    scene.node(
+        "Casino",
+        "OmniLight3D",
+        lights,
+        groups=["mall_shadow"],
+        transform=transform(*L.CASINO_LIGHT),
+        light_color=warm,
+        light_energy="1.0",
+        omni_range=num(L.CASINO_LIGHT[2] - z0 - 0.1),
+        **SHADOW,
+    )
+    scene.node(
+        "CasinoDoor",
+        "OmniLight3D",
+        lights,
+        transform=transform(0, 3.6, z0 + 2.0),
+        light_color=warm,
+        light_energy="0.5",
+        omni_range="6.0",
+    )
+    scene.node(
+        "CasinoNeon",
+        "OmniLight3D",
+        lights,
+        groups=["mall_flicker"],
+        transform=transform(0, 3.0, z1 - 1.4),
+        light_color=color(L.PALETTE["accent"]),
+        light_energy="0.7",
+        omni_range="7.0",
+    )
+    for name, side in (("Left", 1.0), ("Right", -1.0)):
+        scene.node(
+            f"CasinoSlots{name}",
+            "OmniLight3D",
+            lights,
+            groups=["mall_pulse"],
+            transform=transform(side * 6.4, 2.4, 16.0),
+            light_color=color(L.PALETTE["secondary"]),
+            light_energy="0.5",
+            omni_range="5.5",
+        )
+
+    room = scene.node("Casino", "Node3D", ".")
+    # "batch_unit": every machine's cabinet is drawn as part of one mesh.
+    machines = scene.node("SlotMachines", "Node3D", room, groups=["batch_unit"])
+    for number, (x, z, yaw) in enumerate(L.SLOT_MACHINES, start=1):
+        scene.node(
+            f"Slot{number}",
+            parent=machines,
+            instance=CASINO + "slot_machine.tscn",
+            transform=transform(x, 0, z, yaw),
+            number=str(number),
+        )
+    tx, ty, tz, tyaw = L.ROULETTE_TABLE
+    scene.node(
+        "Roulette",
+        parent=room,
+        instance=CASINO + "roulette_table.tscn",
+        transform=transform(tx, ty, tz, tyaw),
+    )
+    for index, (x, z) in enumerate(L.CASINO_PALMS, start=1):
+        scene.node(
+            f"Palm{index}",
+            parent=room,
+            instance=PROPS + "palm_planter.tscn",
+            transform=transform(x, 0, z, yaw=index * 71),
+        )
+
+
 # --- The map -------------------------------------------------------------------------
 
 # Shadow settings shared by every light that casts one. MallLighting turns the
@@ -620,6 +798,8 @@ def mall() -> Scene:
             number=str(number),
         )
 
+    casino(scene, lights)
+
     spawns = scene.node("SpawnPoints", "Node3D", ".")
     for index, (x, y, z) in enumerate(L.SPAWN_POINTS, start=1):
         scene.node(
@@ -650,6 +830,8 @@ def main() -> None:
         ("arcade_cabinet", "ArcadeCabinet"),
     ):
         prop(model, root).write(GAME / f"scenes/objects/mall/{model}.tscn")
+    slot_machine().write(GAME / "scenes/objects/casino/slot_machine.tscn")
+    roulette_table().write(GAME / "scenes/objects/casino/roulette_table.tscn")
     mall().write(GAME / "scenes/maps/retro_mall.tscn")
 
 

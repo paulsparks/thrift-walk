@@ -108,13 +108,18 @@ func _check_mall() -> void:
 	mall.queue_free()
 
 
-## How many surfaces (x) and triangles (y) are drawn below `root`. Works
-## outside the tree, where is_visible_in_tree does not.
+## How many surfaces (x) and triangles (y) of scenery are drawn below `root`.
+## Works outside the tree, where is_visible_in_tree does not. Models that a
+## script adds once the map is running (a slot machine's reels) are not
+## scenery, and are not counted: only what the scene files hold, and what the
+## batcher made of it.
 func _visible_surfaces(root: Node3D) -> Vector2i:
 	var count := Vector2i.ZERO
 	for node: Node in root.find_children("*", "MeshInstance3D", true, false):
 		var model := node as MeshInstance3D
 		if model.mesh == null or not _shown(model, root):
+			continue
+		if model.owner == null and model.name != &"StaticBatch":
 			continue
 		count += Vector2i(model.mesh.get_surface_count(), _triangles(model.mesh))
 	return count
