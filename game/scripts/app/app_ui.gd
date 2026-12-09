@@ -35,6 +35,8 @@ var _error := ""
 var _remove_command: Dictionary = {}
 var _remove_serial := 0
 var _stall := StallPanel.new()
+# How big the menu panel is for the casino game that is open.
+var _casino_size := Vector2(500, 520)
 # The browser build's sign-in form (HTML, so passwords can be autofilled).
 var _web_login := WebLogin.new()
 
@@ -135,6 +137,9 @@ func _reset(title: String, height: float = 360.0) -> void:
 	elif InputMode.mode == InputMode.Mode.STALL:
 		width = 520.0
 		_menu_height = 320.0
+	elif InputMode.mode == InputMode.Mode.CASINO:
+		width = _casino_size.x
+		_menu_height = _casino_size.y
 	if InputMode.mode == InputMode.Mode.PAUSE:
 		_menu_height = 350.0
 	_panel.custom_minimum_size.x = minf(width, get_viewport().get_visible_rect().size.x - 40)
@@ -146,7 +151,15 @@ func _reset(title: String, height: float = 360.0) -> void:
 	_box.add_child(header)
 	var heading := label(title, header)
 	heading.add_theme_font_size_override("font_size", 28)
-	if InputMode.mode in [InputMode.Mode.STORE, InputMode.Mode.DETAILS, InputMode.Mode.STALL]:
+	if (
+		InputMode.mode
+		in [
+			InputMode.Mode.STORE,
+			InputMode.Mode.DETAILS,
+			InputMode.Mode.STALL,
+			InputMode.Mode.CASINO
+		]
+	):
 		button("Close", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING), header)
 	_status = label("")
 	_status.add_theme_color_override("font_color", Color("96502f"))
@@ -214,7 +227,9 @@ func _mode_changed() -> void:
 	var mode := InputMode.mode
 	if mode != InputMode.Mode.LOGIN:
 		_web_login.hide()
-	_root.get_node("Dim").set("visible", not _in_world())
+	# The casino's panels leave the room bright: the wheel and the reels are
+	# worth watching behind them.
+	_root.get_node("Dim").set("visible", not _in_world() and mode != InputMode.Mode.CASINO)
 	_panel.visible = not _in_world()
 	_hint.visible = mode == InputMode.Mode.PLACING
 	if mode == InputMode.Mode.PAUSE:
@@ -801,6 +816,22 @@ func _placement_result(result: Dictionary) -> void:
 ## Opens the panel for a stall's sign: claim it, manage it, or see who has it.
 func show_stall(stall_id: String) -> void:
 	_stall.open(stall_id)
+
+
+## Opens a slot machine's panel: its reels, the bets and the paytable.
+func show_slots(machine: int) -> void:
+	_casino_size = Vector2(500, 520)
+	InputMode.set_mode(InputMode.Mode.CASINO)
+	_reset("Slot machine %d" % machine)
+	_box.add_child(SlotPanel.new(machine))
+
+
+## Opens the roulette table's panel: the round and the betting layout.
+func show_roulette() -> void:
+	_casino_size = Vector2(720, 440)
+	InputMode.set_mode(InputMode.Mode.CASINO)
+	_reset("Roulette")
+	_box.add_child(RoulettePanel.new())
 
 
 ## Opens the inventory on one store (used by the stall panel).

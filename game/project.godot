@@ -25,6 +25,7 @@ Market="*res://scripts/store/market.gd"
 AppUI="*res://scripts/app/app_ui.gd"
 Chat="*res://scripts/app/chat.gd"
 Tokens="*res://scripts/app/tokens.gd"
+Casino="*res://scripts/casino/casino.gd"
 Context="*res://scripts/interactive/context.gd"
 
 [debug]

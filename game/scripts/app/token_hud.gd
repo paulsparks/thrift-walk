@@ -99,7 +99,14 @@ func _refresh() -> void:
 	visible = (
 		Tokens.balance != Tokens.UNKNOWN
 		and (
-			InputMode.mode in [InputMode.Mode.PLAYING, InputMode.Mode.PLACING, InputMode.Mode.CHAT]
+			# In the casino as well: a player watches it while they bet.
+			InputMode.mode
+			in [
+				InputMode.Mode.PLAYING,
+				InputMode.Mode.PLACING,
+				InputMode.Mode.CHAT,
+				InputMode.Mode.CASINO
+			]
 		)
 	)
 	_count.text = amount_text(Tokens.balance)

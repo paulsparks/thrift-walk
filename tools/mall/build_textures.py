@@ -5,14 +5,16 @@ Run from the repository root (needs numpy, nothing else):
     python3 tools/mall/build_textures.py
 
 Outputs game/resources/textures/mall/<detail>_{albedo,normal,roughness}.png for
-every entry of `layout.DETAILS`, plus water_normal.png, each with the Godot
-import settings it needs.
+every entry of `layout.DETAILS`, plus water_normal.png and slot_symbols.png
+(the pictures on the slot machines' reels), each with the Godot import
+settings it needs.
 
 Nothing here is a photograph or comes from anywhere else: every texture is
 made from filtered random noise and a few measured shapes (grout lines,
 grooves, ceiling grid), so there is nothing to license. Albedo textures are
 grayscale and only ever darken a material, which keeps every surface a shade
-of one of the five palette colors.
+of one of the five palette colors. The slot symbols are flat shapes in the
+palette colors themselves.
 """
 
 from __future__ import annotations
@@ -220,6 +222,112 @@ def water() -> None:
     save("water_normal", normal_map(height, L.WATER_EXTENT), normal=True)
 
 
+# --- Slot machine symbols -----------------------------------------------------------
+
+SYMBOL = 128  # pixels along each edge of one symbol
+_FINE = 4  # each pixel is the average of this many samples along each edge
+
+
+def _canvas():
+    """Sample positions across one symbol: x and y from -1 to 1, y up."""
+    span = (np.arange(SYMBOL * _FINE) + 0.5) / (SYMBOL * _FINE) * 2 - 1
+    return np.meshgrid(span, -span)
+
+
+def _polygon(x, y, points):
+    """Which samples lie inside a polygon (even-odd rule)."""
+    inside = np.zeros(x.shape, bool)
+    for (ax, ay), (bx, by) in zip(points, points[1:] + points[:1], strict=True):
+        if ay == by:
+            continue
+        crosses = (ay > y) != (by > y)
+        at = ax + (y - ay) * (bx - ax) / (by - ay)
+        inside ^= crosses & (x < at)
+    return inside
+
+
+def _stroke(x, y, a, b, width):
+    """Which samples lie within `width` / 2 of the line from a to b."""
+    (ax, ay), (bx, by) = a, b
+    along = np.clip(
+        ((x - ax) * (bx - ax) + (y - ay) * (by - ay))
+        / ((bx - ax) ** 2 + (by - ay) ** 2),
+        0,
+        1,
+    )
+    return np.hypot(x - ax - along * (bx - ax), y - ay - along * (by - ay)) < width / 2
+
+
+def _seven(x, y):
+    shape = [
+        (-0.58, 0.72), (0.62, 0.72), (0.62, 0.42), (0.02, -0.76),
+        (-0.36, -0.76), (0.2, 0.38), (-0.58, 0.38),
+    ]  # fmt: skip
+    return [(_polygon(x, y, shape), "accent")]
+
+
+def _coin(x, y):
+    """A token, as the counter in the corner of the screen draws it."""
+    radius = np.hypot(x, y)
+    return [(radius < 0.74, "secondary"), ((radius > 0.4) & (radius < 0.52), "neutral")]
+
+
+def _star(x, y):
+    points = []
+    for i in range(10):
+        radius, angle = (0.82 if i % 2 == 0 else 0.36), np.pi / 2 + i * np.pi / 5
+        points.append((radius * np.cos(angle), radius * np.sin(angle) - 0.04))
+    return [(_polygon(x, y, points), "muted")]
+
+
+def _diamond(x, y):
+    return [
+        (np.abs(x) / 0.58 + np.abs(y) / 0.8 < 1, "secondary"),
+        (np.abs(x + 0.1) / 0.16 + np.abs(y - 0.18) / 0.24 < 1, "neutral"),
+    ]
+
+
+def _bar(x, y):
+    layers = []
+    for center in (0.46, 0.0, -0.46):
+        layers.append(((np.abs(x) < 0.74) & (np.abs(y - center) < 0.17), "primary"))
+        layers.append(((np.abs(x) < 0.6) & (np.abs(y - center) < 0.035), "neutral"))
+    return layers
+
+
+def _cherry(x, y):
+    stems = _stroke(x, y, (-0.34, -0.2), (0.14, 0.72), 0.1) | _stroke(
+        x, y, (0.38, -0.12), (0.14, 0.72), 0.1
+    )
+    leaf = np.hypot((x - 0.42) / 0.3, (y - 0.62) / 0.13) < 1
+    fruit = (np.hypot(x + 0.36, y + 0.38) < 0.34) | (np.hypot(x - 0.4, y + 0.3) < 0.34)
+    shine = (np.hypot(x + 0.46, y + 0.26) < 0.08) | (np.hypot(x - 0.3, y + 0.18) < 0.08)
+    return [
+        (stems | leaf, "secondary"),
+        (fruit, "accent"),
+        (shine, "neutral"),
+    ]
+
+
+# In the order game/scripts/casino/slots.gd numbers them.
+SLOT_SYMBOLS = [_seven, _coin, _star, _diamond, _bar, _cherry]
+
+
+def slot_symbols() -> None:
+    """The pictures on the slot machines' reels, one above the other on reel
+    paper. The game cuts this up and lays out each reel from it."""
+    x, y = _canvas()
+    paper = np.array(L.rgb(L.PALETTE["neutral"]))
+    cells = []
+    for draw in SLOT_SYMBOLS:
+        cell = np.broadcast_to(paper, (*x.shape, 3)).copy()
+        for mask, color in draw(x, y):
+            cell[mask] = L.rgb(L.PALETTE[color])
+        cell = cell.reshape(SYMBOL, _FINE, SYMBOL, _FINE, 3).mean(axis=(1, 3))
+        cells.append(cell)
+    save("slot_symbols", np.concatenate(cells, axis=0))
+
+
 def main() -> None:
     draw = {
         "tile": tile,
@@ -232,6 +340,7 @@ def main() -> None:
     for name, detail in L.DETAILS.items():
         draw[name](detail)
     water()
+    slot_symbols()
 
 
 if __name__ == "__main__":

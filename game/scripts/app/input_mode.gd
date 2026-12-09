@@ -4,7 +4,7 @@ signal store_requested
 signal cancel_placement
 ## A finger dragged across the view, by this many pixels, to look around.
 signal look(relative: Vector2)
-enum Mode { LOGIN, CONNECTING, PLAYING, PAUSE, STORE, PLACING, DETAILS, STALL, CHAT }
+enum Mode { LOGIN, CONNECTING, PLAYING, PAUSE, STORE, PLACING, DETAILS, STALL, CHAT, CASINO }
 ## Godot's web backend treats chorded-button pointermove events as mouse motion.
 ## Filter those before the engine consumes potentially stale Firefox deltas.
 ## https://github.com/godotengine/godot/issues/118908
@@ -69,13 +69,18 @@ func handheld() -> bool:
 
 
 func menu_cursor_active() -> bool:
-	return mode in [Mode.STORE, Mode.DETAILS, Mode.STALL]
+	return mode in [Mode.STORE, Mode.DETAILS, Mode.STALL, Mode.CASINO]
 
 
 func _uses_pointer_lock(next: Mode) -> bool:
 	# Typing a chat message keeps the pointer captured, so play resumes without
 	# another click when the message is sent.
-	return next in [Mode.PLAYING, Mode.PLACING, Mode.STORE, Mode.DETAILS, Mode.STALL, Mode.CHAT]
+	return (
+		next
+		in [
+			Mode.PLAYING, Mode.PLACING, Mode.STORE, Mode.DETAILS, Mode.STALL, Mode.CHAT, Mode.CASINO
+		]
+	)
 
 
 func _route_menu_pointer(event: InputEvent) -> bool:
