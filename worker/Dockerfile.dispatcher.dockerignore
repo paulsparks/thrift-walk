@@ -1,0 +1,4 @@
+**
+!worker/
+!worker/runpod_dispatcher.py
+!worker/scan_jobs.py

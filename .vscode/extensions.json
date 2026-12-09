@@ -7,6 +7,8 @@
         "TypeScriptTeam.native-preview",
         "biomejs.biome",
         "datakurre.devenv",
-        "zenstack.zenstack-v3"
+        "zenstack.zenstack-v3",
+        "ms-python.python",
+        "charliermarsh.ruff"
     ]
 }

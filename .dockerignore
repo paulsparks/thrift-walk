@@ -1,0 +1,32 @@
+.git
+.devenv*
+.direnv
+.codex
+.agents
+.aws
+**/.env
+**/.env.*
+**/*.pem
+**/node_modules
+**/.next*
+**/*.tsbuildinfo
+**/.godot
+**/dist
+**/.media
+**/coverage
+web/public/game
+web/next-env.d.ts
+web/scripts/*test*
+web/scripts/*smoke*
+game/tests
+docs
+backups
+
+# The Ubuntu app images use only the web and game sources. Worker images have
+# their own Dockerfile-specific context allowlists.
+worker
+
+# Deployment data stays on the host.
+database
+storage
+config

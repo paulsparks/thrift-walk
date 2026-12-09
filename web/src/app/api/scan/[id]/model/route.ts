@@ -1,0 +1,44 @@
+import { type NextRequest, NextResponse } from "next/server";
+
+import { auth } from "@/lib/auth";
+import { db } from "@/lib/db";
+import { readScanAsset } from "@/lib/scan-storage";
+
+export const runtime = "nodejs";
+
+/** Streams a finished scan's .glb to its owner (web preview, game client). */
+export async function GET(
+    req: NextRequest,
+    { params }: { params: Promise<{ id: string }> },
+) {
+    const session = await auth.api.getSession({ headers: req.headers });
+    if (!session) {
+        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { id } = await params;
+    const job = await db.scanJob.findFirst({
+        where: { id, ownerId: session.user.id, status: "Completed" },
+        select: { name: true, glbPath: true },
+    });
+
+    if (!job?.glbPath) {
+        return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
+
+    const preview = req.nextUrl.searchParams.get("preview") === "1";
+    const asset = await readScanAsset(id, job.glbPath, preview);
+    if (!asset) {
+        return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
+
+    const filename = `${job.name.replace(/[^\w.-]+/g, "_") || "model"}.glb`;
+
+    return new Response(asset.data, {
+        headers: {
+            "Content-Type": asset.contentType,
+            "Content-Disposition": `inline; filename="${preview ? "preview.png" : filename}"`,
+            "Cache-Control": "private, max-age=0, must-revalidate",
+        },
+    });
+}

@@ -10,3 +10,29 @@ devenv.local.yaml
 .pre-commit-config.yaml
 
 .env
+.env.*
+backups/
+
+# Local normalized marketplace media
+web/.media/
+
+# Generated browser game export
+web/public/game/
+
+web/.next-proxy-test/
+
+# Local notes and specs
+docs
+
+# Deployment data stays on the host.
+/database/
+/storage/
+/config/
+
+worker/.venv/
+__pycache__/
+*.pth
+.ruff_cache/
+
+# Installed JavaScript dependencies
+node_modules/

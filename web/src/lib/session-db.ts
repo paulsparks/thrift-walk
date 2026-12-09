@@ -1,9 +1,7 @@
-import type { AuthType } from "@zenstackhq/orm";
 import { headers } from "next/headers";
 
 import { auth } from "@/lib/auth";
-import { dbWithAuth } from "@/lib/db";
-import type { SchemaType } from "~/zenstack/schema";
+import { authContext, dbWithAuth } from "@/lib/db";
 
 /**
  * For server components: returns the signed-in user and a database client
@@ -12,12 +10,10 @@ import type { SchemaType } from "~/zenstack/schema";
  */
 export async function getSessionDb() {
     const session = await auth.api.getSession({ headers: await headers() });
-    if (!session) return null;
+    if (!session?.user.approved) return null;
 
-    const userContext: AuthType<SchemaType> = {
-        ...session.user,
-        sessions: [session.session],
+    return {
+        user: session.user,
+        db: dbWithAuth.$setAuth(authContext(session)),
     };
-
-    return { user: session.user, db: dbWithAuth.$setAuth(userContext) };
 }

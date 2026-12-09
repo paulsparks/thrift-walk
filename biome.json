@@ -13,7 +13,10 @@
             "!**/.devenv",
             "!**/.direnv",
             "!**/.next",
+            "!**/.next-proxy-test",
+            "!**/worker/mast3r",
             "!**/dist",
+            "!**/public/game",
             "!**/result",
             "!**/build"
         ]

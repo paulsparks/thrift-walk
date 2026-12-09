@@ -1,7 +1,5 @@
-import { IconBulb, IconCamera, IconShirt } from "@tabler/icons-react";
-import type { ReactNode } from "react";
-
 import { ScanDropzone } from "@/components/scan-dropzone";
+import { ScanList } from "@/components/scan-list";
 
 export const metadata = {
     title: "3D Scan | ThriftWalk",
@@ -24,30 +22,6 @@ const tips = [
     },
 ];
 
-// Placeholder scans from the wireframe. Replace with real scan jobs.
-const scans: {
-    name: string;
-    stage: string;
-    percent: number;
-    bar: string;
-    icon: ReactNode;
-}[] = [
-    {
-        name: "Vintage Denim Jacket",
-        stage: "Processing meshes",
-        percent: 65,
-        bar: "progress-secondary",
-        icon: <IconShirt size={32} aria-hidden="true" />,
-    },
-    {
-        name: "Analog Camera (Draft)",
-        stage: "Waiting for images…",
-        percent: 20,
-        bar: "progress-info",
-        icon: <IconCamera size={32} aria-hidden="true" />,
-    },
-];
-
 export default function ScanPage() {
     return (
         <main className="py-12 lg:py-16">
@@ -66,7 +40,19 @@ export default function ScanPage() {
 
                 <section className="mt-12 rounded-box border-2 border-base-content bg-neutral p-8 text-neutral-content">
                     <h2 className="flex items-center gap-3 font-display text-2xl font-extrabold">
-                        <IconBulb size={24} aria-hidden="true" />
+                        <svg
+                            className="size-6"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth={2}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                        >
+                            <title>Lightbulb</title>
+                            <path d="M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z" />
+                        </svg>
                         Tips for 3D success
                     </h2>
                     <ol className="mt-6 grid gap-8 md:grid-cols-3">
@@ -88,43 +74,7 @@ export default function ScanPage() {
                     </ol>
                 </section>
 
-                <section className="mt-12">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                        <h2 className="font-display text-3xl font-extrabold tracking-tight">
-                            Recent processing
-                        </h2>
-                        <span className="badge badge-accent badge-lg font-semibold">
-                            {scans.length} active scans
-                        </span>
-                    </div>
-                    <ul className="mt-6 grid gap-4">
-                        {scans.map((scan) => (
-                            <li
-                                key={scan.name}
-                                className="card card-border flex-row items-center gap-5 border-base-content bg-base-100 p-5"
-                            >
-                                <div className="grid size-16 shrink-0 place-items-center rounded-lg border-2 border-base-content bg-base-200">
-                                    {scan.icon}
-                                </div>
-                                <div className="min-w-0 flex-1">
-                                    <h3 className="font-display text-lg font-extrabold">
-                                        {scan.name}
-                                    </h3>
-                                    <progress
-                                        className={`progress ${scan.bar} mt-2 w-full`}
-                                        value={scan.percent}
-                                        max={100}
-                                        aria-label={`${scan.name} scan progress`}
-                                    />
-                                    <div className="mt-1 flex justify-between text-xs font-semibold tracking-wide uppercase opacity-70">
-                                        <span>{scan.stage}</span>
-                                        <span>{scan.percent}%</span>
-                                    </div>
-                                </div>
-                            </li>
-                        ))}
-                    </ul>
-                </section>
+                <ScanList />
             </div>
         </main>
     );

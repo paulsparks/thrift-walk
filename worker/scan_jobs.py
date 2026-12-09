@@ -1,0 +1,68 @@
+"""ScanJob helpers shared by the local worker and the Runpod dispatcher.
+
+Keep this module lightweight (stdlib and psycopg only): the dispatcher image
+ships only runpod_dispatcher.py and this file, without torch or the pipeline.
+
+Columns keep their camelCase names, so they need quoting. Writes bypass
+ZenStack here (plain SQL), which is why ScanJob has no client write policies.
+"""
+
+import re
+import shutil
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import psycopg
+
+JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def postgres_url(url: str) -> str:
+    """DATABASE_URL carries Prisma's `?schema=public`, which libpq rejects."""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query) if k != "schema"]
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def remove_job_folder(storage_root: Path, job_id: str) -> None:
+    """Delete a scan's folder; ignores ids that aren't a single safe path part."""
+    if JOB_ID.fullmatch(job_id):
+        shutil.rmtree(storage_root / job_id, ignore_errors=True)
+
+
+def remove_job_folders(storage_root: Path, job_ids: list[str]) -> None:
+    for job_id in job_ids:
+        remove_job_folder(storage_root, job_id)
+
+
+def delete_photos(storage_root: Path, image_paths: list[str]) -> None:
+    """Unlink the uploaded originals, never touching anything outside the root."""
+    for rel in image_paths:
+        path = (storage_root / rel).resolve()
+        if path.is_relative_to(storage_root):
+            path.unlink(missing_ok=True)
+
+
+def complete(conn: psycopg.Connection, job_id: str, glb_path: str) -> bool:
+    """Processing -> Completed. False if the scan was canceled or deleted."""
+    result = conn.execute(
+        """
+        UPDATE scan_job
+        SET status = 'Completed', progress = 100, "glbPath" = %s, "updatedAt" = now()
+        WHERE id = %s AND status = 'Processing'
+        """,
+        (glb_path, job_id),
+    )
+    return result.rowcount == 1
+
+
+def fail(conn: psycopg.Connection, job_id: str, message: str) -> None:
+    """Processing -> Failed with the message stored verbatim."""
+    conn.execute(
+        """
+        UPDATE scan_job
+        SET status = 'Failed', error = %s, "updatedAt" = now()
+        WHERE id = %s AND status = 'Processing'
+        """,
+        (message, job_id),
+    )
