@@ -123,11 +123,10 @@ func set_controlling_peer(peer_id: int) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if not _is_local_controller():
+	# accept_mouse_motion() is false unless the controls are active.
+	if not event is InputEventMouseMotion or not _is_local_controller():
 		return
-	if not InputMode.controls_active():
-		return
-	if event is InputEventMouseMotion and InputMode.accept_mouse_motion():
+	if InputMode.accept_mouse_motion():
 		var mouse_motion := event as InputEventMouseMotion
 		_view.apply_mouse_motion(mouse_motion.relative)
 		_look_yaw = _view.get_yaw()
@@ -147,20 +146,15 @@ func _physics_process(delta: float) -> void:
 		return
 	if multiplayer.is_server():
 		_simulate_server(delta)
-		(
-			Server
-			. sync_player(
-				controlling_peer_id,
-				{
-					"position": global_position,
-					"velocity": velocity,
-					"yaw": rotation.y,
-					"pitch": camera.rotation.x,
-					"on_floor": is_on_floor(),
-					"crouched": _movement.crouched,
-					"sequence": _last_received_input_sequence,
-				}
-			)
+		Server.sync_player(
+			controlling_peer_id,
+			global_position,
+			velocity,
+			rotation.y,
+			camera.rotation.x,
+			is_on_floor(),
+			_movement.crouched,
+			_last_received_input_sequence
 		)
 	else:
 		if _is_local_controller():
@@ -172,14 +166,14 @@ func _physics_process(delta: float) -> void:
 
 func _submit_and_predict_local_input(delta: float) -> void:
 	var input_frame := PlayerInputFrame.new()
+	# Asked once: in a browser, each time is a call out to the page.
+	var active := InputMode.controls_active()
 	input_frame.move = (
-		Input.get_vector("left", "right", "forwards", "backwards")
-		if InputMode.controls_active()
-		else Vector2.ZERO
+		Input.get_vector("left", "right", "forwards", "backwards") if active else Vector2.ZERO
 	)
-	input_frame.jump = InputMode.controls_active() and Input.is_action_just_pressed("jump")
-	input_frame.sprint = InputMode.controls_active() and Input.is_action_pressed("sprint")
-	input_frame.crouch = InputMode.controls_active() and Input.is_action_pressed("crouch")
+	input_frame.jump = active and Input.is_action_just_pressed("jump")
+	input_frame.sprint = active and Input.is_action_pressed("sprint")
+	input_frame.crouch = active and Input.is_action_pressed("crouch")
 	input_frame.yaw = _view.get_yaw()
 	input_frame.pitch = _view.get_pitch()
 	input_frame.delta = delta
@@ -348,9 +342,9 @@ func _update_head_bob(delta: float) -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if not _is_local_controller() or not InputMode.gameplay():
+	if not event.is_action_pressed("interact") or event.is_echo():
 		return
-	if event.is_action_pressed("interact") and not event.is_echo():
+	if _is_local_controller() and InputMode.gameplay():
 		var collider := hand_ray.get("collider") as CollisionObject3D
 		if is_instance_valid(collider) and collider.has_user_signal("triggered"):
 			collider.emit_signal("triggered")
@@ -360,10 +354,11 @@ func _process(_delta: float) -> void:
 	if not _is_local_controller():
 		ui.visible = false
 		return
-	ui.visible = InputMode.gameplay()
+	var playing := InputMode.gameplay()
+	ui.visible = playing
 	hand_ray = (
 		_view.get_raycast(get_world_3d(), get_viewport(), [get_rid()])
-		if InputMode.gameplay()
+		if playing
 		else {"collider": null}
 	)
 	_update_gaze_target()

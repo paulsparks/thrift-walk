@@ -23,12 +23,30 @@ const SESSION_RETRY_MS := 5000
 # this long is taken for dead when its account joins again: a phone that lost
 # its signal leaves its socket open here for minutes.
 const SILENT_MS := 10000
+# Every player's state is sent to everyone at least this often, in physics
+# ticks. In between, a player who has not moved is only sent to themselves.
+const STATE_REFRESH_TICKS := 60
+# One player in a state snapshot: INTS whole numbers (peer id, the last input
+# the server simulated, flags) and FLOATS numbers (position, velocity, yaw, pitch).
+const STATE_INTS := 3
+const STATE_FLOATS := 8
+const STATE_ON_FLOOR := 1
+const STATE_CROUCHED := 2
 
 
 class PlayerSpawn:
 	var peer_id: int
 	var position: Vector3
 	var display_name: String
+
+
+## Where one player is this tick, on its way to the clients (see sync_player),
+## or several players' states one after another.
+class PlayerState:
+	var ints: PackedInt32Array
+	var floats: PackedFloat32Array
+	## Differs from what everyone was last sent.
+	var changed := false
 
 
 var account_id := ""
@@ -49,6 +67,11 @@ var _world_ready := false
 var _stall_deadlines: Dictionary = {}
 var _releasing: Dictionary = {}
 var _next_stall_check := 0
+# Dedicated server only: this tick's player states by peer id, what was last
+# sent to everyone, and whether the next snapshot must carry every player.
+var _tick_states: Dictionary[int, PlayerState] = {}
+var _sent_states: Dictionary[int, PlayerState] = {}
+var _send_all_states := true
 # Initialized at construction so it is valid before any autoload's _ready.
 var _dedicated := OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args()
 
@@ -62,6 +85,9 @@ func _ready() -> void:
 	# Api emits this before returning the 426 result, so bumping _attempt here
 	# makes each pending connection step stop at its attempt check.
 	Api.client_outdated.connect(func(_message: String) -> void: disconnect_game())
+	# After the players: they hand over their states during the physics tick,
+	# and _physics_process sends them on.
+	process_physics_priority = 100
 	if _dedicated:
 		_start_server.call_deferred()
 
@@ -228,9 +254,78 @@ func _make_room(user_id: String) -> bool:
 	return true
 
 
-func sync_player(id: int, state: Dictionary) -> void:
-	for other in ready_peers():
-		_player_state.rpc_id(other, id, state)
+## Server only: notes where a player is after this physics tick. The states of
+## all players go out together at the end of the tick (see _send_states).
+func sync_player(
+	id: int,
+	position: Vector3,
+	velocity: Vector3,
+	yaw: float,
+	pitch: float,
+	on_floor: bool,
+	crouched: bool,
+	sequence: int
+) -> void:
+	var state := PlayerState.new()
+	state.ints = PackedInt32Array(
+		[id, sequence, (STATE_ON_FLOOR if on_floor else 0) | (STATE_CROUCHED if crouched else 0)]
+	)
+	state.floats = PackedFloat32Array(
+		[position.x, position.y, position.z, velocity.x, velocity.y, velocity.z, yaw, pitch]
+	)
+	var sent: PlayerState = _sent_states.get(id)
+	# The sequence moves on every tick; only its owner needs it.
+	state.changed = sent == null or sent.ints[2] != state.ints[2] or sent.floats != state.floats
+	_tick_states[id] = state
+
+
+func _physics_process(_delta: float) -> void:
+	if _tick_states.is_empty():
+		return
+	if multiplayer.has_multiplayer_peer() and multiplayer.is_server():
+		_send_states()
+	_tick_states.clear()
+
+
+## Sends this tick's player states. A player who moved, turned or changed
+## stance goes to everyone. One who did not goes only to their own client,
+## which needs to hear which of its inputs the server has got to. Mostly a
+## mall is people standing and looking, so this is most of the traffic saved.
+func _send_states() -> void:
+	var shared := _shared_states()
+	for peer in ready_peers():
+		var states := _states_for(peer, shared)
+		if not states.ints.is_empty():
+			_player_states.rpc_id(peer, states.ints, states.floats)
+
+
+## The states every client is sent this tick, one after another: the players
+## who changed, or all of them when it is time to send everything again.
+func _shared_states() -> PlayerState:
+	var everyone := _send_all_states or Engine.get_physics_frames() % STATE_REFRESH_TICKS == 0
+	_send_all_states = false
+	var shared := PlayerState.new()
+	for id: int in _tick_states:
+		var state := _tick_states[id]
+		if state.changed or everyone:
+			state.changed = true
+			shared.ints.append_array(state.ints)
+			shared.floats.append_array(state.floats)
+			_sent_states[id] = state
+	return shared
+
+
+## What one client is sent: the shared states, and its own if not among them.
+func _states_for(peer: int, shared: PlayerState) -> PlayerState:
+	var own: PlayerState = _tick_states.get(peer)
+	if own == null or own.changed:
+		return shared
+	var states := PlayerState.new()
+	states.ints = shared.ints.duplicate()
+	states.floats = shared.floats.duplicate()
+	states.ints.append_array(own.ints)
+	states.floats.append_array(own.floats)
+	return states
 
 
 ## Whether this peer is an admitted player with a body in the mall.
@@ -258,29 +353,37 @@ func ready_peers() -> Array[int]:
 	return peers
 
 
+## Where the players are: STATE_INTS entries of `ints` and STATE_FLOATS of
+## `floats` for each player in the snapshot (see sync_player for the layout).
 @rpc("authority", "unreliable_ordered")
-func _player_state(id: int, state: Dictionary) -> void:
+func _player_states(ints: PackedInt32Array, floats: PackedFloat32Array) -> void:
 	# Snapshots may race reliable spawn/despawn messages. The autoload always
 	# exists, so an early/late snapshot can safely be discarded without node RPC errors.
 	if not _world_ready:
 		return
 	var world := current_world()
-	if world == null:
+	@warning_ignore("integer_division")
+	var count := ints.size() / STATE_INTS
+	if world == null or ints.size() != count * STATE_INTS or floats.size() != count * STATE_FLOATS:
 		return
-	var player := (
-		world.get_node_or_null(NodePath("%s%s" % [PLAYER_NODE_PREFIX, id])) as PlayerController
-	)
-	if player == null:
-		return
-	player._sync_state(
-		state.position as Vector3,
-		state.velocity as Vector3,
-		state.yaw as float,
-		state.pitch as float,
-		state.on_floor as bool,
-		state.sequence as int,
-		state.get("crouched", false) as bool
-	)
+	for index in count:
+		var at := index * STATE_INTS
+		var player := (
+			world.get_node_or_null(NodePath("%s%s" % [PLAYER_NODE_PREFIX, ints[at]]))
+			as PlayerController
+		)
+		if player == null:
+			continue
+		var from := index * STATE_FLOATS
+		player._sync_state(
+			Vector3(floats[from], floats[from + 1], floats[from + 2]),
+			Vector3(floats[from + 3], floats[from + 4], floats[from + 5]),
+			floats[from + 6],
+			floats[from + 7],
+			(ints[at + 2] & STATE_ON_FLOOR) != 0,
+			ints[at + 1],
+			(ints[at + 2] & STATE_CROUCHED) != 0
+		)
 
 
 @rpc("any_peer", "reliable")
@@ -366,6 +469,8 @@ func _client_ready() -> void:
 		return
 	heard(id)
 	_identities[id].ready = true
+	# The newcomer has not been sent anyone who is standing still.
+	_send_all_states = true
 	for peer_id in _players:
 		_spawn_player.rpc_id(
 			id, peer_id, _players[peer_id].global_position, _players[peer_id].display_name
@@ -406,6 +511,9 @@ func _choose_spawn() -> Vector3:
 func _entered() -> void:
 	InputMode.set_mode(InputMode.Mode.PLAYING)
 	entered_world.emit()
+	# The server only started passing on world changes a moment ago. Look once
+	# more, in case one happened since the world was fetched.
+	Market.poll_world()
 
 
 func _process(_delta: float) -> void:
@@ -718,6 +826,8 @@ func _despawn_player(peer_id: int) -> void:
 
 func _despawn_player_local(peer_id: int) -> void:
 	_players.erase(peer_id)
+	_tick_states.erase(peer_id)
+	_sent_states.erase(peer_id)
 	var remaining_spawns: Array[PlayerSpawn] = []
 	for pending_spawn in _pending_spawns:
 		if pending_spawn.peer_id != peer_id:

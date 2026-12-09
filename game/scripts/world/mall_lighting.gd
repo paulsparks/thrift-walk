@@ -40,6 +40,8 @@ func _ready() -> void:
 		_energy[light] = light.light_energy
 	Graphics.changed.connect(_apply)
 	_apply()
+	# The scenery is all here by now and never moves: draw it in fewer calls.
+	StaticBatcher.batch(self)
 
 
 func _process(delta: float) -> void:

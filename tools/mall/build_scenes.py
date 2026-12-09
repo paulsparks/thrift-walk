@@ -367,7 +367,9 @@ def stall() -> Scene:
     scene.node(
         "Stall",
         "Node3D",
-        groups=["stall"],
+        # "batch_unit": the game draws everything in a stall as one mesh (see
+        # game/scripts/world/static_batcher.gd).
+        groups=["stall", "batch_unit"],
         script=scene.ext("Script", "res://scripts/store/stall.gd"),
     )
     scene.node("Model", parent=".", instance=MODELS + "stall.glb")

@@ -63,6 +63,13 @@ movement protocol. Run its physics and local WebSocket regression check with:
 godot --headless --path game res://tests/crouch_smoke.tscn
 ```
 
+The server sends where players are as one packed message per client per tick
+(`Server.sync_player` and `Server._player_states` in
+`game/scripts/server/server.gd`). It carries only the players who moved,
+turned or changed stance, plus the receiving player's own state, and everyone
+once a second and whenever someone walks in.
+`godot --headless --path game res://tests/snapshot_smoke.tscn` checks it.
+
 After signing in, users enter a six-digit approval code to unlock their account.
 Approved admins can generate, copy, and delete unused codes in **Profile → Approval Codes**. Codes stay valid until
 redeemed, and each code approves one account. The approval migration enables
@@ -281,11 +288,14 @@ model without rerunning reconstruction, run from `worker/`:
 
 Regression checks: the `test:market` script requires `DATABASE_URL` to point
 to a disposable PostgreSQL service on port 55432. The model/interaction and
-mall/stall, chat and touch-control smoke tests run without a backend:
+mall/stall, chat, touch-control, scenery-merging and movement-snapshot smoke
+tests run without a backend:
 `godot --headless --path game res://tests/scan_model_smoke.tscn`,
 `godot --headless --path game res://tests/stall_smoke.tscn`,
-`godot --headless --path game res://tests/chat_smoke.tscn` and
-`godot --headless --path game res://tests/touch_smoke.tscn`.
+`godot --headless --path game res://tests/chat_smoke.tscn`,
+`godot --headless --path game res://tests/touch_smoke.tscn`,
+`godot --headless --path game res://tests/batch_smoke.tscn` and
+`godot --headless --path game res://tests/snapshot_smoke.tscn`.
 The worker's own tests run from `worker/` with
 `python -m unittest discover -p "test_*.py"`.
 
@@ -429,7 +439,40 @@ arcade lights stutter now and then (`mall_flicker`).
 saved in `user://settings.cfg`) switches the costly parts. High has shadows,
 glow and 2× anti-aliasing. Low has none of them and draws the 3D view at 75%
 of full resolution. Phones and tablets start on Low; everything else starts on
-High.
+High. In a browser on Windows Low keeps full resolution: there the smaller view
+is slower, because Chrome's Direct3D layer spends 3–4 ms a frame scaling it
+back up (`Graphics.low_scale_pays`).
+
+##### Draw calls
+
+The renderer issues one draw call for every material of every model, and
+another for every shadow-casting light that reaches it. As authored the mall
+is 679 material slots for about 36,000 triangles, so on High the entrance view
+took some 4,000 draw calls. When the map loads,
+`game/scripts/world/static_batcher.gd` (called from `mall_lighting.gd`) merges
+scenery that never moves, which brings that to about 2,100:
+
+- Every node in the `batch_unit` group has all the models below it merged into
+  one. Stalls are in the group (`build_scenes.py` puts them there). Add a new
+  prop made of several models to the group in the same way.
+- Materials that differ only in color become one material, with the color
+  stored on the vertices. A new palette color on an existing surface costs no
+  extra draw call; a new roughness, texture or glow does.
+- Models under something the player can interact with are left alone, and so
+  is anything scaled, see-through, or drawn with a shader. The scene files are
+  not changed, so the editor shows the original models.
+
+Merging takes about a tenth of a second at load in a browser.
+`godot --headless --path game res://tests/batch_smoke.tscn` checks that the
+merged scenery has the same triangles and colors in fewer draws.
+
+##### Browser download size
+
+The Web preset in `game/export_presets.cfg` exports every resource except the
+ones listed in its `exclude_filter`: the tests, the old demo map and its sky,
+ground texture and test cube, and the three font styles nothing uses. That
+keeps `index.pck` at 3 MB instead of 9 MB. If the game starts using one of
+those files, take it off the list, or it will be missing in the browser only.
 
 Two limits of the Compatibility renderer shaped this:
 
@@ -510,8 +553,9 @@ rather than serving data in the old format.
 
 Bump both numbers in the same change whenever a deploy changes what the game
 sends or how it reads responses (for example, version 2 moved placements to
-surface-local coordinates, version 3 added the mall's stalls and claims, and
-version 4 added text chat).
+surface-local coordinates, version 3 added the mall's stalls and claims,
+version 4 added text chat, and version 5 changed how the game server tells
+clients where players are).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

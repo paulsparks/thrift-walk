@@ -47,6 +47,15 @@ static func from_glb(bytes: PackedByteArray) -> Node3D:
 	return model
 
 
+## Whether a surface carries vertex colours. Asking for its format is enough;
+## fetching the vertex data itself means reading it back from the graphics card.
+static func _has_colors(mesh: Mesh, surface: int) -> bool:
+	if mesh is ArrayMesh:
+		return ((mesh as ArrayMesh).surface_get_format(surface) & Mesh.ARRAY_FORMAT_COLOR) != 0
+	var arrays := mesh.surface_get_arrays(surface)
+	return not arrays.is_empty() and arrays[Mesh.ARRAY_COLOR] != null
+
+
 static func _copy_meshes(node: Node, parent_transform: Transform3D, target: Node3D) -> void:
 	var transform := parent_transform
 	if node is Node3D:
@@ -62,12 +71,7 @@ static func _copy_meshes(node: Node, parent_transform: Transform3D, target: Node
 			var material := source.get_active_material(surface)
 			if material == null:
 				material = StandardMaterial3D.new()
-			var arrays := source.mesh.surface_get_arrays(surface)
-			if (
-				not arrays.is_empty()
-				and arrays[Mesh.ARRAY_COLOR] != null
-				and material is BaseMaterial3D
-			):
+			if material is BaseMaterial3D and _has_colors(source.mesh, surface):
 				var colored := material.duplicate() as BaseMaterial3D
 				colored.vertex_color_use_as_albedo = true
 				material = colored

@@ -1,0 +1,164 @@
+extends Node3D
+## No backend or GPU needed: checks that merging the scenery (StaticBatcher)
+## draws the same triangles in the same colours with fewer draw calls, and
+## leaves alone what must stay as it is.
+const MALL := preload("res://scenes/maps/retro_mall.tscn")
+var _failed := false
+
+
+func _ready() -> void:
+	Market.set_process(false)
+	_check_unit()
+	_check_left_alone()
+	_check_mall()
+	print("BATCH_SMOKE_PASS" if not _failed else "BATCH_SMOKE_FAIL")
+	get_tree().quit(1 if _failed else 0)
+
+
+func check(condition: bool, description: String) -> void:
+	if not condition:
+		_failed = true
+		push_error("BATCH_SMOKE_FAIL: " + description)
+
+
+## Two boxes in one unit: materials that differ only in colour become one
+## surface with the colour on the vertices, a rougher one stays separate.
+func _check_unit() -> void:
+	var red := Color(1.0, 0.294, 0.294)
+	var teal := Color(0.0, 0.659, 0.588)
+	var unit := Node3D.new()
+	unit.add_to_group(StaticBatcher.UNIT_GROUP)
+	add_child(unit)
+	var first := _box(unit, Vector3(1, 0, 0), [_material(red, 0.5)])
+	var second := _box(unit, Vector3(-2, 0, 3), [_material(teal, 0.5), _material(teal, 0.9)])
+	second.rotation.y = PI / 2
+	check(StaticBatcher.batch(unit) == 1, "a unit of three surfaces becomes two")
+	var merged := unit.get_node_or_null("StaticBatch") as MeshInstance3D
+	check(merged != null, "the unit gets one merged model")
+	if merged == null:
+		return
+	check(not first.visible and not second.visible, "the original models are hidden")
+	check(_triangles(merged.mesh) == 36, "every triangle is kept")
+	var found: Dictionary[String, bool] = {}
+	for surface in merged.mesh.get_surface_count():
+		var material := merged.mesh.surface_get_material(surface) as StandardMaterial3D
+		var arrays := merged.mesh.surface_get_arrays(surface)
+		var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		if material.roughness > 0.7:
+			check(material.albedo_color.is_equal_approx(teal), "a lone material keeps its colour")
+			check(not material.vertex_color_use_as_albedo, "and is not tinted")
+			found["rough"] = true
+			continue
+		check(material.vertex_color_use_as_albedo, "a shared material takes its colour per vertex")
+		check(material.albedo_color.is_equal_approx(Color.WHITE), "and has none of its own")
+		var colors: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
+		check(colors.size() == points.size(), "every vertex has a colour")
+		for index in points.size():
+			# The first box sits at x = 1, the second around x = -2.
+			var expected := red if points[index].x > 0.0 else teal
+			check(_close(colors[index], expected), "vertex %d has its model's colour" % index)
+			found["red" if points[index].x > 0.0 else "teal"] = true
+	var bounds := merged.mesh.get_aabb()
+	check(bounds.position.is_equal_approx(Vector3(-2.5, -0.5, -0.5)), "models keep their places")
+	check(bounds.end.is_equal_approx(Vector3(1.5, 0.5, 3.5)), "and their sizes")
+	check(found.size() == 3, "both colours and the separate material are all there")
+	unit.queue_free()
+
+
+## What the batcher must not touch: anything the player can interact with
+## (ObjectHighlight swaps its materials), and a unit that is already batched.
+func _check_left_alone() -> void:
+	var root := Node3D.new()
+	add_child(root)
+	var body := StaticBody3D.new()
+	body.add_child(InteractComponent.new())
+	root.add_child(body)
+	var grey := Color(0.5, 0.5, 0.5)
+	var held := _box(body, Vector3.ZERO, [_material(grey, 0.5), _material(Color.WHITE, 0.5)])
+	var mesh := held.mesh
+	var free := _box(root, Vector3(3, 0, 0), [_material(grey, 0.5), _material(Color.WHITE, 0.5)])
+	check(StaticBatcher.batch(root) == 1, "only the scenery is merged")
+	check(held.mesh == mesh and held.visible, "an interactable model is left as it was")
+	check(free.mesh.get_surface_count() == 1 and free.visible, "a lone model is merged in place")
+	check(_triangles(free.mesh) == 24, "with all its triangles")
+	check(StaticBatcher.batch(root) == 0, "batching twice changes nothing more")
+	root.queue_free()
+
+
+## The real map: the same triangles before and after, in far fewer draws.
+func _check_mall() -> void:
+	var plain := MALL.instantiate() as Node3D
+	var before := _visible_surfaces(plain)
+	plain.free()
+	# In the tree MallLighting batches the scenery, as it does in the game.
+	var mall := MALL.instantiate() as Node3D
+	add_child(mall)
+	var after := _visible_surfaces(mall)
+	check(after.y == before.y, "the mall keeps every triangle (%d, was %d)" % [after.y, before.y])
+	check(
+		after.x * 2 < before.x,
+		"the mall draws in under half the calls (%d, was %d)" % [after.x, before.x]
+	)
+	for node: Node in get_tree().get_nodes_in_group("stall"):
+		var merged := node.get_node_or_null("StaticBatch") as MeshInstance3D
+		check(merged != null, "%s is one model" % node.name)
+		if merged == null:
+			continue
+		check(merged.mesh.get_surface_count() <= 12, "%s needs a dozen draws at most" % node.name)
+	mall.queue_free()
+
+
+## How many surfaces (x) and triangles (y) are drawn below `root`. Works
+## outside the tree, where is_visible_in_tree does not.
+func _visible_surfaces(root: Node3D) -> Vector2i:
+	var count := Vector2i.ZERO
+	for node: Node in root.find_children("*", "MeshInstance3D", true, false):
+		var model := node as MeshInstance3D
+		if model.mesh == null or not _shown(model, root):
+			continue
+		count += Vector2i(model.mesh.get_surface_count(), _triangles(model.mesh))
+	return count
+
+
+func _shown(node: Node3D, root: Node3D) -> bool:
+	var at: Node = node
+	while at != null and at != root.get_parent():
+		if at is Node3D and not (at as Node3D).visible:
+			return false
+		at = at.get_parent()
+	return true
+
+
+func _triangles(mesh: Mesh) -> int:
+	@warning_ignore("integer_division")
+	return mesh.get_faces().size() / 3
+
+
+func _material(colour: Color, roughness: float) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.albedo_color = colour
+	material.roughness = roughness
+	return material
+
+
+## A unit box, one surface for each material.
+func _box(parent: Node3D, at: Vector3, materials: Array[StandardMaterial3D]) -> MeshInstance3D:
+	var arrays := BoxMesh.new().get_mesh_arrays()
+	var mesh := ArrayMesh.new()
+	for material in materials:
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, material)
+	var model := MeshInstance3D.new()
+	model.mesh = mesh
+	parent.add_child(model)
+	model.position = at
+	return model
+
+
+## Vertex colours are stored in eight bits a channel.
+func _close(colour: Color, expected: Color) -> bool:
+	return (
+		absf(colour.r - expected.r) < 0.004
+		and absf(colour.g - expected.g) < 0.004
+		and absf(colour.b - expected.b) < 0.004
+	)
