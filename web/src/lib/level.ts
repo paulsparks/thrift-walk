@@ -1,11 +1,16 @@
 // A player's level, worked out from two things they have done:
 //
-//   XP = 100 × completed 3D scans + 2 × lifetime tokens earned
+//   XP = 100 × 3D scans ever completed + 2 × lifetime tokens earned
 //
 // A scan is the main achievement (photographing a real item), so one scan is
 // worth as much as five daily visits: the daily grant is 10 tokens, so a visit
-// is worth 20 XP. Lifetime tokens earned, not the balance, is what counts, so
-// spending or losing tokens never lowers a level.
+// is worth 20 XP.
+//
+// A level never goes down, because both counts only ever go up. Every scan a
+// player has finished counts, including ones they have since deleted, so
+// deleting a scan never lowers a level. Lifetime tokens earned, not the
+// balance, is what counts, so spending or losing tokens never lowers one
+// either.
 //
 // Everyone starts at level 1 with 0 XP. Going from level n to n + 1 takes
 // 100 + 25 × (n − 1) XP: 100, then 125, then 150, and so on, so early levels
@@ -27,13 +32,16 @@
 // level 5 in the second week, level 10 after a month, level 25 in about five
 // months and level 50 in about a year and a half.
 //
-// Nothing is stored: the level is recomputed from the two counts whenever it
-// is shown. Deleting a scan lowers the scan count, so it can lower the level.
+// The level itself is not stored: it is recomputed from the two counts
+// whenever it is shown. Both counts are kept in the database. It records each
+// scan the first time the scan is completed, and keeps that record when the
+// scan is deleted (countLifetimeCompletedScans in completed-scans.ts); the
+// token account holds the lifetime total of tokens earned.
 //
 // Everything here is whole-number arithmetic, so a player exactly on a
 // threshold is always on the higher level.
 
-/** XP for each completed 3D scan. */
+/** XP for each 3D scan ever completed, whether or not it was kept. */
 export const XP_PER_SCAN = 100;
 /** XP for each token ever earned (the daily grant and casino winnings). */
 export const XP_PER_TOKEN = 2;
@@ -86,15 +94,16 @@ export function rankTitle(level: number): string {
 }
 
 /**
- * The level of a player with this many completed 3D scans and this many
- * tokens earned in their lifetime (see the top of this file for the rules).
+ * The level of a player who has completed this many 3D scans in their
+ * lifetime (deleted ones included) and earned this many tokens in their
+ * lifetime (see the top of this file for the rules).
  */
 export function levelFor(
-    completedScans: number,
+    lifetimeCompletedScans: number,
     lifetimeTokensEarned: number,
 ): Level {
     const xp =
-        XP_PER_SCAN * count(completedScans) +
+        XP_PER_SCAN * count(lifetimeCompletedScans) +
         XP_PER_TOKEN * count(lifetimeTokensEarned);
     // The square root only gives a first guess, which may be one out; the
     // loops settle it against the exact thresholds.

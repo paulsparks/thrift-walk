@@ -4,6 +4,7 @@ import type { SchemaType } from "~/zenstack/schema";
 
 import {
     countCompletedScans,
+    countLifetimeCompletedScans,
     listRecentCompletedScans,
 } from "./completed-scans";
 import { levelFor } from "./level";
@@ -19,7 +20,7 @@ export async function getProfileData(
     db: ClientContract<SchemaType>,
     userId: string,
 ) {
-    const [user, stores, wishlist, scanCount, recentScans, tokens] =
+    const [user, stores, wishlist, scanCounts, recentScans, tokens] =
         await Promise.all([
             db.user.findUniqueOrThrow({
                 where: { id: userId },
@@ -64,10 +65,16 @@ export async function getProfileData(
                     },
                 },
             }),
-            countCompletedScans(db, userId),
+            // The finished scans the user has now, and every scan they have
+            // ever finished (deleted ones included).
+            Promise.all([
+                countCompletedScans(db, userId),
+                countLifetimeCompletedScans(db, userId),
+            ]),
             listRecentCompletedScans(db, userId),
             getTokenSummary(userId),
         ]);
+    const [scanCount, lifetimeScanCount] = scanCounts;
     // Scan History: the newest finished scans, each with its model to download.
     const scans = await Promise.all(
         recentScans.map(async ({ id, name, updatedAt }) => ({
@@ -95,13 +102,15 @@ export async function getProfileData(
         stores,
         wishlist,
         inventory,
+        // The 3D scans stat and Scan History: the scans the user has now.
         scanCount,
         scans,
         // Spendable tokens: 0 for someone who has never entered the mall.
         tokenBalance: tokens.balance,
-        // From finished scans and every token ever earned, not the balance:
-        // spending or losing tokens never lowers a level.
-        level: levelFor(scanCount, tokens.lifetimeEarned),
+        // From every scan ever finished and every token ever earned, not the
+        // scans and tokens held now: deleting a scan, or spending or losing
+        // tokens, never lowers a level.
+        level: levelFor(lifetimeScanCount, tokens.lifetimeEarned),
     };
 }
 

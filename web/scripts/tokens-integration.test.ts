@@ -10,7 +10,9 @@ import {
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 // Run ONLY against a disposable Postgres server (see README): the test makes
@@ -739,25 +741,397 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             assert.equal((await debit(a.sessionId, 545)).balance, 0);
             assert.deepEqual((await profile(a.id)).level, levelFive);
 
-            // The level is worked out from the scans the player has now, like
-            // the 3D scans count beside it: deleting one takes its XP away.
+            // The level counts every scan ever finished; the 3D scans count
+            // beside it is the scans the player has now. Deleting a scan
+            // lowers that count and leaves the level alone.
             await db.scanJob.delete({ where: { id: scans[0].id } });
-            assert.deepEqual((await profile(a.id)).level, {
-                level: 4,
-                xp: 450,
-                xpIntoLevel: 75,
-                xpForNextLevel: 175,
-                title: "Window Shopper",
-            });
+            const oneDeleted = await profile(a.id);
+            assert.equal(oneDeleted.scanCount, 2);
+            assert.deepEqual(oneDeleted.level, levelFive);
             await db.scanJob.deleteMany({ where: { name: "Level scan" } });
-            assert.deepEqual((await profile(a.id)).level, {
-                level: 3,
-                xp: 250,
-                xpIntoLevel: 25,
-                xpForNextLevel: 150,
-                title: "Window Shopper",
-            });
+            const allDeleted = await profile(a.id);
+            assert.equal(allDeleted.scanCount, 0);
+            assert.deepEqual(allDeleted.scans, []);
+            assert.deepEqual(allDeleted.level, levelFive);
             await consistent(a.id);
+        },
+    );
+
+    await t.test(
+        "a finished scan counts towards the level once, and for good",
+        async () => {
+            const { countLifetimeCompletedScans } = await import(
+                "@/lib/completed-scans"
+            );
+            const { XP_PER_SCAN } = await import("@/lib/level");
+            const scanRoute = await import("@/app/api/scan/[id]/route");
+            const storage = await mkdtemp(
+                path.join(tmpdir(), "thrift-level-test-"),
+            );
+            const oldStorage = process.env.SCAN_STORAGE_DIR;
+            process.env.SCAN_STORAGE_DIR = storage;
+            // The SQL the Python worker and the Runpod dispatcher run
+            // (worker/run_worker.py, worker/scan_jobs.py): they are what
+            // finishes a scan, never the web app.
+            const claim = async (id: string) =>
+                (
+                    await pool.query(
+                        `UPDATE scan_job SET status = 'Processing', progress = 1, error = NULL, "updatedAt" = now()
+                         WHERE id = $1 AND status = 'Pending'`,
+                        [id],
+                    )
+                ).rowCount;
+            const complete = async (id: string) =>
+                (
+                    await pool.query(
+                        `UPDATE scan_job SET status = 'Completed', progress = 100, "glbPath" = $2, "updatedAt" = now()
+                         WHERE id = $1 AND status = 'Processing'`,
+                        [id, `${id}/model.glb`],
+                    )
+                ).rowCount;
+            const fail = (id: string) =>
+                pool.query(
+                    `UPDATE scan_job SET status = 'Failed', error = 'No model', "updatedAt" = now()
+                     WHERE id = $1 AND status = 'Processing'`,
+                    [id],
+                );
+            const upload = () =>
+                db.scanJob.create({
+                    data: {
+                        name: "Lifetime scan",
+                        imagePaths: ["a.jpg", "b.jpg"],
+                        ownerId: b.id,
+                    },
+                });
+            const remove = (id: string, cookie = b.cookie) =>
+                scanRoute.DELETE(
+                    new NextRequest(`${origin}/api/scan/${id}`, {
+                        method: "DELETE",
+                        headers: { cookie },
+                    }),
+                    { params: Promise.resolve({ id }) },
+                );
+            const recorded = async (userId: string) =>
+                (
+                    await pool.query(
+                        `SELECT count(*)::int AS n FROM scan_completion WHERE "userId"=$1`,
+                        [userId],
+                    )
+                ).rows[0].n;
+            // Bob's XP above where he started, and his 3D scans count.
+            const bobStart = (await profile(b.id)).level.xp;
+            const bob = async () => {
+                const { level, scanCount } = await profile(b.id);
+                return { xp: level.xp - bobStart, scanCount };
+            };
+            const others = await Promise.all(
+                [a, c, d].map(async (user) => ({
+                    id: user.id,
+                    level: (await profile(user.id)).level,
+                    recorded: await recorded(user.id),
+                })),
+            );
+            try {
+                assert.equal(await recorded(b.id), 0);
+                // Waiting and running scans are worth nothing yet.
+                const first = await upload();
+                assert.deepEqual(await bob(), { xp: 0, scanCount: 0 });
+                assert.equal(await claim(first.id), 1);
+                await pool.query(
+                    `UPDATE scan_job SET progress = 60, "updatedAt" = now() WHERE id = $1`,
+                    [first.id],
+                );
+                assert.deepEqual(await bob(), { xp: 0, scanCount: 0 });
+                // Finishing it is: one scan's XP.
+                assert.equal(await complete(first.id), 1);
+                assert.deepEqual(await bob(), {
+                    xp: XP_PER_SCAN,
+                    scanCount: 1,
+                });
+
+                // A worker that reports the same scan again changes nothing,
+                // nor does the dispatcher clearing the photos afterwards.
+                assert.equal(await complete(first.id), 0);
+                await pool.query(
+                    `UPDATE scan_job SET "imagePaths" = '{}' WHERE id = $1 AND status = 'Completed'`,
+                    [first.id],
+                );
+                // Nor does marking it Completed again, by any route: written
+                // over, or sent round the whole cycle a second time.
+                await pool.query(
+                    `UPDATE scan_job SET status = 'Completed', "updatedAt" = now() WHERE id = $1`,
+                    [first.id],
+                );
+                await db.scanJob.update({
+                    where: { id: first.id },
+                    data: { status: "Completed", progress: 100 },
+                });
+                await pool.query(
+                    `UPDATE scan_job SET status = 'Pending' WHERE id = $1`,
+                    [first.id],
+                );
+                assert.deepEqual(await bob(), {
+                    xp: XP_PER_SCAN,
+                    scanCount: 0,
+                });
+                assert.equal(await claim(first.id), 1);
+                assert.equal(await complete(first.id), 1);
+                assert.deepEqual(await bob(), {
+                    xp: XP_PER_SCAN,
+                    scanCount: 1,
+                });
+                assert.equal(await recorded(b.id), 1);
+
+                // Scans that fail or are cancelled never count.
+                const failed = await upload();
+                assert.equal(await claim(failed.id), 1);
+                await fail(failed.id);
+                assert.equal(await complete(failed.id), 0);
+                const cancelled = await upload();
+                assert.equal(
+                    (
+                        await scanRoute.POST(
+                            new NextRequest(
+                                `${origin}/api/scan/${cancelled.id}`,
+                                {
+                                    method: "POST",
+                                    headers: { cookie: b.cookie },
+                                },
+                            ),
+                            { params: Promise.resolve({ id: cancelled.id }) },
+                        )
+                    ).status,
+                    204,
+                );
+                assert.equal(await claim(cancelled.id), 0);
+                assert.deepEqual(await bob(), {
+                    xp: XP_PER_SCAN,
+                    scanCount: 1,
+                });
+
+                // Two scans finishing at the same moment both count.
+                const pair = await Promise.all([upload(), upload()]);
+                for (const scan of pair) assert.equal(await claim(scan.id), 1);
+                // The same scan reported twice at once is finished, and
+                // counted, once.
+                const reports = await Promise.all([
+                    complete(pair[0].id),
+                    complete(pair[1].id),
+                    complete(pair[0].id),
+                ]);
+                assert.equal(reports.filter((rows) => rows === 1).length, 2);
+                assert.deepEqual(await bob(), {
+                    xp: 3 * XP_PER_SCAN,
+                    scanCount: 3,
+                });
+
+                // Deleting scans (as the website does) takes them out of the
+                // 3D scans count and Scan History, and leaves the level.
+                const before = (await profile(b.id)).level;
+                // Someone else's request deletes nothing.
+                assert.equal((await remove(first.id, a.cookie)).status, 404);
+                assert.equal((await remove(first.id)).status, 204);
+                assert.deepEqual(await bob(), {
+                    xp: 3 * XP_PER_SCAN,
+                    scanCount: 2,
+                });
+                for (const scan of [...pair, failed, cancelled])
+                    assert.equal((await remove(scan.id)).status, 204);
+                assert.equal(
+                    await db.scanJob.count({ where: { ownerId: b.id } }),
+                    0,
+                );
+                const emptied = await profile(b.id);
+                assert.equal(emptied.scanCount, 0);
+                assert.deepEqual(emptied.scans, []);
+                assert.deepEqual(emptied.level, before);
+                assert.equal(await recorded(b.id), 3);
+                // A scan made after the others were deleted adds to them.
+                const later = await upload();
+                assert.equal(await claim(later.id), 1);
+                assert.equal(await complete(later.id), 1);
+                assert.deepEqual(await bob(), {
+                    xp: 4 * XP_PER_SCAN,
+                    scanCount: 1,
+                });
+                assert.equal((await remove(later.id)).status, 204);
+                assert.deepEqual(await bob(), {
+                    xp: 4 * XP_PER_SCAN,
+                    scanCount: 0,
+                });
+
+                // None of it touched anyone else.
+                for (const other of others) {
+                    assert.deepEqual(
+                        (await profile(other.id)).level,
+                        other.level,
+                    );
+                    assert.equal(await recorded(other.id), other.recorded);
+                }
+
+                // Players can read their own record and nobody else's, and
+                // cannot add to it or clear it.
+                const asBob = dbWithAuth.$setAuth({ id: b.id });
+                const asAlice = dbWithAuth.$setAuth({ id: a.id });
+                assert.equal(await countLifetimeCompletedScans(asBob, b.id), 4);
+                assert.equal(
+                    await countLifetimeCompletedScans(asAlice, b.id),
+                    0,
+                );
+                assert.equal(
+                    await countLifetimeCompletedScans(asAlice, a.id),
+                    3,
+                );
+                await assert.rejects(() =>
+                    asBob.scanCompletion.create({
+                        data: { scanJobId: "made-up", userId: b.id },
+                    }),
+                );
+                await assert.rejects(() =>
+                    asBob.scanCompletion.update({
+                        where: { scanJobId: later.id },
+                        data: { userId: a.id },
+                    }),
+                );
+                await assert.rejects(() =>
+                    asBob.scanCompletion.delete({
+                        where: { scanJobId: later.id },
+                    }),
+                );
+                assert.equal(
+                    (
+                        await asBob.scanCompletion.deleteMany({
+                            where: { userId: b.id },
+                        })
+                    ).count,
+                    0,
+                );
+                assert.equal(await recorded(b.id), 4);
+                assert.equal(await recorded(a.id), 3);
+            } finally {
+                if (oldStorage === undefined)
+                    delete process.env.SCAN_STORAGE_DIR;
+                else process.env.SCAN_STORAGE_DIR = oldStorage;
+                await rm(storage, { recursive: true, force: true });
+            }
+        },
+    );
+
+    await t.test(
+        "the migration counts the scans that were already finished",
+        async () => {
+            const migration = "20261213000000_scan_completions";
+            const names = (await readdir("zenstack/migrations"))
+                .filter((n) => /^\d/.test(n))
+                .sort();
+            assert.ok(names.includes(migration));
+            const sql = (name: string) =>
+                readFile(`zenstack/migrations/${name}/migration.sql`, "utf8");
+            // A database as it was before the migration, with scans in it.
+            const before = `${databaseName}_before`;
+            await admin.query(`CREATE DATABASE "${before}"`);
+            const beforeUrl = new URL(url.href);
+            beforeUrl.pathname = `/${before}`;
+            const old = new Pool({
+                connectionString: beforeUrl.href,
+                options: "-c timezone=UTC",
+            });
+            try {
+                for (const name of names.filter((n) => n < migration))
+                    await old.query(await sql(name));
+                for (const id of ["ann", "ben", "cat"])
+                    await old.query(
+                        `INSERT INTO "user" (id, name, email) VALUES ($1, $1, $1 || '@example.test')`,
+                        [id],
+                    );
+                const scan = (
+                    id: string,
+                    ownerId: string,
+                    status: string,
+                    updatedAt: string,
+                ) =>
+                    old.query(
+                        `INSERT INTO scan_job (id, name, status, "ownerId", "updatedAt")
+                         VALUES ($1, 'Old scan', $2::"ScanStatus", $3, $4)`,
+                        [id, status, ownerId, updatedAt],
+                    );
+                await scan("ann-1", "ann", "Completed", "2026-11-20 10:00:00");
+                await scan("ann-2", "ann", "Completed", "2026-11-25 18:30:00");
+                await scan("ann-3", "ann", "Failed", "2026-11-26 09:00:00");
+                await scan("ann-4", "ann", "Processing", "2026-12-01 09:00:00");
+                await scan("ann-5", "ann", "Cancelled", "2026-12-01 09:05:00");
+                await scan("ann-6", "ann", "Pending", "2026-12-01 09:10:00");
+                await scan("ben-1", "ben", "Completed", "2026-12-02 12:00:00");
+
+                await old.query(await sql(migration));
+                assert.deepEqual(
+                    (
+                        await old.query(
+                            `SELECT "scanJobId", "userId", "completedAt"::text
+                             FROM scan_completion ORDER BY "scanJobId"`,
+                        )
+                    ).rows,
+                    [
+                        {
+                            scanJobId: "ann-1",
+                            userId: "ann",
+                            completedAt: "2026-11-20 10:00:00",
+                        },
+                        {
+                            scanJobId: "ann-2",
+                            userId: "ann",
+                            completedAt: "2026-11-25 18:30:00",
+                        },
+                        {
+                            scanJobId: "ben-1",
+                            userId: "ben",
+                            completedAt: "2026-12-02 12:00:00",
+                        },
+                    ],
+                );
+                const counts = async () =>
+                    (
+                        await old.query(
+                            `SELECT u.id, count(c."scanJobId")::int AS n FROM "user" u
+                             LEFT JOIN scan_completion c ON c."userId" = u.id
+                             GROUP BY u.id ORDER BY u.id`,
+                        )
+                    ).rows.map((row) => `${row.id} ${row.n}`);
+                assert.deepEqual(await counts(), ["ann 2", "ben 1", "cat 0"]);
+
+                // From here on the database keeps count: a scan that was
+                // running during the upgrade is added when it finishes, and
+                // deleting scans counted by the migration takes nothing away.
+                await old.query(
+                    `UPDATE scan_job SET status = 'Completed', "updatedAt" = now()
+                     WHERE id = 'ann-4' AND status = 'Processing'`,
+                );
+                await old.query(
+                    `UPDATE scan_job SET status = 'Completed' WHERE id = 'ann-1'`,
+                );
+                await old.query(
+                    `DELETE FROM scan_job WHERE id IN ('ann-1', 'ann-2', 'ben-1')`,
+                );
+                assert.deepEqual(await counts(), ["ann 3", "ben 1", "cat 0"]);
+                // The new row's time is the moment the scan finished.
+                assert.equal(
+                    (
+                        await old.query(
+                            `SELECT count(*)::int AS n FROM scan_completion
+                             WHERE "scanJobId" = 'ann-4'
+                             AND "completedAt" BETWEEN (now() AT TIME ZONE 'UTC') - interval '1 minute'
+                             AND (now() AT TIME ZONE 'UTC')`,
+                        )
+                    ).rows[0].n,
+                    1,
+                );
+                // The record goes only when the player's account does.
+                await old.query(`DELETE FROM "user" WHERE id = 'ann'`);
+                assert.deepEqual(await counts(), ["ben 1", "cat 0"]);
+            } finally {
+                await old.end();
+                await admin.query(`DROP DATABASE "${before}"`);
+            }
         },
     );
 });
