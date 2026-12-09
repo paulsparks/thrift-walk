@@ -27,7 +27,6 @@ export const metadata = {
 // These features do not have data-model fields yet.
 const profilePlaceholders = {
     level: "Level 24 Explorer",
-    title: "Collector",
 };
 
 function ItemPhoto({
@@ -315,9 +314,6 @@ export default async function Profile({
                             </h1>
                             <span className="badge badge-soft badge-lg font-semibold tracking-wide uppercase">
                                 {profilePlaceholders.level}
-                            </span>
-                            <span className="badge badge-primary badge-lg font-semibold tracking-wide uppercase">
-                                {profilePlaceholders.title}
                             </span>
                         </div>
                         {data.user.bio && (
