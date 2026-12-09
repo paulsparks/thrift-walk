@@ -200,11 +200,6 @@ function buildTabs({ wishlist, inventory, stores }: ProfileData): Tab[] {
             panel: emptyState("Your 3D scans will show up here."),
         },
         {
-            id: "transactions",
-            label: "Transactions",
-            panel: emptyState("Your purchases and sales will show up here."),
-        },
-        {
             id: "stall",
             label: `My Stores (${stores.length})`,
             panel: stores.length ? (
