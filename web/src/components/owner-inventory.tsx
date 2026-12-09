@@ -197,7 +197,7 @@ export function OwnerInventory({ name }: { name: string }) {
                     <span className="flex-1">{error}</span>
                     <button
                         type="button"
-                        className="btn btn-sm"
+                        className="btn btn-sm max-sm:h-11"
                         onClick={() => {
                             setError("");
                             void refresh();
@@ -207,7 +207,7 @@ export function OwnerInventory({ name }: { name: string }) {
                     </button>
                     <button
                         type="button"
-                        className="btn btn-sm"
+                        className="btn btn-sm max-sm:h-11"
                         onClick={() => setError("")}
                     >
                         Dismiss
@@ -423,7 +423,7 @@ export function OwnerInventory({ name }: { name: string }) {
             )}
             {deleting && (
                 <section
-                    className="rounded-box border-2 border-error bg-base-200 p-6"
+                    className="rounded-box border-2 border-error bg-base-200 p-5 sm:p-6"
                     aria-label="Confirm store deletion"
                 >
                     <h2 className="break-words font-display text-xl font-bold">
@@ -550,7 +550,7 @@ function ItemForm({
     return (
         <form
             onSubmit={submit}
-            className="space-y-4 rounded-box border-2 bg-base-200 p-6"
+            className="space-y-4 rounded-box border-2 bg-base-200 p-5 sm:p-6"
         >
             <h2 className="text-2xl font-bold">
                 {item.id ? "Edit item" : "Add item"}
@@ -690,7 +690,7 @@ function ItemForm({
                         </p>
                     </div>
                 )}
-                <div className="flex gap-3">
+                <div className="flex flex-wrap gap-3">
                     <button
                         type="submit"
                         className="btn btn-primary"

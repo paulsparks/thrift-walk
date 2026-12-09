@@ -111,9 +111,9 @@ export function ScanList() {
                         return (
                             <li
                                 key={scan.id}
-                                className="card card-border flex-row items-center gap-5 border-base-content bg-base-100 p-5"
+                                className="card card-border min-w-0 flex-row flex-wrap items-center gap-4 border-base-content bg-base-100 p-4 sm:flex-nowrap sm:gap-5 sm:p-5"
                             >
-                                <div className="grid size-16 shrink-0 place-items-center rounded-lg border-2 border-base-content bg-base-200">
+                                <div className="grid size-14 shrink-0 sm:size-16 place-items-center rounded-lg border-2 border-base-content bg-base-200">
                                     {scan.status === "Completed" ? (
                                         <Image
                                             unoptimized
@@ -149,7 +149,7 @@ export function ScanList() {
                                         max={100}
                                         aria-label={`${scan.name} scan progress`}
                                     />
-                                    <div className="mt-1 flex justify-between text-xs font-semibold tracking-wide uppercase opacity-70">
+                                    <div className="mt-1 flex justify-between gap-2 text-xs font-semibold tracking-wide uppercase opacity-70">
                                         <span>
                                             {scan.status === "Processing" &&
                                             scan.progress <= 1
@@ -164,24 +164,26 @@ export function ScanList() {
                                         </p>
                                     )}
                                 </div>
-                                {scan.status === "Completed" && (
-                                    <a
-                                        href={`/api/scan/${scan.id}/model`}
-                                        download
-                                        className="btn btn-ghost-outline btn-sm"
+                                <div className="flex w-full items-center justify-end gap-2 sm:w-auto sm:shrink-0">
+                                    {scan.status === "Completed" && (
+                                        <a
+                                            href={`/api/scan/${scan.id}/model`}
+                                            download
+                                            className="btn btn-ghost-outline btn-sm max-sm:h-11"
+                                        >
+                                            Download .glb
+                                        </a>
+                                    )}
+                                    <button
+                                        type="button"
+                                        className="btn btn-ghost btn-square btn-sm max-sm:size-11"
+                                        aria-label={`${isScanActive(scan.status) ? "Cancel and delete" : "Delete"} ${scan.name}`}
+                                        disabled={remove.isPending}
+                                        onClick={() => confirmDelete(scan)}
                                     >
-                                        Download .glb
-                                    </a>
-                                )}
-                                <button
-                                    type="button"
-                                    className="btn btn-ghost btn-square btn-sm"
-                                    aria-label={`${isScanActive(scan.status) ? "Cancel and delete" : "Delete"} ${scan.name}`}
-                                    disabled={remove.isPending}
-                                    onClick={() => confirmDelete(scan)}
-                                >
-                                    ✕
-                                </button>
+                                        ✕
+                                    </button>
+                                </div>
                             </li>
                         );
                     })}

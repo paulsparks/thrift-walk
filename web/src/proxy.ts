@@ -10,6 +10,8 @@ const PUBLIC_PAGES = new Set([
     "/sign-up",
     "/forgot-password",
     "/reset-password",
+    "/terms",
+    "/privacy",
     "/api/auth/sign-in/email",
     "/api/auth/sign-up/email",
     "/api/auth/sign-in/social",

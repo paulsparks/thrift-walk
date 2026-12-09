@@ -18,7 +18,7 @@ const steps = [
     },
     {
         title: "Purchase",
-        text: "Buy and sell with other players. Manage your inventory and grow your reputation.",
+        text: "Found something you love? Click through to the seller's listing and buy it on their site.",
     },
 ];
 
