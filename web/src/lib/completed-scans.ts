@@ -20,3 +20,26 @@ export function countCompletedScans(
 ) {
     return db.scanJob.count({ where: completedScansWhere(userId) });
 }
+
+/** How many scans the profile's Scan History tab lists. */
+export const SCAN_HISTORY_LIMIT = 15;
+
+/**
+ * A user's most recently finished scans, newest first, for Scan History.
+ *
+ * `updatedAt` is when the scan finished: the worker stamps it as it marks the
+ * job Completed, and nothing moves it afterwards.
+ *
+ * Pass the session's policy-enforcing client, as for countCompletedScans.
+ */
+export function listRecentCompletedScans(
+    db: ClientContract<SchemaType>,
+    userId: string,
+) {
+    return db.scanJob.findMany({
+        where: completedScansWhere(userId),
+        orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+        take: SCAN_HISTORY_LIMIT,
+        select: { id: true, name: true, updatedAt: true },
+    });
+}

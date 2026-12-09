@@ -50,3 +50,16 @@ export const SCAN_ACTIVE_STATUSES: ScanStatus[] = ["Pending", "Processing"];
 export function isScanActive(status: ScanStatus) {
     return SCAN_ACTIVE_STATUSES.includes(status);
 }
+
+/**
+ * Where a finished scan's owner downloads its .glb. The route requires the
+ * owner's session and names the file after the scan.
+ */
+export function scanModelUrl(id: string) {
+    return `/api/scan/${encodeURIComponent(id)}/model`;
+}
+
+/** The preview image rendered alongside a finished scan's model. */
+export function scanPreviewUrl(id: string) {
+    return `${scanModelUrl(id)}?preview=1`;
+}

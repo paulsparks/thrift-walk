@@ -536,7 +536,12 @@ test("marketplace authorization, persistence and races", async (t) => {
     await assert.rejects(() => getProfileData(bDb, a.id));
     // The 3D scans stat counts only the owner's finished scans.
     assert.equal(aliceProfile.scanCount, 0);
-    const { countCompletedScans } = await import("@/lib/completed-scans");
+    assert.deepEqual(aliceProfile.scans, []);
+    const {
+        countCompletedScans,
+        listRecentCompletedScans,
+        SCAN_HISTORY_LIMIT,
+    } = await import("@/lib/completed-scans");
     const statuses = [
         ["Completed", a.id],
         ["Completed", a.id],
@@ -562,6 +567,110 @@ test("marketplace authorization, persistence and races", async (t) => {
     await db.scanJob.delete({ where: { id: statScans[0].id } });
     assert.equal((await getProfileData(aDb, a.id)).scanCount, 2);
     await db.scanJob.deleteMany({ where: { name: "Stat scan" } });
+    // Scan History lists the owner's finished scans only, newest first, and
+    // stops at the limit while the stat keeps counting all of them.
+    assert.equal(SCAN_HISTORY_LIMIT, 15);
+    const historyStorage = await mkdtemp(
+        join(tmpdir(), "thrift-history-test-"),
+    );
+    const oldHistoryStorage = process.env.SCAN_STORAGE_DIR;
+    process.env.SCAN_STORAGE_DIR = historyStorage;
+    try {
+        const newest = Date.UTC(2026, 10, 30, 12);
+        const minutes = (n: number) => new Date(newest + n * 60_000);
+        // "History 00" finished last. They were uploaded in the opposite
+        // order, so sorting by upload time would list them backwards.
+        const finished = await Promise.all(
+            Array.from({ length: SCAN_HISTORY_LIMIT + 2 }, (_, i) =>
+                db.scanJob.create({
+                    data: {
+                        name: `History ${String(i).padStart(2, "0")}`,
+                        status: "Completed",
+                        imagePaths: [],
+                        ownerId: a.id,
+                        createdAt: minutes(i - 500),
+                        updatedAt: minutes(-i),
+                    },
+                }),
+            ),
+        );
+        // Newer than every finished scan, but never listed.
+        for (const status of [
+            "Failed",
+            "Cancelled",
+            "Pending",
+            "Processing",
+        ] as const)
+            await db.scanJob.create({
+                data: {
+                    name: `History ${status}`,
+                    status,
+                    imagePaths: [],
+                    ownerId: a.id,
+                    updatedAt: minutes(5),
+                },
+            });
+        const bobScan = await db.scanJob.create({
+            data: {
+                name: "History Bob",
+                status: "Completed",
+                imagePaths: [],
+                ownerId: b.id,
+                updatedAt: minutes(10),
+            },
+        });
+        await mkdir(join(historyStorage, finished[0].id));
+        await writeFile(
+            join(historyStorage, finished[0].id, "preview.png"),
+            "preview",
+        );
+        const aliceHistory = await getProfileData(aDb, a.id);
+        assert.equal(aliceHistory.scanCount, SCAN_HISTORY_LIMIT + 2);
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.id),
+            finished.slice(0, SCAN_HISTORY_LIMIT).map((scan) => scan.id),
+        );
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.name),
+            Array.from(
+                { length: SCAN_HISTORY_LIMIT },
+                (_, i) => `History ${String(i).padStart(2, "0")}`,
+            ),
+        );
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.completedAt.getTime()),
+            Array.from({ length: SCAN_HISTORY_LIMIT }, (_, i) =>
+                minutes(-i).getTime(),
+            ),
+        );
+        // Only a scan with a preview image on disk gets a thumbnail.
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.hasPreview),
+            Array.from({ length: SCAN_HISTORY_LIMIT }, (_, i) => i === 0),
+        );
+        // Each user sees their own scans and nobody else's.
+        assert.deepEqual(
+            (await getProfileData(bDb, b.id)).scans.map((scan) => scan.id),
+            [bobScan.id],
+        );
+        assert.deepEqual(await listRecentCompletedScans(bDb, a.id), []);
+        assert.deepEqual(await listRecentCompletedScans(aDb, b.id), []);
+        // A deleted scan leaves the list and the next newest takes its place.
+        await db.scanJob.delete({ where: { id: finished[0].id } });
+        assert.deepEqual(
+            (await getProfileData(aDb, a.id)).scans.map((scan) => scan.id),
+            finished.slice(1, SCAN_HISTORY_LIMIT + 1).map((scan) => scan.id),
+        );
+    } finally {
+        if (oldHistoryStorage === undefined)
+            delete process.env.SCAN_STORAGE_DIR;
+        else process.env.SCAN_STORAGE_DIR = oldHistoryStorage;
+        await rm(historyStorage, { recursive: true, force: true });
+        await db.scanJob.deleteMany({
+            where: { name: { startsWith: "History " } },
+        });
+    }
+    assert.deepEqual((await getProfileData(aDb, a.id)).scans, []);
     const updatedProfile = await auth.api.updateUser({
         headers: new Headers({ cookie: a.cookie }),
         body: {
