@@ -28,8 +28,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 // These procedures run on the internal client, after the HTTP adapter authenticates
 // the caller. Keep explicit ownership checks: this client does not install policies.
 // Never expose these procedures through the generic model API.
-type Client = ClientContract<SchemaType>;
-type Tx = TransactionClientContract<
+export type Client = ClientContract<SchemaType>;
+export type Tx = TransactionClientContract<
     SchemaType,
     ClientOptions<SchemaType>,
     Record<never, never>,
@@ -119,7 +119,9 @@ async function owner(tx: Tx, uid: string, storeId: string) {
     )
         fail(404, "NOT_FOUND", "Store not found.");
 }
-async function identity(tx: Tx, sessionId: string) {
+// The player a live session belongs to. Fails once the session has ended or
+// the account is no longer approved.
+export async function identity(tx: Tx, sessionId: string) {
     const session = await tx.$qb
         .selectFrom("Session")
         .innerJoin("User", "User.id", "Session.userId")
@@ -748,4 +750,4 @@ export const marketProcedures = {
                 );
             return { id: args.placementId };
         }),
-} satisfies ProceduresOptions<SchemaType>;
+} satisfies Partial<ProceduresOptions<SchemaType>>;

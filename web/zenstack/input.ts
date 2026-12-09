@@ -838,6 +838,155 @@ export type WorldRevisionGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "WorldRevision", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "WorldRevision", Args, Options>;
+export type TokenAccountFindManyArgs = $FindManyArgs<$Schema, "TokenAccount">;
+export type TokenAccountFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountFindFirstArgs = $FindFirstArgs<$Schema, "TokenAccount">;
+export type TokenAccountExistsArgs = $ExistsArgs<$Schema, "TokenAccount">;
+export type TokenAccountCreateArgs = $CreateArgs<$Schema, "TokenAccount">;
+export type TokenAccountCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpdateArgs = $UpdateArgs<$Schema, "TokenAccount">;
+export type TokenAccountUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpsertArgs = $UpsertArgs<$Schema, "TokenAccount">;
+export type TokenAccountDeleteArgs = $DeleteArgs<$Schema, "TokenAccount">;
+export type TokenAccountDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCountArgs = $CountArgs<$Schema, "TokenAccount">;
+export type TokenAccountAggregateArgs = $AggregateArgs<$Schema, "TokenAccount">;
+export type TokenAccountGroupByArgs = $GroupByArgs<$Schema, "TokenAccount">;
+export type TokenAccountWhereInput = $WhereInput<$Schema, "TokenAccount">;
+export type TokenAccountSelect = $SelectInput<$Schema, "TokenAccount">;
+export type TokenAccountInclude = $IncludeInput<$Schema, "TokenAccount">;
+export type TokenAccountOmit = $OmitInput<$Schema, "TokenAccount">;
+export type TokenAccountUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "TokenAccount", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "TokenAccount", Args, Options>;
+export type TokenLedgerEntryFindManyArgs = $FindManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryExistsArgs = $ExistsArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateArgs = $CreateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateArgs = $UpdateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpsertArgs = $UpsertArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryDeleteArgs = $DeleteArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCountArgs = $CountArgs<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryAggregateArgs = $AggregateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryGroupByArgs = $GroupByArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryWhereInput = $WhereInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntrySelect = $SelectInput<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryInclude = $IncludeInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryOmit = $OmitInput<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "TokenLedgerEntry", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "TokenLedgerEntry", Args, Options>;
 export type ScanJobFindManyArgs = $FindManyArgs<$Schema, "ScanJob">;
 export type ScanJobFindUniqueArgs = $FindUniqueArgs<$Schema, "ScanJob">;
 export type ScanJobFindFirstArgs = $FindFirstArgs<$Schema, "ScanJob">;

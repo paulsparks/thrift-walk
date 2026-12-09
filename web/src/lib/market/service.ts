@@ -1,6 +1,7 @@
 import { currentSession } from "@/lib/approval";
 import { authContext, db } from "@/lib/db";
 
+import { tokenAmount, tokenEarned } from "../tokens/procedures";
 import { digest, rate as enforceRate } from "./procedures";
 import {
     fail,
@@ -212,6 +213,42 @@ export async function serverOperation(
                         method: req.method,
                         ...b,
                     }),
+                },
+            });
+        }
+        // Tokens (see ../tokens/procedures.ts). The game server calls
+        // token-join when a player enters the mall, and the others when a
+        // player spends or wins tokens. As above, a player is named by their
+        // live session, or as playerId where they may have left the game.
+        case "token-join":
+            return procs.tokenJoin({
+                args: { sessionId: text(b.sessionId, "Session ID") },
+            });
+        case "token-balance":
+            return procs.tokenBalance({
+                args: { userId: text(b.playerId, "Player ID") },
+            });
+        case "token-debit":
+            return procs.tokenDebit({
+                args: {
+                    sessionId: text(b.sessionId, "Session ID"),
+                    amount: tokenAmount(b.amount),
+                    reason: text(b.reason, "Reason", 40),
+                    requestKey: text(b.requestId, "Request ID", 100),
+                },
+            });
+        case "token-credit": {
+            const amount = tokenAmount(b.amount);
+            return procs.tokenCredit({
+                args: {
+                    userId: text(b.playerId, "Player ID"),
+                    amount,
+                    // Left out, a win counts in full towards the lifetime total.
+                    ...(b.earned == null
+                        ? {}
+                        : { earned: tokenEarned(b.earned, amount) }),
+                    reason: text(b.reason, "Reason", 40),
+                    requestKey: text(b.requestId, "Request ID", 100),
                 },
             });
         }
