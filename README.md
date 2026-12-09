@@ -506,6 +506,49 @@ messages.
 - The game server relays chat itself (`game/scripts/app/chat.gd`); the web API
   is not involved.
 
+##### Tokens
+
+Tokens are play money. The first time a player enters the mall each day they
+get 10 free tokens, and the counter in the top corner of the game shows what
+they hold ("+10 tokens" appears when the day's tokens arrive). The day starts
+at midnight US Eastern time (`America/New_York`, so it follows daylight saving
+time). Unspent tokens carry over and there is no cap. Tokens can't be bought,
+sold, cashed out or given to another player; the casino will be the only other
+place they come from or go to.
+
+- **Where they live:** `token_account` holds each player's balance and their
+  lifetime total (everything they were given or won; spending never lowers
+  it). `token_ledger` has one row per change (amount, reason, balance after,
+  time) and is never edited. The code is `web/src/lib/tokens/procedures.ts`.
+- **The daily grant** is decided by the web backend, never by the game client.
+  The game server calls `POST /api/market/server/token-join` when a player's
+  client has loaded the mall; the backend adds the tokens unless the ledger
+  already has that player's grant for the Eastern day (a unique index on player
+  + day, so joining twice at once still grants once), and the game server tells
+  the client its balance. A player who stays in the mall past midnight gets
+  the new day's tokens the next time they join.
+- **Spending and winning (for games on the game server):**
+  `Tokens.debit(peer_id, amount, "casino_bet", request_id)` and
+  `Tokens.credit(user_id, amount, "casino_win", request_id)` in
+  `game/scripts/app/tokens.gd`. Both return `{"ok": ...}` with the new balance
+  and tell the player's client. A debit fails with `INSUFFICIENT_TOKENS` rather
+  than take a balance below zero. Repeating a call with the same `request_id`
+  changes the balance once, so a call that timed out can be retried safely.
+  They use `/api/market/server/token-debit` and `token-credit`, which like
+  every `/api/market/server/*` call need `GAME_SERVER_SECRET`. The allowed
+  reasons are listed at the top of `procedures.ts`.
+- **On the website,** `getTokenSummary(userId)` in
+  `web/src/lib/tokens/summary.ts` returns the balance and lifetime total for
+  server-rendered pages.
+
+```sh
+# Web: needs a disposable Postgres server on a 554xx port (the test creates
+# and drops its own database there).
+cd web && DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?schema=public" pnpm test:tokens
+# Game: the counter, the notice and the server calls during a backend outage.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/tokens_smoke.tscn
+```
+
 ##### Phones and tablets
 
 On a phone or tablet the game uses on-screen controls (`game/scripts/app/touch_controls.gd`): a thumbstick on the
@@ -557,8 +600,8 @@ rather than serving data in the old format.
 Bump both numbers in the same change whenever a deploy changes what the game
 sends or how it reads responses (for example, version 2 moved placements to
 surface-local coordinates, version 3 added the mall's stalls and claims,
-version 4 added text chat, and version 5 changed how the game server tells
-clients where players are).
+version 4 added text chat, version 5 changed how the game server tells
+clients where players are, and version 6 added tokens).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

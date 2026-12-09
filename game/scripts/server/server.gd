@@ -1,6 +1,8 @@
 extends Node
 signal connection_error(message: String)
 signal entered_world
+## Server only: this player's client has loaded the mall and their body is in it.
+signal player_entered(id: int)
 signal placement_result(result: Dictionary)
 const PORT := 8080
 const PLAYER_SCENE := preload("res://scenes/objects/player/player.tscn")
@@ -344,6 +346,25 @@ func speaker(id: int) -> Dictionary:
 	}
 
 
+## Server only: the web session this player was admitted with, which the
+## backend takes as proof of who is acting. "" if they are not connected.
+func session_of(id: int) -> String:
+	return str((_identities.get(id, {}) as Dictionary).get("sessionId", ""))
+
+
+## Server only: this player's account, or "" if they are not connected.
+func user_of(id: int) -> String:
+	return str((_identities.get(id, {}) as Dictionary).get("userId", ""))
+
+
+## Server only: the connection this account is playing on, or 0 if it has none.
+func peer_of(user_id: String) -> int:
+	for id: int in _identities:
+		if user_of(id) == user_id:
+			return id
+	return 0
+
+
 ## Admitted peers which have loaded the world and announced readiness.
 func ready_peers() -> Array[int]:
 	var peers: Array[int] = []
@@ -480,6 +501,7 @@ func _client_ready() -> void:
 	for other in ready_peers():
 		_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
 	_entered.rpc_id(id)
+	player_entered.emit(id)
 
 
 ## Picks a Marker3D in the "spawn_point" group (placed in the map scene) that no

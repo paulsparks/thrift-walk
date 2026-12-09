@@ -43,7 +43,8 @@ export const WORLD_ID = "retro_mall";
 //   3: the retro mall map; items are placed in stalls that players claim.
 //   4: in-game text chat (new messages between the game and its server).
 //   5: player movement reaches clients as one packed snapshot per tick.
-export const GAME_PROTOCOL = 5;
+//   6: tokens (the game server tells each client its balance; token-* calls).
+export const GAME_PROTOCOL = 6;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))
