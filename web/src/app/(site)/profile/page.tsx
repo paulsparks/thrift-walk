@@ -346,7 +346,10 @@ export default async function Profile({
             value: data.scanCount.toLocaleString("en-US"),
             label: data.scanCount === 1 ? "3D scan" : "3D scans",
         },
-        { value: "12k", label: "Credits" },
+        {
+            value: data.tokenBalance.toLocaleString("en-US"),
+            label: data.tokenBalance === 1 ? "Token" : "Tokens",
+        },
     ];
     const tabs = buildTabs(data);
     if (session.user.role === "Admin") {

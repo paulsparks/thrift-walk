@@ -7,59 +7,66 @@ import {
     listRecentCompletedScans,
 } from "./completed-scans";
 import { scanPreviewExists } from "./scan-storage";
+import { getTokenSummary } from "./tokens/summary";
 
-/** Use the session's policy-enforcing client; inventory belongs to owned stores. */
+/**
+ * Use the session's policy-enforcing client; inventory belongs to owned
+ * stores. Token balances have no access policies and are read with the
+ * server client, so `userId` must be the signed-in user's own ID.
+ */
 export async function getProfileData(
     db: ClientContract<SchemaType>,
     userId: string,
 ) {
-    const [user, stores, wishlist, scanCount, recentScans] = await Promise.all([
-        db.user.findUniqueOrThrow({
-            where: { id: userId },
-            select: { name: true, image: true, bio: true },
-        }),
-        db.store.findMany({
-            where: { ownerId: userId },
-            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-            select: {
-                id: true,
-                name: true,
-                items: {
-                    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-                    select: {
-                        id: true,
-                        name: true,
-                        details: true,
-                        priceCents: true,
-                        externalUrl: true,
-                        imageAssetId: true,
-                        scanJobId: true,
-                        createdAt: true,
-                        placement: { select: { id: true } },
+    const [user, stores, wishlist, scanCount, recentScans, tokens] =
+        await Promise.all([
+            db.user.findUniqueOrThrow({
+                where: { id: userId },
+                select: { name: true, image: true, bio: true },
+            }),
+            db.store.findMany({
+                where: { ownerId: userId },
+                orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+                select: {
+                    id: true,
+                    name: true,
+                    items: {
+                        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+                        select: {
+                            id: true,
+                            name: true,
+                            details: true,
+                            priceCents: true,
+                            externalUrl: true,
+                            imageAssetId: true,
+                            scanJobId: true,
+                            createdAt: true,
+                            placement: { select: { id: true } },
+                        },
                     },
                 },
-            },
-        }),
-        db.wishlistItem.findMany({
-            where: { userId },
-            orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-            select: {
-                itemId: true,
-                item: {
-                    select: {
-                        name: true,
-                        details: true,
-                        priceCents: true,
-                        externalUrl: true,
-                        imageAssetId: true,
-                        scanJobId: true,
+            }),
+            db.wishlistItem.findMany({
+                where: { userId },
+                orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+                select: {
+                    itemId: true,
+                    item: {
+                        select: {
+                            name: true,
+                            details: true,
+                            priceCents: true,
+                            externalUrl: true,
+                            imageAssetId: true,
+                            scanJobId: true,
+                        },
                     },
                 },
-            },
-        }),
-        countCompletedScans(db, userId),
-        listRecentCompletedScans(db, userId),
-    ]);
+            }),
+            countCompletedScans(db, userId),
+            listRecentCompletedScans(db, userId),
+            getTokenSummary(userId),
+        ]);
     // Scan History: the newest finished scans, each with its model to download.
     const scans = await Promise.all(
         recentScans.map(async ({ id, name, updatedAt }) => ({
@@ -82,7 +89,16 @@ export async function getProfileData(
                 b.createdAt.getTime() - a.createdAt.getTime() ||
                 a.id.localeCompare(b.id),
         );
-    return { user, stores, wishlist, inventory, scanCount, scans };
+    return {
+        user,
+        stores,
+        wishlist,
+        inventory,
+        scanCount,
+        scans,
+        // Spendable tokens: 0 for someone who has never entered the mall.
+        tokenBalance: tokens.balance,
+    };
 }
 
 export type ProfileData = Awaited<ReturnType<typeof getProfileData>>;

@@ -83,6 +83,11 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
     const { serverOperation } = await import("@/lib/market/service");
     const { grantDaily } = await import("@/lib/tokens/procedures");
     const { getTokenSummary } = await import("@/lib/tokens/summary");
+    const { getProfileData } = await import("@/lib/profile");
+    // The balance the profile page shows, loaded as the signed-in player.
+    const profileTokens = async (userId: string) =>
+        (await getProfileData(dbWithAuth.$setAuth({ id: userId }), userId))
+            .tokenBalance;
     t.after(async () => {
         await db.$disconnect();
         await pool.end();
@@ -178,6 +183,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             balance: 0,
             lifetimeEarned: 0,
         });
+        assert.equal(await profileTokens(a.id), 0);
         assert.deepEqual(
             await serverOperation(serverRequest(), "token-balance", {
                 playerId: a.id,
@@ -199,6 +205,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             granted: DAILY_GRANT,
             day: "2026-12-09",
         });
+        assert.equal(await profileTokens(a.id), DAILY_GRANT);
         // Again that afternoon, and one second before midnight in New York
         // (already 10 December in UTC).
         for (const at of ["2026-12-09T20:00:00", "2026-12-10T04:59:59"])
