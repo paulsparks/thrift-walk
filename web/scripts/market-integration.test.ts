@@ -534,6 +534,34 @@ test("marketplace authorization, persistence and races", async (t) => {
     assert.deepEqual(bobProfile.inventory, []);
     assert.deepEqual(bobProfile.wishlist, []);
     await assert.rejects(() => getProfileData(bDb, a.id));
+    // The 3D scans stat counts only the owner's finished scans.
+    assert.equal(aliceProfile.scanCount, 0);
+    const { countCompletedScans } = await import("@/lib/completed-scans");
+    const statuses = [
+        ["Completed", a.id],
+        ["Completed", a.id],
+        ["Completed", a.id],
+        ["Failed", a.id],
+        ["Cancelled", a.id],
+        ["Pending", a.id],
+        ["Processing", a.id],
+        ["Completed", b.id],
+        ["Failed", b.id],
+    ] as const;
+    const statScans = await Promise.all(
+        statuses.map(([status, ownerId]) =>
+            db.scanJob.create({
+                data: { name: "Stat scan", status, imagePaths: [], ownerId },
+            }),
+        ),
+    );
+    assert.equal((await getProfileData(aDb, a.id)).scanCount, 3);
+    assert.equal((await getProfileData(bDb, b.id)).scanCount, 1);
+    // Another user's scans can't be read through the scoped client.
+    assert.equal(await countCompletedScans(bDb, a.id), 0);
+    await db.scanJob.delete({ where: { id: statScans[0].id } });
+    assert.equal((await getProfileData(aDb, a.id)).scanCount, 2);
+    await db.scanJob.deleteMany({ where: { name: "Stat scan" } });
     const updatedProfile = await auth.api.updateUser({
         headers: new Headers({ cookie: a.cookie }),
         body: {

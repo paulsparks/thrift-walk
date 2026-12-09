@@ -254,7 +254,10 @@ export default async function Profile({
     const data = await getProfileData(session.db, session.user.id);
     const stats = [
         { value: data.inventory.length, label: "Items" },
-        { value: "42", label: "3D scans" },
+        {
+            value: data.scanCount.toLocaleString("en-US"),
+            label: data.scanCount === 1 ? "3D scan" : "3D scans",
+        },
         { value: "12k", label: "Credits" },
     ];
     const tabs = buildTabs(data);
