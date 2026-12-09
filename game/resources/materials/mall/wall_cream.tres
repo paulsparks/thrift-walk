@@ -1,0 +1,13 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[ext_resource type="Texture2D" path="res://resources/textures/mall/plaster_albedo.png" id="1"]
+[ext_resource type="Texture2D" path="res://resources/textures/mall/plaster_normal.png" id="2"]
+
+[resource]
+resource_name = "wall_cream"
+albedo_color = Color(0.95686, 0.9451, 0.87059, 1)
+albedo_texture = ExtResource("1")
+roughness = 0.85
+normal_enabled = true
+normal_texture = ExtResource("2")
+uv1_scale = Vector3(0.41667, 0.41667, 0.41667)

@@ -20,9 +20,19 @@ const PUBLIC_PAGES = new Set([
     "/api/auth/reset-password",
 ]);
 
+// What a phone needs to add the game to its home screen (the web app manifest
+// linked from the game page, and its icons). Browsers fetch these without the
+// session cookie, and they say nothing about any account.
+const PUBLIC_FILES = new Set([
+    "/game.webmanifest",
+    "/game-icon-192.png",
+    "/game-icon-512.png",
+]);
+
 function isPublic(pathname: string) {
     return (
         PUBLIC_PAGES.has(pathname) ||
+        PUBLIC_FILES.has(pathname) ||
         /^\/api\/auth\/reset-password\/[^/]+$/.test(pathname)
     );
 }

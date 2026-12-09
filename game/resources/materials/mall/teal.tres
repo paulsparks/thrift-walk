@@ -1,0 +1,13 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[ext_resource type="Texture2D" path="res://resources/textures/mall/grain_albedo.png" id="1"]
+[ext_resource type="Texture2D" path="res://resources/textures/mall/grain_normal.png" id="2"]
+
+[resource]
+resource_name = "teal"
+albedo_color = Color(0, 0.65882, 0.58824, 1)
+albedo_texture = ExtResource("1")
+roughness = 0.5
+normal_enabled = true
+normal_texture = ExtResource("2")
+uv1_scale = Vector3(1.66667, 1.66667, 1.66667)

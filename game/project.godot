@@ -20,8 +20,10 @@ config/icon="res://icon.svg"
 Api="*res://scripts/app/api.gd"
 InputMode="*res://scripts/app/input_mode.gd"
 Server="*res://scripts/server/server.gd"
+Graphics="*res://scripts/app/graphics.gd"
 Market="*res://scripts/store/market.gd"
 AppUI="*res://scripts/app/app_ui.gd"
+Chat="*res://scripts/app/chat.gd"
 Context="*res://scripts/interactive/context.gd"
 
 [debug]
@@ -34,6 +36,7 @@ gdscript/warnings/unsafe_call_argument=2
 [display]
 
 window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
 
 [input]
 

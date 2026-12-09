@@ -4,7 +4,7 @@ signal session_ended
 signal account_changed
 signal client_outdated(message: String)
 # Must match GAME_PROTOCOL in web/src/lib/market/validation.ts.
-const PROTOCOL := 3
+const PROTOCOL := 4
 var user: Dictionary = {}
 var generation := 0
 var cookies: Dictionary = {}

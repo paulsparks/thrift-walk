@@ -109,8 +109,12 @@ alpha_cut = 1
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.94, 4.1, 0.236)
 modulate = Color(0.95686, 0.9451, 0.87059, 1)
 
-[node name="Light" type="OmniLight3D" parent="."]
+[node name="Light" type="OmniLight3D" parent="." groups=["mall_shadow"]]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 4, -3.3)
 light_color = Color(0.95686, 0.9451, 0.87059, 1)
 light_energy = 0.9
 omni_range = 7.0
+shadow_enabled = true
+shadow_bias = 0.06
+shadow_normal_bias = 1.5
+shadow_blur = 1.5

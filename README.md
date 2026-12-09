@@ -110,6 +110,11 @@ the worker, for example `SCAN_TARGET_TRIANGLES=2000 worker-s`:
 - `SCAN_TARGET_TRIANGLES`: simplification target (default 6000; tiny hole repairs can add a few triangles)
 - `SCAN_SMOOTHING`: surface smoothing before simplification (default 10, 0 = off)
 - `SCAN_VERTEX_SMOOTHING`: final smoothing of the low-poly mesh (default 2, 0 = off)
+- `SCAN_MESHER`: how the surface is built. `carve` (default) fuses the photos'
+  depth maps; `poisson` rebuilds it from the points alone, as before.
+- `SCAN_CARVE_CELLS`: carving resolution, in cells along the item's longest
+  side (default 200). More cells did not help on test scans: the depth maps
+  disagree by more than a cell already.
 - `SCAN_POISSON_THREADS`: CPU threads for Poisson reconstruction (default 8, minimum 1)
 - `SCAN_SUBSAMPLE`: MASt3R sampling stride, `8` (default) or `4` (denser,
   more memory/compute). Applied to both alignment and dense-point extraction.
@@ -129,6 +134,25 @@ supplies each texel; unseen or uncertain regions retain dense surface colors.
 Logs report original-photo coverage and `photo_projection` time. Camera/depth
 errors can still cause seams or artifacts at thin edges; this does not invent
 detail for unseen surfaces. Geometry cleanup and UV unwrapping remain on CPU.
+
+What keeps the texture sharp and even:
+
+- Each texel takes its detail from the one photo that sees it best, but
+  exposure and white balance are averaged over every photo that sees it, so a
+  change of photo no longer shows as a lighter or darker patch.
+- Texels near a silhouette, a depth step or the edge of a photo give way to
+  photos that show them head on, and a photo whose own depth map disagrees
+  with the mesh at a texel is not used there.
+- Faces no photo shows shrink in the atlas, which leaves more texels for the
+  faces that were photographed (about 75% of the atlas is used, up from 57%).
+- The texture is stored as JPEG (quality 92), which makes the `.glb` less
+  than half the size. `SCAN_TEXTURE_FORMAT=png` keeps exact pixels, and
+  `SCAN_TEXTURE_SIZE` (512, 1024, 2048 or 4096; default 1024) sets the
+  resolution. The game holds each placed model's texture uncompressed in
+  video memory (about 4 MB at 1024, 16 MB at 2048).
+
+A side that the photos only show at a glancing angle still comes out soft:
+more photos of that side are the fix, not a setting.
 
 Worker logs include `scan_timing` JSON records with stage name, wall seconds,
 CPU seconds (including completed child processes), and success/error status.
@@ -159,12 +183,55 @@ commands export models; preview generation can be timed separately using the
 `generate_preview` command below. All three runs use original-photo texturing;
 the first run reproduces only the old geometry settings. Stride remains 8 by
 default; the current defaults are 6000 triangles and 10/2 smoothing passes.
-Support-plane bottom closure is restored to keep compact objects from losing
-flat bases. This can bridge open footprints such as wheeled objects. Hole repairs
-cover small boundaries up to 5% of the object diagonal, plus nonplanar corner
-boundaries up to 20%. Larger and medium planar openings remain unfilled.
-`SCAN_DEPTH_CARVING=1` enables experimental depth-based surface deletion; it is
-off by default after visible fragmentation in real scans. Photo projection uses
+
+Models come out closed (no holes). The table or floor is found and removed
+whether it is hard or carpeted, and the item is sampled at a resolution set by
+its own size rather than by how much floor the photos show.
+
+The surface is carved out of a block (`worker/volume.py`). A grid is laid over
+the item, standing on the table, and every photo's depth map votes on each
+cell: empty where the photo sees past it, surface where the photo measured
+something there, and no opinion where the cell is hidden. Cells nobody could
+see stay solid, so the model has a flat base where it stood and no holes
+anywhere else, and space that any two photos saw through is removed, which
+keeps gaps open (between a table's legs, under a cannon's barrel) that the
+older mesher filled in. A photo whose depths disagree with the others (it sees
+through surfaces they measured) counts for half; the log line `Share of the
+other photos' surfaces each photo sees through: ...; doubted photos: ...`
+names them. MASt3R drops pixels whose depth a surer photo contradicts; those
+never count as surface, but they may still clear space where no photo measured
+anything, which is what keeps stray strands from hanging off the item. Thin
+parts such as wheel spokes come out, with gaps: the photos' depth maps do not
+agree closely enough there to get every one.
+
+Next to the floor the texture is guarded twice. A photo pixel that the photo's
+own depth map places on the floor never colours a part of the item above the
+floor, which stops carpet or table showing up between thin parts; along the
+foot of the item (the lowest 30% of its height) that also covers pixels within
+two of the floor, because photos land a pixel or two off. And where no photo
+shows the surface at all near the floor, the colour comes from a scanned point
+straight above that is clear of the lowest 30% of the item, not from pile or
+shadow just above the floor. A part that lies along the floor, with nothing
+above it, keeps the colour of its own points.
+
+If the carved surface is less than half the item's size (the photos' depths
+contradict each other), or with `SCAN_MESHER=poisson`, the surface is rebuilt
+from the points alone with Poisson reconstruction, which rounds off thin parts
+and fills gaps. There, `SCAN_POISSON_DEPTH` (6 to 9, default 7) sets the
+surface detail before simplification; 8 is slightly crisper on
+well-photographed sides and noisier on the others. Either way, any opening
+left after simplification is capped; the log line `Surface has N opening(s)
+before simplification` shows how much capping was needed.
+`python -m unittest test_volume` in `worker/` checks the carving on made-up
+items with exact depth maps.
+
+Reconstruction is faster without touching MASt3R itself: its descriptor
+matching, which spent longer on bookkeeping than the network spent on the
+photos, is replaced at run time by a search that scores whole rows at once
+and returns the same matches (`_fast_matching` in `pipeline.py`;
+`test_mesh.MatchingTests` checks the result against upstream's). On eight
+test photos with an RTX 5070 Ti, a scan went from about 47 s to about 33 s,
+`forward_mast3r` from 24 s to 10 s. Photo projection uses
 batched mesh ray visibility instead of learned depth/confidence cutouts during
 texture baking, with smooth normals and CUDA photo sampling. The ray queries
 run on CPU and are timed as `texture_mesh_visibility`. Standalone projection
@@ -203,8 +270,8 @@ The web server and worker must share `SCAN_STORAGE_DIR`: listed models are
 served from there; unattached scans remain private.
 
 The worker UV-unwraps the simplified mesh with Blender and projects the original
-photos into a 1024×1024 base-color texture embedded in the GLB, using dense
-surface colors for regions without a reliable photo view.
+photos into a 1024×1024 base-color texture embedded in the GLB (as JPEG), using
+dense surface colors for regions without a reliable photo view.
 The worker uses Blender (included in `devenv`, or set `BLENDER_BIN`) to render
 an 800×800 transparent PNG after reconstruction, before marking the scan complete.
 Each scan stores `<id>/model.glb` and `<id>/preview.png`. The PNG is used in the
@@ -214,9 +281,13 @@ model without rerunning reconstruction, run from `worker/`:
 
 Regression checks: the `test:market` script requires `DATABASE_URL` to point
 to a disposable PostgreSQL service on port 55432. The model/interaction and
-mall/stall smoke tests run without a backend:
-`godot --headless --path game res://tests/scan_model_smoke.tscn` and
-`godot --headless --path game res://tests/stall_smoke.tscn`.
+mall/stall, chat and touch-control smoke tests run without a backend:
+`godot --headless --path game res://tests/scan_model_smoke.tscn`,
+`godot --headless --path game res://tests/stall_smoke.tscn`,
+`godot --headless --path game res://tests/chat_smoke.tscn` and
+`godot --headless --path game res://tests/touch_smoke.tscn`.
+The worker's own tests run from `worker/` with
+`python -m unittest discover -p "test_*.py"`.
 
 #### Game
 
@@ -261,7 +332,20 @@ Items can only be placed in a stall the player has claimed.
   game. Leaving has a two-minute grace period (`STALL_GRACE_MS` in
   `server.gd`), so a page reload or a dropped connection keeps the stall.
 - When a stall is given up, everything in it is taken off display and goes back
-  to the owner's inventory.
+  to the owner's inventory. How it was arranged is saved for next time (see
+  below).
+
+Each store remembers its own layout. When a stall is given up, or released
+after the grace period, the position of every item in it is saved against the
+store (table `stall_layout_item`, written by `releaseStall`). The next time the
+player opens that store in a stall, any stall, the items go straight back to
+the same tables and walls without a prompt, and the claim panel says how many
+came back. An item that has since been deleted, sold out of the store, switched
+between picture and model, or that no longer fits is skipped silently and stays
+in the inventory. A player's three stores have three separate layouts. Nothing
+is claimed automatically on joining: the player still chooses a stall and a
+store. Updating an existing setup needs the migration
+`20261210000000_stall_layouts` (`pnpm-s exec zen migrate deploy` from `web/`).
 
 The backend decides all of this (`marketClaimStall`, `marketReleaseStall` and
 `marketPlace` in `web/src/lib/market/procedures.ts`, table `stall_claim`). The
@@ -305,12 +389,108 @@ cream `#F4F1DE` and steel blue `#457B9D`.
 - `blender -b --factory-startup -P tools/mall/build_models.py` rebuilds all the
   models and `mall_kit.blend` from the measurements in `tools/mall/layout.py`.
   It overwrites edits made by hand in Blender.
+- `python3 tools/mall/build_textures.py` draws the surface textures (needs
+  only numpy).
 - `python3 tools/mall/build_scenes.py` writes the mall, stall and prop scenes
-  from the same measurements. It overwrites those scenes, so stop using it once
-  you have arranged things in the Godot editor.
+  and the shared materials from the same measurements. It overwrites those
+  scenes, so stop using it once you have arranged things in the Godot editor.
 
 Collision shapes are in the scenes, not in the models. If you change a model's
 shape, adjust the `CollisionShape3D` nodes of its scene to match.
+
+##### Textures, lighting and graphics quality
+
+The colors are still the five palette colors. Textures only add surface
+detail on top: grout and glaze on the floor tiles, plaster on the walls,
+grooved panels along the wainscot, carpet in the stalls, a ceiling grid, and
+moving ripples on the fountain (`resources/shaders/water.gdshader`).
+
+- The textures in `game/resources/textures/mall/` are drawn by
+  `build_textures.py` from filtered random noise and a few measured shapes.
+  Nothing is a photograph or comes from anywhere else, so there is nothing to
+  license. Albedo textures are grayscale and only darken a material's palette
+  color.
+- The models carry plain-color materials. Each `.glb.import` file swaps them
+  for the shared materials in `game/resources/materials/mall/` (written by
+  `build_scenes.py` from `MATERIALS` and `DETAILS` in `layout.py`), so every
+  model uses one copy of each texture. Texture coordinates are in meters; a
+  material's `uv1_scale` says how many meters one repeat covers.
+- Textures are imported lossless with mipmaps and with "detect 3D" turned off.
+  Leave it off: the web build runs on phones and desktops alike, and no
+  GPU-compressed format works on both.
+
+The ceiling lights of the lobby, the concourse and each stall cast shadows
+(group `mall_shadow`), including the shadows of players and of items on
+display. The fountain's light swells and fades (`mall_pulse`) and the neon and
+arcade lights stutter now and then (`mall_flicker`).
+`game/scripts/world/mall_lighting.gd`, on the map's root node, runs all three.
+
+**Graphics: High / Low** in the pause menu (`game/scripts/app/graphics.gd`,
+saved in `user://settings.cfg`) switches the costly parts. High has shadows,
+glow and 2× anti-aliasing. Low has none of them and draws the 3D view at 75%
+of full resolution. Phones and tablets start on Low; everything else starts on
+High.
+
+Two limits of the Compatibility renderer shaped this:
+
+- A light that casts a shadow is drawn in a pass of its own and added to a
+  picture that is already gamma-encoded, so it counts for far more than the
+  same light without a shadow. `mall_lighting.gd` turns the shadow lights and
+  the ambient light down on High (`SHADOW_ENERGY`, `SHADOW_AMBIENT`) by amounts
+  measured to make High and Low equally bright. If you change a light's energy
+  in the scene, compare the two settings again.
+- Reflection probes together with shadow-casting lights drew streaks across
+  floors and walls in testing, so the map has no probes. The floor's shine
+  comes from the lights alone.
+
+##### Text chat
+
+Press **Enter** (or **T**) to type, **Enter** to send, **Esc** to cancel. A
+message goes to everyone in the mall: it appears in the chat box in the corner
+of each screen and as a speech bubble over the speaker's head for a few
+seconds. Nothing is stored: a player who joins later does not see earlier
+messages.
+
+- Messages are at most 200 characters. The server cleans them (control and
+  invisible characters, runs of spaces), masks words on a basic profanity list
+  (`game/scripts/app/chat_filter.gd`), and limits each player to a burst of
+  five messages, then one every two seconds.
+- **Pause → Mute players** hides a player's messages on your screen only. The
+  list shows everyone who has spoken since you joined.
+- The game server relays chat itself (`game/scripts/app/chat.gd`); the web API
+  is not involved.
+
+##### Phones and tablets
+
+On a phone or tablet the game uses on-screen controls (`game/scripts/app/touch_controls.gd`): a thumbstick on the
+left to walk, drag anywhere on the right to look, and buttons for jump, duck,
+run, use, the bag (inventory), chat, pause and full screen. While placing an
+item there are Place, Turn and Cancel buttons. Computers never show them, even
+with a touchscreen: the game decides once at start-up (`InputMode.handheld()`),
+from the browser's Android or iOS platform or, for iPads that report themselves
+as Macs, from the main pointer being a finger.
+
+- **Full screen:** the full-screen button uses the browser's own full-screen
+  mode and locks the screen to landscape where the browser allows it (Android).
+  Safari on iPhone has no full-screen mode for web pages; there, use **Share →
+  Add to Home Screen** and start the game from the new icon, which opens it
+  without the browser's bars (`web/public/game.webmanifest` and the tags in
+  the export's `html/head_include`).
+- Holding the phone upright shows a "turn your phone sideways" message.
+- Typing (chat, search boxes) opens a normal HTML text box over the game, so
+  the phone's keyboard, autocorrect and paste work.
+
+`THRIFT_TOUCH=1` in the environment starts a desktop build with the touch
+controls on, for testing.
+
+##### Signing in inside the game
+
+The web build shows its sign-in screen as a real HTML form over the game
+(`game/scripts/app/web_login.gd`) instead of text boxes drawn by the game, so
+browsers and password managers can fill in the email and password and offer to
+save them. The form only appears when there is no website session (after
+signing out in the game, or when the session has expired), because the game
+page itself requires one. Desktop builds keep the built-in form.
 
 ##### Game/API version check
 
@@ -330,7 +510,8 @@ rather than serving data in the old format.
 
 Bump both numbers in the same change whenever a deploy changes what the game
 sends or how it reads responses (for example, version 2 moved placements to
-surface-local coordinates, and version 3 added the mall's stalls and claims).
+surface-local coordinates, version 3 added the mall's stalls and claims, and
+version 4 added text chat).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

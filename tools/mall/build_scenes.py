@@ -1,18 +1,22 @@
-"""Writes the Godot scenes for the retro mall from layout.py and colliders.json.
+"""Writes the Godot scenes and materials for the retro mall from layout.py,
+colliders.json and the exported models.
 
-Run from the repository root, after build_models.py:
+Run from the repository root, after build_models.py and build_textures.py:
 
     python3 tools/mall/build_scenes.py
 
-This OVERWRITES the scenes listed in `main()`. It exists so the first version
-of the map could be laid out from measurements; once you start arranging
-things in the Godot editor, stop running it (or your edits will be lost).
+This OVERWRITES the scenes listed in `main()` and everything in
+game/resources/materials/mall. It exists so the first version of the map could
+be laid out from measurements; once you start arranging things in the Godot
+editor, stop running it (or your edits will be lost).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
+import struct
 from pathlib import Path
 
 import layout as L
@@ -22,6 +26,8 @@ GAME = HERE.parent.parent / "game"
 COLLIDERS = json.loads((HERE / "colliders.json").read_text())
 
 MODELS = "res://resources/models/mall/"
+MATERIALS = "res://resources/materials/mall/"
+TEXTURES = "res://resources/textures/mall/"
 STORE = "res://scenes/objects/store/"
 PROPS = "res://scenes/objects/mall/"
 FONT = "res://resources/fonts/SimplyMono-Bold.ttf"
@@ -36,9 +42,8 @@ def vec3(x: float, y: float, z: float) -> str:
     return f"Vector3({num(x)}, {num(y)}, {num(z)})"
 
 
-def color(hex_color: str, alpha: float = 1.0) -> str:
-    value = hex_color.lstrip("#")
-    r, g, b = (int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))
+def color(value: str | L.Color, alpha: float = 1.0) -> str:
+    r, g, b = L.rgb(value) if isinstance(value, str) else value
     return f"Color({num(r)}, {num(g)}, {num(b)}, {num(alpha)})"
 
 
@@ -157,6 +162,124 @@ def label(
         alpha_cut="1",
         **props,
     )
+
+
+# --- Materials -----------------------------------------------------------------------
+# The models carry plain-color materials. Every material that has a detail in
+# layout.py (and the water) is replaced on import by a shared material written
+# here, so all ten models use one copy of each texture.
+
+
+def resource(kind: str, ext: list[tuple[str, str]], props: dict[str, str]) -> str:
+    """The text of a .tres file. `ext` lists (type, path); refer to entry N
+    (counting from 1) as ExtResource("N")."""
+    parts = [f'[gd_resource type="{kind}" format=3]']
+    if ext:
+        parts.append(
+            "\n".join(
+                f'[ext_resource type="{ext_kind}" path="{path}" id="{index}"]'
+                for index, (ext_kind, path) in enumerate(ext, start=1)
+            )
+        )
+    body = "\n".join(f"{key} = {value}" for key, value in props.items())
+    parts.append("[resource]\n" + body)
+    return "\n\n".join(parts) + "\n"
+
+
+def detailed_material(name: str, surface: L.Surface) -> str:
+    detail = L.DETAILS[surface.detail]
+    textures = ["albedo", "normal"] + (["roughness"] if detail.roughness_map else [])
+    ext = [("Texture2D", f"{TEXTURES}{surface.detail}_{kind}.png") for kind in textures]
+    repeat = num(1 / detail.extent)
+    props = {
+        "resource_name": quote(name),
+        "albedo_color": color(surface.color),
+        "albedo_texture": 'ExtResource("1")',
+        "roughness": num(surface.roughness),
+        "normal_enabled": "true",
+        "normal_texture": 'ExtResource("2")',
+        "uv1_scale": f"Vector3({repeat}, {repeat}, {repeat})",
+    }
+    if detail.roughness_map:
+        props["roughness_texture"] = 'ExtResource("3")'
+    if detail.sharp:
+        props["texture_filter"] = "5"  # linear, mipmaps, anisotropic
+    return resource("StandardMaterial3D", ext, props)
+
+
+def water_material() -> str:
+    surface = L.MATERIALS["water"]
+    return resource(
+        "ShaderMaterial",
+        [
+            ("Shader", "res://resources/shaders/water.gdshader"),
+            ("Texture2D", TEXTURES + "water_normal.png"),
+        ],
+        {
+            "resource_name": quote("water"),
+            "shader": 'ExtResource("1")',
+            "shader_parameter/tint": color(surface.color),
+            "shader_parameter/ripples": 'ExtResource("2")',
+            "shader_parameter/ripple_size": num(L.WATER_EXTENT),
+            "shader_parameter/glow": num(surface.emission),
+        },
+    )
+
+
+def write_materials() -> set[str]:
+    """Writes the shared materials and returns their names."""
+    folder = GAME / "resources/materials/mall"
+    folder.mkdir(parents=True, exist_ok=True)
+    texts = {
+        name: detailed_material(name, surface)
+        for name, surface in L.MATERIALS.items()
+        if surface.detail
+    }
+    texts["water"] = water_material()
+    for stale in folder.glob("*.tres"):
+        if stale.stem not in texts:
+            stale.unlink()
+    for name, text in texts.items():
+        (folder / f"{name}.tres").write_text(text)
+    print(f"wrote {len(texts)} materials to {folder.relative_to(GAME.parent)}")
+    return set(texts)
+
+
+def model_materials(path: Path) -> list[str]:
+    """The material names inside a .glb file."""
+    data = path.read_bytes()
+    (length,) = struct.unpack_from("<I", data, 12)
+    document = json.loads(data[20 : 20 + length])
+    return [entry["name"] for entry in document.get("materials", [])]
+
+
+def use_shared_materials(shared: set[str]) -> None:
+    """Points each model's import settings at the shared materials. Godot
+    writes the .import file the first time it sees a model, so a brand new
+    model needs one `godot --headless --path game --import` before this."""
+    for model in sorted((GAME / "resources/models/mall").glob("*.glb")):
+        settings = model.with_name(model.name + ".import")
+        if not settings.exists():
+            print(f"skipped {model.name}: import it in Godot once, then run this again")
+            continue
+        overrides = {
+            name: {
+                "use_external/enabled": True,
+                "use_external/path": f"{MATERIALS}{name}.tres",
+            }
+            for name in model_materials(model)
+            if name in shared
+        }
+        value = json.dumps({"materials": overrides} if overrides else {}, indent=0)
+        text, count = re.subn(
+            r"^_subresources=\{.*?^\}$|^_subresources=\{\}$",
+            lambda _match, value=value: "_subresources=" + value,
+            settings.read_text(),
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if count != 1:
+            raise RuntimeError(f"{settings.name}: no _subresources line to replace")
+        settings.write_text(text)
 
 
 # --- Small scenes ------------------------------------------------------------------
@@ -299,20 +422,35 @@ def stall() -> Scene:
         "Light",
         "OmniLight3D",
         ".",
+        groups=["mall_shadow"],
         transform=transform(*L.STALL_LIGHT),
         light_color=color(L.PALETTE["neutral"]),
         light_energy="0.9",
         omni_range="7.0",
+        **SHADOW,
     )
     return scene
 
 
 # --- The map -------------------------------------------------------------------------
 
+# Shadow settings shared by every light that casts one. MallLighting turns the
+# shadows off on LOW graphics quality.
+SHADOW = {
+    "shadow_enabled": "true",
+    "shadow_bias": "0.06",
+    "shadow_normal_bias": "1.5",
+    "shadow_blur": "1.5",
+}
+
 
 def mall() -> Scene:
     scene = Scene()
-    scene.node("RetroMall", "Node3D")
+    scene.node(
+        "RetroMall",
+        "Node3D",
+        script=scene.ext("Script", "res://scripts/world/mall_lighting.gd"),
+    )
     environment = scene.sub(
         "Environment",
         {
@@ -348,19 +486,53 @@ def mall() -> Scene:
             f"Lobby{index}",
             "OmniLight3D",
             lights,
+            groups=["mall_shadow"],
             transform=transform(x, 5.4, z),
             light_color=warm,
             light_energy="1.0",
             omni_range="13.0",
+            **SHADOW,
         )
     fx, _, fz = L.FOUNTAIN
     scene.node(
         "FountainGlow",
         "OmniLight3D",
         lights,
+        groups=["mall_pulse"],
         transform=transform(fx, 3.4, fz),
         light_color=color(L.PALETTE["secondary"]),
         light_energy="0.8",
+        omni_range="7.0",
+    )
+    # The neon and the arcade screens light what is around them.
+    scene.node(
+        "NeonGlow",
+        "OmniLight3D",
+        lights,
+        groups=["mall_flicker"],
+        transform=transform(0, 5.2, L.LOBBY_BACK_Z + 1.4),
+        light_color=color(L.PALETTE["accent"]),
+        light_energy="0.7",
+        omni_range="8.0",
+    )
+    arcade_x, arcade_z = L.LOBBY_ARCADES[1][0], L.LOBBY_ARCADES[1][1]
+    scene.node(
+        "ArcadeGlow",
+        "OmniLight3D",
+        lights,
+        groups=["mall_flicker"],
+        transform=transform(arcade_x + 1.0, 1.4, arcade_z),
+        light_color=color(L.PALETTE["muted"]),
+        light_energy="0.6",
+        omni_range="4.5",
+    )
+    scene.node(
+        "SunsetGlow",
+        "OmniLight3D",
+        lights,
+        transform=transform(0, 3.2, L.CONCOURSE_END_Z + 1.6),
+        light_color=color(L.PALETTE["accent"]),
+        light_energy="0.7",
         omni_range="7.0",
     )
     for row in range(L.STALL_ROWS):
@@ -369,10 +541,12 @@ def mall() -> Scene:
             f"Concourse{row + 1}",
             "OmniLight3D",
             lights,
+            groups=["mall_shadow"],
             transform=transform(0, 5.5, (far + near) / 2),
             light_color=warm,
             light_energy="0.9",
             omni_range="10.0",
+            **SHADOW,
         )
 
     lobby = scene.node("Lobby", "Node3D", ".")
@@ -457,6 +631,7 @@ def mall() -> Scene:
 
 
 def main() -> None:
+    use_shared_materials(write_materials())
     width, top, depth = L.TABLE_SIZE
     display_surface(
         "display_table", "DisplayTable", "table", (width, top, depth), top / 2

@@ -1,11 +1,14 @@
-"""Bake original photos onto a 1024px atlas, with dense surface-color fallback.
+"""Bake original photos onto a texture atlas, with dense surface-color fallback.
 
 Nearest-surface sampling avoids ray misses on thin/concave surfaces. It can still
 transfer the wrong side's color where simplification moves surfaces together.
 """
 
+import io
+import json
 import logging
 import os
+import struct
 import time
 from pathlib import Path
 
@@ -15,7 +18,18 @@ from blender import run_blender
 from diagnostics import stage, timed
 
 log = logging.getLogger("pipeline")
-TEXTURE_SIZE = 1024
+# Width and height of the texture in pixels. The game keeps every placed
+# model's texture in video memory uncompressed (about 4 MB at 1024, 16 MB at
+# 2048), so raise this only if the items will be looked at very closely.
+TEXTURE_SIZE = int(os.environ.get("SCAN_TEXTURE_SIZE", "1024"))
+if TEXTURE_SIZE not in (512, 1024, 2048, 4096):
+    raise ValueError("SCAN_TEXTURE_SIZE must be 512, 1024, 2048 or 4096")
+# JPEG is a third of the download of PNG for photo textures. 92 with full
+# colour resolution is visually lossless on them; "png" keeps exact pixels.
+TEXTURE_FORMAT = os.environ.get("SCAN_TEXTURE_FORMAT", "jpeg").lower()
+if TEXTURE_FORMAT not in ("jpeg", "png"):
+    raise ValueError("SCAN_TEXTURE_FORMAT must be jpeg or png")
+JPEG_QUALITY = 92
 
 
 @timed("texture_bake")
@@ -112,6 +126,11 @@ def bake_atlas(
     if photo_views:
         from photo_texture import project_photos
 
+        corners = projection_vertices[faces]
+        area = 0.5 * np.linalg.norm(
+            np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]),
+            axis=1,
+        )
         atlas[y, x], _ = project_photos(
             photo_positions[y, x],
             photo_normals[y, x],
@@ -120,6 +139,8 @@ def bake_atlas(
             device=device,
             report=report,
             mesh=(projection_vertices, faces),
+            texel_size=float(np.sqrt(area.sum() / len(y))),
+            floor=dense.get("floor"),
         )
     # Fill unused pixels with nearby island color to prevent dark mip seams.
     nearest = distance_transform_edt(
@@ -129,6 +150,134 @@ def bake_atlas(
     if not np.isfinite(atlas).all():
         raise ValueError("Non-finite baked texture colors")
     return np.rint(np.clip(atlas, 0, 1) * 255).astype(np.uint8), float(covered.mean())
+
+
+def encode_texture(atlas: np.ndarray) -> tuple[bytes, str]:
+    """Encode the baked atlas for embedding. Returns (bytes, MIME type)."""
+    from PIL import Image
+
+    data = io.BytesIO()
+    if TEXTURE_FORMAT == "jpeg":
+        Image.fromarray(atlas).save(
+            data, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True
+        )
+        return data.getvalue(), "image/jpeg"
+    Image.fromarray(atlas).save(data, "PNG", optimize=True)
+    return data.getvalue(), "image/png"
+
+
+def write_glb(
+    path: Path,
+    positions: np.ndarray,
+    normals: np.ndarray,
+    uv: np.ndarray,
+    faces: np.ndarray,
+    image: bytes,
+    mime: str,
+) -> None:
+    """Write one textured mesh as a binary glTF 2.0 file.
+
+    Written by hand rather than through trimesh, which re-encodes embedded
+    JPEGs at its own quality. `uv` has its origin at the bottom left (Blender);
+    glTF's is at the top left.
+    """
+    positions = np.ascontiguousarray(positions, dtype="<f4")
+    normals = np.ascontiguousarray(normals, dtype="<f4")
+    texcoords = np.ascontiguousarray(
+        np.column_stack((uv[:, 0], 1.0 - uv[:, 1])), dtype="<f4"
+    )
+    small = len(positions) <= 0xFFFF
+    indices = np.ascontiguousarray(faces.reshape(-1), dtype="<u2" if small else "<u4")
+
+    chunks: list[bytes] = []
+    views: list[dict] = []
+    offset = 0
+    for blob, target in (
+        (indices.tobytes(), 34963),
+        (positions.tobytes(), 34962),
+        (normals.tobytes(), 34962),
+        (texcoords.tobytes(), 34962),
+        (image, None),
+    ):
+        view = {"buffer": 0, "byteOffset": offset, "byteLength": len(blob)}
+        if target is not None:
+            view["target"] = target
+        views.append(view)
+        blob += b"\0" * (-len(blob) % 4)  # every view starts on a 4-byte boundary
+        chunks.append(blob)
+        offset += len(blob)
+    binary = b"".join(chunks)
+
+    document = {
+        "asset": {"version": "2.0", "generator": "thrift-walk scan worker"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "scan", "mesh": 0}],
+        "meshes": [
+            {
+                "name": "scan",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 1, "NORMAL": 2, "TEXCOORD_0": 3},
+                        "indices": 0,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "materials": [
+            {
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": 0},
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.8,
+                },
+                "doubleSided": False,
+            }
+        ],
+        "textures": [{"source": 0}],
+        "images": [{"bufferView": 4, "mimeType": mime}],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5123 if small else 5125,
+                "count": int(indices.size),
+                "type": "SCALAR",
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5126,
+                "count": len(positions),
+                "type": "VEC3",
+                "min": positions.min(axis=0).tolist(),
+                "max": positions.max(axis=0).tolist(),
+            },
+            {
+                "bufferView": 2,
+                "componentType": 5126,
+                "count": len(normals),
+                "type": "VEC3",
+            },
+            {
+                "bufferView": 3,
+                "componentType": 5126,
+                "count": len(texcoords),
+                "type": "VEC2",
+            },
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    text = json.dumps(document, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    total = 12 + 8 + len(text) + 8 + len(binary)
+    with open(path, "wb") as file:
+        file.write(struct.pack("<4sII", b"glTF", 2, total))
+        file.write(struct.pack("<I4s", len(text), b"JSON"))
+        file.write(text)
+        file.write(struct.pack("<I4s", len(binary), b"BIN\0"))
+        file.write(binary)
 
 
 @timed("texture_export")
@@ -144,12 +293,20 @@ def export_textured_glb(
     device="cpu",
 ):
     import trimesh
-    from PIL import Image
 
     started = time.monotonic()
     work.mkdir(parents=True, exist_ok=True)
     source, unwrapped = work / "unwrap-input.npz", work / "unwrap-output.npz"
-    np.savez(source, vertices=vertices, triangles=triangles)
+    arrays = {"vertices": vertices, "triangles": triangles}
+    if photo_views:
+        from photo_texture import photographed_faces
+
+        # Faces no photo shows only carry the flat fallback colour, so they
+        # can give most of their share of the texture to the ones that do.
+        arrays["detail"] = photographed_faces(
+            dense["projection_vertices"], triangles, photo_views
+        )
+    np.savez(source, **arrays)
     report(86)
     with stage("uv_unwrap"):
         run_blender("unwrap_texture.py", source, unwrapped, timeout=120)
@@ -178,25 +335,19 @@ def export_textured_glb(
         device=device,
     )
     report(94)
-    material = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=Image.fromarray(atlas), metallicFactor=0.0, roughnessFactor=0.8
-    )
+    image, mime = encode_texture(atlas)
     original = trimesh.Trimesh(vertices=vertices, faces=triangles, process=False)
-    mesh = trimesh.Trimesh(
-        vertices=corners,
-        faces=faces,
-        vertex_normals=original.vertex_normals[indices],
-        process=False,
-    )
-    mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".tmp")
-    mesh.export(temporary, file_type="glb")
+    write_glb(
+        temporary, corners, original.vertex_normals[indices], uv, faces, image, mime
+    )
     os.replace(temporary, output)
     log.info(
-        "Texture bake: %dx%d, %.1f%% atlas coverage, %.2fs, %d bytes",
-        TEXTURE_SIZE,
-        TEXTURE_SIZE,
+        "Texture bake: %dx%d %s, %.1f%% atlas coverage, %.2fs, %d bytes",
+        atlas.shape[1],
+        atlas.shape[0],
+        mime,
         coverage * 100,
         time.monotonic() - started,
         output.stat().st_size,

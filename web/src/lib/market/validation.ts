@@ -41,7 +41,8 @@ export const WORLD_ID = "retro_mall";
 // build are told to reload instead of misreading data.
 //   2: placements are stored in surface-local coordinates.
 //   3: the retro mall map; items are placed in stalls that players claim.
-export const GAME_PROTOCOL = 3;
+//   4: in-game text chat (new messages between the game and its server).
+export const GAME_PROTOCOL = 4;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))
@@ -108,6 +109,20 @@ const WALL_FRONT = 0.06;
 // Half of an item's axis-aligned footprint (0.6 m square) rotated by yaw.
 export function footprintHalf(yaw: number) {
     return 0.3 * (Math.abs(Math.cos(yaw)) + Math.abs(Math.sin(yaw)));
+}
+
+// Whether two items on the same surface are too close together. Models
+// (`model`) stand on a table and are compared by footprint; picture frames
+// hang on a wall and are compared as 0.6 × 0.8 m rectangles.
+type Spot = { x: number; y: number; z: number; yaw: number };
+export function overlaps(model: boolean, a: Spot, b: Spot) {
+    const separation = model
+        ? footprintHalf(a.yaw) + footprintHalf(b.yaw) + 0.01
+        : 0.61;
+    return (
+        Math.abs(a.x - b.x) < separation &&
+        (model ? Math.abs(a.z - b.z) < separation : Math.abs(a.y - b.y) < 0.81)
+    );
 }
 
 export function placement(value: Record<string, unknown>) {

@@ -413,7 +413,12 @@ test("marketplace authorization, persistence and races", async (t) => {
             stallId: stall,
             storeId: id,
             requestId: randomUUID(),
-        });
+        }) as Promise<{
+            stallId: string;
+            storeId: string;
+            storeName: string;
+            restored: number;
+        }>;
     const release = (account: { sessionId: string }) =>
         serverOperation(serverRequest(), "release", {
             sessionId: account.sessionId,
@@ -728,6 +733,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                         where: { id: winnerStore },
                     })
                 ).name,
+                restored: 0,
             });
             // ...and one request ID always gets the same answer.
             assert.match((await release(loser)).stallId ?? "", /^stall-[4-7]$/);
@@ -742,10 +748,10 @@ test("marketplace authorization, persistence and races", async (t) => {
                     }),
                 ),
             );
-            assert.equal(
-                new Set(repeated.map((r) => JSON.stringify(r))).size,
-                1,
-            );
+            // (Compared by value: a replayed answer comes back from a JSON
+            // column, which does not keep the order of its keys.)
+            for (const answer of repeated)
+                assert.deepEqual(answer, repeated[0]);
 
             // The game server sees who holds each stall; players only see
             // which one is theirs.
@@ -838,8 +844,16 @@ test("marketplace authorization, persistence and races", async (t) => {
             await rejects(() => place(shown.id, "stall-9-wall-right"), 403);
 
             // The game server releases the stall of a player who has left.
-            await claim(a, "stall-9", aliceStore.id);
-            await place(shown.id, "stall-9-wall-right");
+            // (Claiming again put the item back where it was: see the layout
+            // test below.)
+            assert.equal(
+                (await claim(a, "stall-9", aliceStore.id)).restored,
+                1,
+            );
+            await assert.rejects(
+                () => place(shown.id, "stall-9-wall-right"),
+                code("ALREADY_PLACED"),
+            );
             await rejects(
                 () => serverOperation(request(a.cookie), "release-absent", {}),
                 403,
@@ -880,6 +894,245 @@ test("marketplace authorization, persistence and races", async (t) => {
                 await db.item.delete({ where: { id: entry.id } });
             await release(a);
             await release(b);
+            assert.equal(await db.stallClaim.count(), 0);
+        },
+    );
+    await t.test(
+        "each store's stall layout is saved and put back",
+        async () => {
+            const [aliceStore, otherStore] = await db.store.findMany({
+                where: { ownerId: a.id },
+                orderBy: { createdAt: "asc" },
+            });
+            const scan = await db.scanJob.create({
+                data: {
+                    name: "Layout model",
+                    status: "Completed",
+                    glbPath: "layout/model.glb",
+                    imagePaths: [],
+                    ownerId: a.id,
+                },
+            });
+            const details = {
+                details: "Stall layout",
+                externalUrl: "https://example.com/item",
+            };
+            const make = async (storeId: string, name: string, model = false) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    ...details,
+                    storeId,
+                    name,
+                    ...(model
+                        ? { scanJobId: scan.id }
+                        : { imageAssetId: image }),
+                    requestId: randomUUID(),
+                })) as { id: string };
+            type Spot = {
+                surface: string;
+                x: number;
+                y: number;
+                z: number;
+                yaw: number;
+            };
+            const place = (stall: string, itemId: string, spot: Spot) =>
+                serverOperation(serverRequest(), "place", {
+                    ...p,
+                    ...spot,
+                    surface: undefined,
+                    surfaceId: `${stall}-${spot.surface}`,
+                    itemId,
+                    requestId: randomUUID(),
+                });
+            const shown = async () =>
+                (await snapshot()).placements
+                    .map((f) => [f.itemId, f.surfaceId, f.x, f.y, f.z, f.yaw])
+                    .sort();
+            const left = await make(aliceStore.id, "Left picture");
+            const back = await make(aliceStore.id, "Back picture");
+            const model = await make(aliceStore.id, "Table model", true);
+            const spots = new Map<string, Spot>([
+                [
+                    left.id,
+                    { surface: "wall-left", x: 1, y: 0.3, z: 0.06, yaw: 0 },
+                ],
+                [
+                    back.id,
+                    { surface: "wall-back", x: -1.2, y: -0.3, z: 0.06, yaw: 0 },
+                ],
+                [
+                    model.id,
+                    {
+                        surface: "table-right",
+                        x: 0.5,
+                        y: 0.9,
+                        z: 0.2,
+                        yaw: Math.PI / 2,
+                    },
+                ],
+            ]);
+            const arranged = (stall: string, ids = [...spots.keys()]) =>
+                ids
+                    .map((id) => {
+                        const spot = spots.get(id) as Spot;
+                        return [
+                            id,
+                            `${stall}-${spot.surface}`,
+                            spot.x,
+                            spot.y,
+                            spot.z,
+                            spot.yaw,
+                        ];
+                    })
+                    .sort();
+            const saved = (storeId: string) =>
+                db.stallLayoutItem.count({ where: { storeId } });
+
+            // A store that has never been open has nothing to put back.
+            assert.equal(
+                (await claim(a, "stall-2", aliceStore.id)).restored,
+                0,
+            );
+            for (const [id, spot] of spots) await place("stall-2", id, spot);
+            assert.deepEqual(await shown(), arranged("stall-2"));
+            assert.equal(await saved(aliceStore.id), 0);
+
+            // Giving the stall up empties it and remembers the arrangement...
+            await release(a);
+            assert.deepEqual(await shown(), []);
+            assert.equal(await saved(aliceStore.id), 3);
+
+            // ...which comes back in whichever stall the store opens in next.
+            // Repeating the request does not put anything back twice.
+            const key = randomUUID();
+            const answers = await Promise.all(
+                Array.from({ length: 3 }, () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: a.sessionId,
+                        stallId: "stall-7",
+                        storeId: aliceStore.id,
+                        requestId: key,
+                    }),
+                ),
+            );
+            for (const answer of answers)
+                assert.deepEqual(answer, {
+                    stallId: "stall-7",
+                    storeId: aliceStore.id,
+                    storeName: aliceStore.name,
+                    restored: 3,
+                });
+            assert.deepEqual(await shown(), arranged("stall-7"));
+            const inventory = (await clientOperation(
+                request(a.cookie, "GET"),
+                "inventory",
+                { storeId: aliceStore.id },
+            )) as { items: { id: string; placementId: string | null }[] };
+            for (const id of spots.keys())
+                assert.ok(
+                    inventory.items.find((entry) => entry.id === id)
+                        ?.placementId,
+                );
+
+            // Each store keeps its own layout.
+            await release(a);
+            assert.equal(
+                (await claim(a, "stall-7", otherStore.id)).restored,
+                0,
+            );
+            assert.deepEqual(await shown(), []);
+            const extra = await make(otherStore.id, "Other store's picture");
+            const extraSpot = {
+                surface: "wall-right",
+                x: 0,
+                y: 0,
+                z: 0.06,
+                yaw: 0,
+            };
+            await place("stall-7", extra.id, extraSpot);
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 3);
+            assert.equal(await saved(otherStore.id), 1);
+            assert.equal(
+                (await claim(a, "stall-5", aliceStore.id)).restored,
+                3,
+            );
+            assert.deepEqual(await shown(), arranged("stall-5"));
+
+            // Taking an item down by hand takes it out of the layout saved next.
+            const frame = (await snapshot()).placements.find(
+                (f) => f.itemId === back.id,
+            );
+            assert.ok(frame);
+            await serverOperation(serverRequest(), "remove", {
+                sessionId: a.sessionId,
+                itemId: back.id,
+                placementId: frame.id,
+                revision: frame.revision,
+                requestId: randomUUID(),
+            });
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 2);
+            assert.equal(
+                (await claim(a, "stall-5", otherStore.id)).restored,
+                1,
+            );
+            assert.deepEqual(await shown(), [
+                [extra.id, "stall-5-wall-right", 0, 0, 0.06, 0],
+            ]);
+            await release(a);
+
+            // An item that can no longer stand where it was stays in the
+            // inventory: one was deleted, the other was saved on a wall and
+            // has since become a model.
+            await clientOperation(request(a.cookie, "DELETE"), "item", {
+                id: model.id,
+                storeId: aliceStore.id,
+                requestId: randomUUID(),
+            });
+            await clientOperation(request(a.cookie), "item", {
+                ...details,
+                id: left.id,
+                storeId: aliceStore.id,
+                name: "Left picture",
+                scanJobId: scan.id,
+                requestId: randomUUID(),
+            });
+            assert.equal(
+                (await claim(a, "stall-1", aliceStore.id)).restored,
+                0,
+            );
+            assert.deepEqual(await shown(), []);
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 0);
+
+            // Saved rows are checked again when they are put back. Of two
+            // pictures saved on top of each other only one returns; a spot off
+            // the wall and another store's item are left out.
+            const near = await make(aliceStore.id, "Overlapping picture");
+            const far = await make(aliceStore.id, "Picture off the wall");
+            const row = (itemId: string, x: number) =>
+                pool.query(
+                    'INSERT INTO stall_layout_item("itemId","storeId",surface,x,y,z,yaw) VALUES($1,$2,$3,$4,0,0.06,0) ON CONFLICT ("itemId") DO UPDATE SET "storeId"=EXCLUDED."storeId", surface=EXCLUDED.surface, x=EXCLUDED.x',
+                    [itemId, aliceStore.id, "wall-back", x],
+                );
+            await row(back.id, 0);
+            await row(near.id, 0.3);
+            await row(far.id, 9);
+            await row(extra.id, -2);
+            assert.equal(
+                (await claim(a, "stall-1", aliceStore.id)).restored,
+                1,
+            );
+            const kept = await shown();
+            assert.equal(kept.length, 1);
+            assert.ok([back.id, near.id].includes(kept[0][0] as string));
+            assert.equal(kept[0][1], "stall-1-wall-back");
+
+            for (const entry of [left, back, near, far, extra])
+                await db.item.delete({ where: { id: entry.id } });
+            await db.scanJob.delete({ where: { id: scan.id } });
+            await release(a);
+            assert.equal(await db.stallLayoutItem.count(), 0);
             assert.equal(await db.stallClaim.count(), 0);
         },
     );

@@ -548,6 +548,76 @@ export type StallClaimGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "StallClaim", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "StallClaim", Args, Options>;
+export type StallLayoutItemFindManyArgs = $FindManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemExistsArgs = $ExistsArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemCreateArgs = $CreateArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpdateArgs = $UpdateArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpsertArgs = $UpsertArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemDeleteArgs = $DeleteArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCountArgs = $CountArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemAggregateArgs = $AggregateArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemGroupByArgs = $GroupByArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemWhereInput = $WhereInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemSelect = $SelectInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemInclude = $IncludeInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemOmit = $OmitInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "StallLayoutItem", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "StallLayoutItem", Args, Options>;
 export type GameTicketFindManyArgs = $FindManyArgs<$Schema, "GameTicket">;
 export type GameTicketFindUniqueArgs = $FindUniqueArgs<$Schema, "GameTicket">;
 export type GameTicketFindFirstArgs = $FindFirstArgs<$Schema, "GameTicket">;

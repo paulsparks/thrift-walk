@@ -15,12 +15,15 @@ var _serial := 0
 var _busy := false
 var _confirm := false
 var _error := ""
+# How many items the store's saved layout put back when this stall was claimed.
+var _restored := 0
 
 
 func open(stall_id: String) -> void:
 	_stall_id = stall_id
 	_confirm = false
 	_error = ""
+	_restored = 0
 	# Drop any store list still loading for a previously opened sign.
 	_load_serial += 1
 	_stores_loading = false
@@ -42,6 +45,7 @@ func clear() -> void:
 	_busy = false
 	_confirm = false
 	_error = ""
+	_restored = 0
 
 
 func world_refreshed() -> void:
@@ -58,9 +62,12 @@ func handle_result(result: Dictionary) -> bool:
 	_busy = false
 	_command.clear()
 	_confirm = false
+	_restored = 0
 	if (result.status as int) == 200:
 		# Show the change now; the next snapshot confirms it for everyone.
 		Market.set_my_stall(result.data as Dictionary if claiming else {})
+		if claiming:
+			_restored = (result.data as Dictionary).get("restored", 0) as int
 	else:
 		# For example, someone else claimed the stall first.
 		_error = Api.message(result)
@@ -141,17 +148,31 @@ func _render_own(claim: Dictionary) -> void:
 	if _confirm:
 		AppUI.label(
 			(
-				"Give up stall %s? Everything you placed in it goes back to your inventory."
+				(
+					"Give up stall %s? Everything you placed in it goes back to your inventory. "
+					+ "The layout is saved and returns the next time you open this store."
+				)
 				% _number(_stall_id)
 			)
 		)
 		AppUI.button("Give up stall", _release, null, _busy, true)
 		AppUI.button("Keep stall", func() -> void: _set_confirm(false), null, _busy)
 		return
+	if _restored > 0:
+		AppUI.label(
+			(
+				"Your saved layout is back on display: %d item%s."
+				% [_restored, "" if _restored == 1 else "s"]
+			)
+		)
 	AppUI.label(
 		(
-			"This is your stall. Open your inventory (Tab) to place items from this store "
-			+ "on its tables and walls.\nIt stays yours until you leave the mall."
+			(
+				"This is your stall. Open your inventory (%s) to place items from this store "
+				+ "on its tables and walls.\nIt stays yours until you leave the mall, "
+				+ "and its layout is saved for next time."
+			)
+			% ("the Bag button" if InputMode.touch else "Tab")
 		)
 	)
 	AppUI.button(
