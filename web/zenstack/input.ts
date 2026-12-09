@@ -502,6 +502,52 @@ export type ItemPlacementGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "ItemPlacement", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "ItemPlacement", Args, Options>;
+export type StallClaimFindManyArgs = $FindManyArgs<$Schema, "StallClaim">;
+export type StallClaimFindUniqueArgs = $FindUniqueArgs<$Schema, "StallClaim">;
+export type StallClaimFindFirstArgs = $FindFirstArgs<$Schema, "StallClaim">;
+export type StallClaimExistsArgs = $ExistsArgs<$Schema, "StallClaim">;
+export type StallClaimCreateArgs = $CreateArgs<$Schema, "StallClaim">;
+export type StallClaimCreateManyArgs = $CreateManyArgs<$Schema, "StallClaim">;
+export type StallClaimCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUpdateArgs = $UpdateArgs<$Schema, "StallClaim">;
+export type StallClaimUpdateManyArgs = $UpdateManyArgs<$Schema, "StallClaim">;
+export type StallClaimUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUpsertArgs = $UpsertArgs<$Schema, "StallClaim">;
+export type StallClaimDeleteArgs = $DeleteArgs<$Schema, "StallClaim">;
+export type StallClaimDeleteManyArgs = $DeleteManyArgs<$Schema, "StallClaim">;
+export type StallClaimCountArgs = $CountArgs<$Schema, "StallClaim">;
+export type StallClaimAggregateArgs = $AggregateArgs<$Schema, "StallClaim">;
+export type StallClaimGroupByArgs = $GroupByArgs<$Schema, "StallClaim">;
+export type StallClaimWhereInput = $WhereInput<$Schema, "StallClaim">;
+export type StallClaimSelect = $SelectInput<$Schema, "StallClaim">;
+export type StallClaimInclude = $IncludeInput<$Schema, "StallClaim">;
+export type StallClaimOmit = $OmitInput<$Schema, "StallClaim">;
+export type StallClaimUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "StallClaim", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "StallClaim", Args, Options>;
 export type GameTicketFindManyArgs = $FindManyArgs<$Schema, "GameTicket">;
 export type GameTicketFindUniqueArgs = $FindUniqueArgs<$Schema, "GameTicket">;
 export type GameTicketFindFirstArgs = $FindFirstArgs<$Schema, "GameTicket">;

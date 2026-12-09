@@ -2,7 +2,13 @@ import { currentSession } from "@/lib/approval";
 import { authContext, db } from "@/lib/db";
 
 import { digest, rate as enforceRate } from "./procedures";
-import { fail, placement, requireGameProtocol, text } from "./validation";
+import {
+    fail,
+    placement,
+    requireGameProtocol,
+    stallId,
+    text,
+} from "./validation";
 import { timingSafeEqual } from "node:crypto";
 
 // HTTP authentication and compatibility adapter. Business operations live in
@@ -27,7 +33,8 @@ export function trusted(req: Request) {
         fail(403, "FORBIDDEN", "Server authentication required.");
 }
 export const rate = (key: string, limit = 60) => enforceRate(db, key, limit);
-export const snapshot = () => db.$procs.marketWorld();
+// The world as the game server sees it (including who holds each stall).
+export const snapshot = () => db.$procs.marketServerWorld();
 function receipt(key: unknown, body: unknown) {
     return {
         key: text(key, "Request ID", 100),
@@ -136,7 +143,7 @@ export async function serverOperation(
     const procs = db.$procs;
     switch (op) {
         case "world":
-            return procs.marketWorld();
+            return procs.marketServerWorld();
         case "redeem":
             return procs.marketRedeemTicket({
                 args: {
@@ -162,6 +169,34 @@ export async function serverOperation(
                         ...b,
                     }),
                 },
+            });
+        case "claim": {
+            const args = {
+                sessionId: text(b.sessionId, "Session ID"),
+                stallId: stallId(b.stallId),
+                storeId: text(b.storeId, "Store ID"),
+            };
+            return procs.marketClaimStall({
+                args: {
+                    ...args,
+                    receipt: receipt(b.requestId, { op, ...args }),
+                },
+            });
+        }
+        case "release": {
+            const sessionId = text(b.sessionId, "Session ID");
+            return procs.marketReleaseStall({
+                args: {
+                    sessionId,
+                    receipt: receipt(b.requestId, { op, sessionId }),
+                },
+            });
+        }
+        // The holder of a stall has left the game. The body names them as
+        // playerId because the route rejects a client-style "userId" field.
+        case "release-absent":
+            return procs.marketReleaseAbsent({
+                args: { userId: text(b.playerId, "Player ID") },
             });
         case "remove": {
             if (typeof b.revision !== "number" || !Number.isInteger(b.revision))

@@ -2,7 +2,7 @@ extends Node
 signal changed
 signal store_requested
 signal cancel_placement
-enum Mode { LOGIN, CONNECTING, PLAYING, PAUSE, STORE, PLACING, DETAILS }
+enum Mode { LOGIN, CONNECTING, PLAYING, PAUSE, STORE, PLACING, DETAILS, STALL }
 ## Godot's web backend treats chorded-button pointermove events as mouse motion.
 ## Filter those before the engine consumes potentially stale Firefox deltas.
 ## https://github.com/godotengine/godot/issues/118908
@@ -43,11 +43,11 @@ func _ready() -> void:
 
 
 func menu_cursor_active() -> bool:
-	return mode in [Mode.STORE, Mode.DETAILS]
+	return mode in [Mode.STORE, Mode.DETAILS, Mode.STALL]
 
 
 func _uses_pointer_lock(next: Mode) -> bool:
-	return next in [Mode.PLAYING, Mode.PLACING, Mode.STORE, Mode.DETAILS]
+	return next in [Mode.PLAYING, Mode.PLACING, Mode.STORE, Mode.DETAILS, Mode.STALL]
 
 
 func _route_menu_pointer(event: InputEvent) -> bool:

@@ -5,7 +5,9 @@ const SENSITIVITY := 0.003
 const BOB_FREQ := 2.2
 const BOB_AMP := 0.04
 const BOB_FADE_SPEED := 8.0
-const REACH_DISTANCE := 2.0
+# Far enough to reach picture frames hung above the stall tables.
+const REACH_DISTANCE := 3.0
+const HOLD_DISTANCE := 0.8
 
 var _camera: Camera3D
 var _ui: Control
@@ -54,13 +56,17 @@ func update_head_bob(
 	_camera.position = _headbob(_bob_time) * _bob_weight + Vector3(0.0, eye_height, 0.0)
 
 
-func get_raycast(world: World3D, viewport: Viewport) -> Dictionary:
+## What the player is looking at within reach. `exclude` is the player's own
+## body. The ray stops at solid things (layer 1) as well as interactive ones
+## (layer 2), so nothing can be used through a wall.
+func get_raycast(world: World3D, viewport: Viewport, exclude: Array[RID] = []) -> Dictionary:
 	var mousepos := viewport.get_visible_rect().get_center()
 	var origin := _camera.project_ray_origin(mousepos)
 	var ray_normal := _camera.project_ray_normal(mousepos)
 	var end := origin + ray_normal * REACH_DISTANCE
-	var hold_pos := origin + ray_normal * REACH_DISTANCE / 2.5
-	var query := PhysicsRayQueryParameters3D.create(origin, end, 2)
+	var hold_pos := origin + ray_normal * HOLD_DISTANCE
+	var query := PhysicsRayQueryParameters3D.create(origin, end, 3)
+	query.exclude = exclude
 	var result := world.direct_space_state.intersect_ray(query)
 	return {"collider": result.get("collider"), "hold_pos": hold_pos}
 

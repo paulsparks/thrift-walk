@@ -129,7 +129,6 @@ func _physics_process(delta: float) -> void:
 
 func _submit_and_predict_local_input(delta: float) -> void:
 	var input_frame := PlayerInputFrame.new()
-	input_frame.sequence = _next_input_sequence
 	input_frame.move = (
 		Input.get_vector("left", "right", "forwards", "backwards")
 		if InputMode.controls_active()
@@ -141,6 +140,12 @@ func _submit_and_predict_local_input(delta: float) -> void:
 	input_frame.yaw = _view.get_yaw()
 	input_frame.pitch = _view.get_pitch()
 	input_frame.delta = delta
+	_submit_and_predict(input_frame)
+
+
+## Sends one frame of input to the server and applies it locally straight away.
+func _submit_and_predict(input_frame: PlayerInputFrame) -> void:
+	input_frame.sequence = _next_input_sequence
 	_next_input_sequence += 1
 	_pending_inputs.append(input_frame)
 	_submit_input.rpc_id(
@@ -153,8 +158,8 @@ func _submit_and_predict_local_input(delta: float) -> void:
 		input_frame.pitch,
 		input_frame.crouch
 	)
-	_simulate_input(delta, input_frame)
-	_reconcile_prediction(delta)
+	_simulate_input(input_frame.delta, input_frame)
+	_reconcile_prediction(input_frame.delta)
 
 
 @rpc("any_peer", "unreliable")
@@ -310,7 +315,7 @@ func _process(_delta: float) -> void:
 		return
 	ui.visible = InputMode.gameplay()
 	hand_ray = (
-		_view.get_raycast(get_world_3d(), get_viewport())
+		_view.get_raycast(get_world_3d(), get_viewport(), [get_rid()])
 		if InputMode.gameplay()
 		else {"collider": null}
 	)

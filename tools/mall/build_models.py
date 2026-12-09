@@ -1,0 +1,1201 @@
+"""Builds every retro mall model in Blender and exports each one as a .glb.
+
+Run from the repository root:
+
+    blender -b --factory-startup -P tools/mall/build_models.py
+
+Outputs:
+    game/resources/models/mall/*.glb   the models the game loads
+    tools/mall/mall_kit.blend          every model in one file, for editing by hand
+    tools/mall/colliders.json          collision boxes, read by build_scenes.py
+
+All geometry below is written in Godot's coordinate system (+Y up, meters);
+`Part.to_object` converts to Blender's Z-up space, and the glTF exporter
+converts back, so numbers here match numbers in the Godot editor.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+import bpy
+from mathutils import Matrix, Vector
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import layout as L  # noqa: E402
+
+OUT = HERE.parent.parent / "game" / "resources" / "models" / "mall"
+
+Vec = tuple[float, float, float]
+
+# --- Materials -----------------------------------------------------------------
+
+
+def _rgb(hex_color: str) -> Vec:
+    value = hex_color.lstrip("#")
+    return tuple(int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def _mix(a: str, b: str, amount: float) -> Vec:
+    """`a` blended towards `b` by `amount` (0..1), in sRGB."""
+    ca, cb = _rgb(L.PALETTE[a]), _rgb(L.PALETTE[b])
+    return tuple(x + (y - x) * amount for x, y in zip(ca, cb, strict=True))
+
+
+def _linear(channel: float) -> float:
+    return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+# name: (sRGB color, roughness, emission strength, two-sided)
+MATERIALS: dict[str, tuple[Vec, float, float, bool]] = {
+    "charcoal": (_rgb(L.PALETTE["primary"]), 0.7, 0.0, False),
+    "charcoal_soft": (_mix("primary", "neutral", 0.14), 0.8, 0.0, False),
+    "cream": (_rgb(L.PALETTE["neutral"]), 0.6, 0.0, False),
+    "cream_shade": (_mix("neutral", "primary", 0.12), 0.6, 0.0, False),
+    "teal": (_rgb(L.PALETTE["secondary"]), 0.5, 0.0, False),
+    "teal_dark": (_mix("secondary", "primary", 0.45), 0.6, 0.0, False),
+    "coral": (_rgb(L.PALETTE["accent"]), 0.5, 0.0, False),
+    "blue": (_rgb(L.PALETTE["muted"]), 0.7, 0.0, False),
+    "blue_dark": (_mix("muted", "primary", 0.45), 0.8, 0.0, False),
+    "neon_teal": (_rgb(L.PALETTE["secondary"]), 0.4, 1.8, False),
+    "neon_coral": (_rgb(L.PALETTE["accent"]), 0.4, 1.8, False),
+    "light_panel": (_rgb(L.PALETTE["neutral"]), 0.4, 1.2, False),
+    "screen": (_mix("muted", "neutral", 0.25), 0.2, 1.0, False),
+    "water": (_mix("secondary", "neutral", 0.15), 0.08, 0.35, False),
+    "glass_night": (_mix("muted", "primary", 0.55), 0.1, 0.25, False),
+    "leaf": (_rgb(L.PALETTE["secondary"]), 0.6, 0.0, True),
+}
+
+
+def material(name: str) -> bpy.types.Material:
+    existing = bpy.data.materials.get(name)
+    if existing:
+        return existing
+    color, roughness, emission, two_sided = MATERIALS[name]
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    mat.use_backface_culling = not two_sided
+    shader = mat.node_tree.nodes["Principled BSDF"]
+    rgba = (*(_linear(c) for c in color), 1.0)
+    # Fully glowing materials (neon, light panels) get a black base, so room
+    # lighting adds nothing and the glow keeps the palette color's hue.
+    glowing = emission >= 1.0
+    shader.inputs["Base Color"].default_value = (
+        (0.0, 0.0, 0.0, 1.0) if glowing else rgba
+    )
+    shader.inputs["Roughness"].default_value = roughness
+    shader.inputs["Metallic"].default_value = 0.0
+    if emission > 0:
+        shader.inputs["Emission Color"].default_value = rgba
+        shader.inputs["Emission Strength"].default_value = emission
+    mat.diffuse_color = rgba
+    return mat
+
+
+# --- Geometry helpers -----------------------------------------------------------
+
+
+class Part:
+    """Collects faces for one mesh object. Faces wind counter-clockwise when
+    seen from outside, so normals point out of the surface."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.verts: list[Vec] = []
+        self.faces: list[list[int]] = []
+        self.face_materials: list[str] = []
+        self.face_smooth: list[bool] = []
+        self._stack: list[Matrix] = [Matrix.Identity(4)]
+
+    @contextmanager
+    def at(self, x=0.0, y=0.0, z=0.0, yaw=0.0, pitch=0.0, roll=0.0):
+        """Everything added inside is moved to (x, y, z) and rotated (degrees):
+        yaw about +Y, then pitch about +X, then roll about +Z."""
+        local = (
+            Matrix.Translation((x, y, z))
+            @ Matrix.Rotation(math.radians(yaw), 4, "Y")
+            @ Matrix.Rotation(math.radians(pitch), 4, "X")
+            @ Matrix.Rotation(math.radians(roll), 4, "Z")
+        )
+        self._stack.append(self._stack[-1] @ local)
+        try:
+            yield self
+        finally:
+            self._stack.pop()
+
+    def _vert(self, point: Vec) -> int:
+        world = self._stack[-1] @ Vector(point)
+        self.verts.append((world.x, world.y, world.z))
+        return len(self.verts) - 1
+
+    def poly(self, points: list[Vec], mat: str, smooth: bool = False) -> None:
+        self._face([self._vert(p) for p in points], mat, smooth)
+
+    def _face(self, indices: list[int], mat: str, smooth: bool = False) -> None:
+        self.faces.append(indices)
+        self.face_materials.append(mat)
+        self.face_smooth.append(smooth)
+
+    def box(self, lo: Vec, hi: Vec, mat: str, skip: str = "") -> None:
+        """An axis-aligned box. `skip` lists faces to leave out, e.g. "-y +z"."""
+        (x0, y0, z0), (x1, y1, z1) = lo, hi
+        if x1 <= x0 or y1 <= y0 or z1 <= z0:
+            raise ValueError(f"{self.name}: empty box {lo} {hi}")
+        faces = {
+            "+x": [(x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1)],
+            "-x": [(x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)],
+            "+y": [(x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0)],
+            "-y": [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)],
+            "+z": [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)],
+            "-z": [(x1, y0, z0), (x0, y0, z0), (x0, y1, z0), (x1, y1, z0)],
+        }
+        skipped = set(skip.split())
+        for side, points in faces.items():
+            if side not in skipped:
+                self.poly(points, mat)
+
+    def cylinder(
+        self,
+        base: Vec,
+        radius: float,
+        height: float,
+        mat: str,
+        segments: int = 16,
+        top_radius: float | None = None,
+        caps: str = "tb",
+        cap_mat: str | None = None,
+        smooth: bool = True,
+    ) -> None:
+        """A vertical cylinder or cone frustum standing on `base`."""
+        top_radius = radius if top_radius is None else top_radius
+        bx, by, bz = base
+        bottom, top = [], []
+        for i in range(segments):
+            angle = math.tau * i / segments
+            c, s = math.cos(angle), math.sin(angle)
+            bottom.append(self._vert((bx + radius * c, by, bz - radius * s)))
+            top.append(
+                self._vert((bx + top_radius * c, by + height, bz - top_radius * s))
+            )
+        for i in range(segments):
+            j = (i + 1) % segments
+            self._face([bottom[i], bottom[j], top[j], top[i]], mat, smooth)
+        if "t" in caps:
+            self._face(list(top), cap_mat or mat)
+        if "b" in caps:
+            self._face(list(reversed(bottom)), cap_mat or mat)
+
+    def ring(
+        self,
+        center: Vec,
+        inner: float,
+        outer: float,
+        height: float,
+        mat: str,
+        segments: int = 24,
+        top_mat: str | None = None,
+        cap: str = "top",
+    ) -> None:
+        """A circular wall: outer face, inner face, and a flat cap on the
+        "top" or the "bottom"."""
+        cx, cy, cz = center
+        points = []
+        for i in range(segments):
+            angle = math.tau * i / segments
+            points.append((math.cos(angle), -math.sin(angle)))
+        for i in range(segments):
+            (c0, s0), (c1, s1) = points[i], points[(i + 1) % segments]
+            o0 = (cx + outer * c0, cz + outer * s0)
+            o1 = (cx + outer * c1, cz + outer * s1)
+            i0 = (cx + inner * c0, cz + inner * s0)
+            i1 = (cx + inner * c1, cz + inner * s1)
+            y0, y1 = cy, cy + height
+            self.poly(
+                [
+                    (o0[0], y0, o0[1]),
+                    (o1[0], y0, o1[1]),
+                    (o1[0], y1, o1[1]),
+                    (o0[0], y1, o0[1]),
+                ],
+                mat,
+                True,
+            )
+            self.poly(
+                [
+                    (i1[0], y0, i1[1]),
+                    (i0[0], y0, i0[1]),
+                    (i0[0], y1, i0[1]),
+                    (i1[0], y1, i1[1]),
+                ],
+                mat,
+                True,
+            )
+            if cap == "top":
+                self.poly(
+                    [
+                        (o0[0], y1, o0[1]),
+                        (o1[0], y1, o1[1]),
+                        (i1[0], y1, i1[1]),
+                        (i0[0], y1, i0[1]),
+                    ],
+                    top_mat or mat,
+                )
+            else:
+                self.poly(
+                    [
+                        (i0[0], y0, i0[1]),
+                        (i1[0], y0, i1[1]),
+                        (o1[0], y0, o1[1]),
+                        (o0[0], y0, o0[1]),
+                    ],
+                    top_mat or mat,
+                )
+
+    def disc(
+        self, center: Vec, radius: float, mat: str, segments: int = 24, up: bool = True
+    ):
+        cx, cy, cz = center
+        points = [
+            (
+                cx + radius * math.cos(math.tau * i / segments),
+                cy,
+                cz - radius * math.sin(math.tau * i / segments),
+            )
+            for i in range(segments)
+        ]
+        self.poly(points if up else list(reversed(points)), mat)
+
+    def sphere(
+        self, center: Vec, radius: float, mat: str, segments: int = 12, rings: int = 8
+    ):
+        cx, cy, cz = center
+        rows = []
+        for r in range(1, rings):
+            polar = math.pi * r / rings
+            row = []
+            for i in range(segments):
+                angle = math.tau * i / segments
+                row.append(
+                    self._vert(
+                        (
+                            cx + radius * math.sin(polar) * math.cos(angle),
+                            cy + radius * math.cos(polar),
+                            cz - radius * math.sin(polar) * math.sin(angle),
+                        )
+                    )
+                )
+            rows.append(row)
+        top = self._vert((cx, cy + radius, cz))
+        bottom = self._vert((cx, cy - radius, cz))
+        for i in range(segments):
+            j = (i + 1) % segments
+            self._face([top, rows[0][i], rows[0][j]], mat, True)
+            self._face([bottom, rows[-1][j], rows[-1][i]], mat, True)
+            for r in range(len(rows) - 1):
+                self._face(
+                    [rows[r][i], rows[r + 1][i], rows[r + 1][j], rows[r][j]], mat, True
+                )
+
+    def extrude(
+        self, outline: list[tuple[float, float]], depth: float, mat: str
+    ) -> None:
+        """A flat shape in the local XY plane, facing +Z, `depth` thick.
+        `outline` must be counter-clockwise and convex (or nearly so)."""
+        front = [self._vert((x, y, depth)) for x, y in outline]
+        back = [self._vert((x, y, 0.0)) for x, y in outline]
+        self._face(front, mat)
+        count = len(outline)
+        for i in range(count):
+            j = (i + 1) % count
+            self._face([back[i], back[j], front[j], front[i]], mat)
+
+    def to_object(self) -> bpy.types.Object:
+        mesh = bpy.data.meshes.new(self.name)
+        names = sorted(set(self.face_materials))
+        for name in names:
+            mesh.materials.append(material(name))
+        # Godot (x, y, z) -> Blender (x, -z, y); the exporter turns it back.
+        mesh.from_pydata([(x, -z, y) for x, y, z in self.verts], [], self.faces)
+        mesh.polygons.foreach_set(
+            "material_index", [names.index(m) for m in self.face_materials]
+        )
+        mesh.polygons.foreach_set("use_smooth", self.face_smooth)
+        mesh.set_sharp_from_angle(angle=math.radians(40))
+        if mesh.validate():
+            raise RuntimeError(f"{self.name}: Blender had to repair invalid geometry")
+        mesh.update()
+        obj = bpy.data.objects.new(self.name, mesh)
+        return obj
+
+
+# --- Collision bookkeeping --------------------------------------------------------
+
+COLLIDERS: dict[str, list[dict]] = {}
+
+
+def col_box(model: str, lo: Vec, hi: Vec) -> None:
+    center = [round((a + b) / 2, 4) for a, b in zip(lo, hi, strict=True)]
+    size = [round(b - a, 4) for a, b in zip(lo, hi, strict=True)]
+    COLLIDERS.setdefault(model, []).append(
+        {"type": "box", "center": center, "size": size}
+    )
+
+
+def col_cylinder(model: str, base: Vec, radius: float, height: float) -> None:
+    COLLIDERS.setdefault(model, []).append(
+        {
+            "type": "cylinder",
+            "center": [base[0], round(base[1] + height / 2, 4), base[2]],
+            "radius": radius,
+            "height": height,
+        }
+    )
+
+
+# --- Shared decoration ------------------------------------------------------------
+
+# Height bands painted on every public wall, so the lobby and concourse line up.
+WALL_BANDS = [
+    # (bottom, top, how far it stands out from the wall, material)
+    (0.0, 0.3, 0.05, "charcoal"),
+    (0.3, 1.3, 0.02, "blue"),
+    (1.3, 1.42, 0.035, "teal"),
+]
+UPPER_BANDS = [
+    (4.82, 4.98, 0.03, "teal"),
+    (5.1, 5.17, 0.03, "coral"),
+]
+
+
+def wall(part: Part, lo: Vec, hi: Vec, inner: str, bands: list | None = None) -> None:
+    """A cream wall box with colored bands on its `inner` face ("+x", "-x", "+z" or "-z")."""
+    part.box(lo, hi, "cream")
+    (x0, y0, z0), (x1, y1, z1) = lo, hi
+    for bottom, top, proud, mat in (
+        bands if bands is not None else WALL_BANDS + UPPER_BANDS
+    ):
+        bottom, top = max(bottom, y0), min(top, y1)
+        if top <= bottom:
+            continue
+        if inner == "+x":
+            part.box((x1, bottom, z0), (x1 + proud, top, z1), mat, "-x")
+        elif inner == "-x":
+            part.box((x0 - proud, bottom, z0), (x0, top, z1), mat, "+x")
+        elif inner == "+z":
+            part.box((x0, bottom, z1), (x1, top, z1 + proud), mat, "-z")
+        else:
+            part.box((x0, bottom, z0 - proud), (x1, top, z0), mat, "+z")
+
+
+def circle_outline(radius: float, segments: int = 20) -> list[tuple[float, float]]:
+    return [
+        (
+            radius * math.cos(math.tau * i / segments),
+            radius * math.sin(math.tau * i / segments),
+        )
+        for i in range(segments)
+    ]
+
+
+def squiggle(
+    part: Part, length: float, mat: str, waves: int = 4, width: float = 0.12
+) -> None:
+    """A zigzag line in the local XY plane, centered on the origin."""
+    step = length / (waves * 2)
+    amplitude = step * 0.9
+    points = [
+        (-length / 2 + step * i, amplitude / 2 if i % 2 else -amplitude / 2)
+        for i in range(waves * 2 + 1)
+    ]
+    for (ax, ay), (bx, by) in zip(points, points[1:], strict=False):
+        dx, dy = bx - ax, by - ay
+        norm = math.hypot(dx, dy)
+        nx, ny = -dy / norm * width / 2, dx / norm * width / 2
+        # Extend each stroke a little so the joints overlap cleanly.
+        ex, ey = dx / norm * width / 2, dy / norm * width / 2
+        part.extrude(
+            [
+                (ax - ex - nx, ay - ey - ny),
+                (bx + ex - nx, by + ey - ny),
+                (bx + ex + nx, by + ey + ny),
+                (ax - ex + nx, ay - ey + ny),
+            ],
+            0.03,
+            mat,
+        )
+
+
+def memphis_cluster(part: Part, flip: bool = False) -> None:
+    """A handful of 80s wall shapes around the local origin, facing +Z."""
+    side = -1.0 if flip else 1.0
+    with part.at(-1.5 * side, 0.5, 0.0):
+        part.extrude(circle_outline(0.55), 0.03, "teal")
+    with part.at(-0.2 * side, -0.3, 0.0, roll=18 * side):
+        part.extrude([(-0.6, -0.5), (0.6, -0.5), (0.0, 0.6)], 0.03, "coral")
+    with part.at(1.5 * side, 0.55, 0.0, roll=-12 * side):
+        squiggle(part, 1.8, "blue")
+    with part.at(1.2 * side, -0.55, 0.0):
+        part.extrude(
+            [(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)], 0.03, "charcoal"
+        )
+    with part.at(-1.3 * side, -0.75, 0.0, roll=8 * side):
+        squiggle(part, 1.2, "coral", waves=3, width=0.09)
+    with part.at(0.3 * side, 0.95, 0.0):
+        part.extrude(circle_outline(0.18, 12), 0.03, "coral")
+
+
+def tiles(part: Part, x0: float, z0: float, columns: int, rows: int, choose) -> None:
+    """Floor tiles, one quad each. `choose(ix, iz, cx, cz)` returns a material
+    name, or None to leave the tile out."""
+    for iz in range(rows):
+        for ix in range(columns):
+            ax, az = x0 + ix * L.TILE, z0 + iz * L.TILE
+            mat = choose(ix, iz, ax + L.TILE / 2, az + L.TILE / 2)
+            if mat:
+                bx, bz = ax + L.TILE, az + L.TILE
+                part.poly([(ax, 0, bz), (bx, 0, bz), (bx, 0, az), (ax, 0, az)], mat)
+
+
+def text(part: Part, body: str, size: float, depth: float, mat: str) -> None:
+    """Extruded lettering centered on the local origin, facing +Z."""
+    curve = bpy.data.curves.new("lettering", "FONT")
+    curve.body = body
+    curve.size = size
+    curve.extrude = depth / 2
+    curve.resolution_u = 3
+    curve.align_x = "CENTER"
+    curve.align_y = "CENTER"
+    obj = bpy.data.objects.new("lettering", curve)
+    bpy.context.scene.collection.objects.link(obj)
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    for polygon in mesh.polygons:
+        points = [mesh.vertices[i].co for i in polygon.vertices]
+        part.poly([(p.x, p.y, p.z + depth / 2) for p in points], mat)
+    evaluated.to_mesh_clear()
+    bpy.data.objects.remove(obj)
+    bpy.data.curves.remove(curve)
+
+
+# --- Models -----------------------------------------------------------------------
+
+
+def build_table() -> list[Part]:
+    """A display table. Origin at the middle of its base; the top is at y = 0.9."""
+    width, top, depth = L.TABLE_SIZE
+    hx, hz = width / 2, depth / 2
+    part = Part("DisplayTable")
+    part.box((-hx, top - 0.04, -hz), (hx, top, hz), "cream")
+    part.box((-hx, top - 0.1, -hz), (hx, top - 0.04, hz), "teal", "+y")
+    inset = 0.1
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            x, z = sx * (hx - inset - 0.04), sz * (hz - inset - 0.04)
+            part.box(
+                (x - 0.04, 0.0, z - 0.04),
+                (x + 0.04, top - 0.1, z + 0.04),
+                "charcoal",
+                "+y",
+            )
+    # Apron panels between the legs, and a low stretcher frame.
+    ax, az = hx - inset - 0.04, hz - inset - 0.04
+    for sz in (-1, 1):
+        z = sz * az
+        part.box((-ax, 0.52, z - 0.015), (ax, top - 0.1, z + 0.015), "blue", "+y")
+        part.box((-ax, 0.14, z - 0.02), (ax, 0.2, z + 0.02), "charcoal")
+        part.box((-ax, 0.44, z - 0.02), (ax, 0.52, z + 0.02), "coral")
+    for sx in (-1, 1):
+        x = sx * ax
+        part.box((x - 0.015, 0.52, -az), (x + 0.015, top - 0.1, az), "blue", "+y")
+        part.box((x - 0.02, 0.14, -az), (x + 0.02, 0.2, az), "charcoal")
+        part.box((x - 0.02, 0.44, -az), (x + 0.02, 0.52, az), "coral")
+    return [part]
+
+
+def build_board() -> list[Part]:
+    """A picture board. Origin at its center; the front face is at z = +0.05."""
+    width, height, thickness = L.BOARD_SIZE
+    hx, hy, hz = width / 2, height / 2, thickness / 2
+    part = Part("DisplayBoard")
+    part.box((-hx, -hy, -hz), (hx, hy, hz - 0.012), "cream", "-z")
+    frame = 0.09
+    part.box((-hx, hy - frame, hz - 0.012), (hx, hy, hz), "teal", "-z")
+    part.box((-hx, -hy, hz - 0.012), (hx, -hy + frame, hz), "teal", "-z")
+    part.box(
+        (-hx, -hy + frame, hz - 0.012), (-hx + frame, hy - frame, hz), "teal", "-z"
+    )
+    part.box((hx - frame, -hy + frame, hz - 0.012), (hx, hy - frame, hz), "teal", "-z")
+    # Slat grooves, like a shop slatwall.
+    rows = 9
+    for i in range(1, rows):
+        y = -hy + frame + (height - 2 * frame) * i / rows
+        part.box(
+            (-hx + frame, y - 0.008, hz - 0.012),
+            (hx - frame, y + 0.008, hz - 0.008),
+            "cream_shade",
+            "-z",
+        )
+    return [part]
+
+
+def build_stall_sign() -> list[Part]:
+    """The pedestal a player walks up to in order to claim a stall. Faces +Z."""
+    part = Part("StallSign")
+    part.box((-0.3, 0.0, -0.2), (0.3, 0.06, 0.2), "charcoal")
+    part.box((-0.05, 0.06, -0.05), (0.05, 1.05, 0.05), "charcoal")
+    part.box((-0.09, 0.5, -0.09), (0.09, 0.56, 0.09), "teal")
+    cx, cy, cz = L.SIGN_PLAQUE_CENTER
+    w, h, t = L.SIGN_PLAQUE_SIZE
+    with part.at(cx, cy, cz, pitch=-L.SIGN_PLAQUE_TILT):
+        part.box((-w / 2, -h / 2, -t / 2), (w / 2, h / 2, t / 2 - 0.01), "teal")
+        part.box(
+            (-w / 2 + 0.03, -h / 2 + 0.03, t / 2 - 0.01),
+            (w / 2 - 0.03, h / 2 - 0.03, t / 2),
+            "charcoal",
+            "-z",
+        )
+        part.box((-w / 2, h / 2, -t / 2), (w / 2, h / 2 + 0.035, t / 2), "neon_coral")
+    col_box("stall_sign", (-0.36, 0.0, -0.22), (0.36, 1.5, 0.22))
+    return [part]
+
+
+def build_stall() -> list[Part]:
+    """One stall shell: floor, three walls, ceiling and the sign fascia.
+    The opening faces +Z on z = 0; see layout.py for the measurements."""
+    hw, depth, t = L.STALL_HALF_WIDTH, L.STALL_DEPTH, L.STALL_WALL
+    height, top = L.STALL_HEIGHT, L.STALL_TOP
+    front0, front1 = L.STALL_FRONT
+    structure = Part("StallStructure")
+
+    # Carpet with a threshold strip at the opening.
+    structure.poly(
+        [(-hw, 0, front0), (hw, 0, front0), (hw, 0, -depth), (-hw, 0, -depth)], "blue"
+    )
+    structure.box((-hw + 0.2, 0.0, front0), (hw - 0.2, 0.012, front1), "teal", "-y")
+    border = 0.25
+    for lo, hi in (
+        ((-hw, 0.0, -depth), (hw, 0.006, -depth + border)),
+        ((-hw, 0.0, -depth + border), (-hw + border, 0.006, front0)),
+        ((hw - border, 0.0, -depth + border), (hw, 0.006, front0)),
+    ):
+        structure.box(lo, hi, "blue_dark", "-y")
+
+    stall_bands = [
+        (0.0, 0.15, 0.03, "charcoal"),
+        (0.15, 1.0, 0.012, "blue"),
+        (1.0, 1.08, 0.02, "coral"),
+    ]
+    wall(
+        structure,
+        (-hw - t, 0.0, -depth - t),
+        (hw + t, height, -depth),
+        "+z",
+        stall_bands,
+    )
+    wall(structure, (-hw - t, 0.0, -depth), (-hw, height, front0), "+x", stall_bands)
+    wall(structure, (hw, 0.0, -depth), (hw + t, height, front0), "-x", stall_bands)
+    col_box("stall", (-hw - t, 0.0, -depth - t), (hw + t, top, -depth))
+    col_box("stall", (-hw - t, 0.0, -depth), (-hw, top, front0))
+    col_box("stall", (hw, 0.0, -depth), (hw + t, top, front0))
+
+    # Ceiling slab with a light panel.
+    structure.box((-hw - t, height, -depth - t), (hw + t, top, front0), "charcoal")
+    structure.box((-1.3, height - 0.05, -4.5), (1.3, height, -2.1), "light_panel", "+y")
+    structure.box(
+        (-1.38, height - 0.07, -4.58), (1.38, height - 0.045, -4.5), "charcoal_soft"
+    )
+    structure.box(
+        (-1.38, height - 0.07, -2.1), (1.38, height - 0.045, -2.02), "charcoal_soft"
+    )
+    structure.box(
+        (-1.38, height - 0.07, -4.5), (-1.3, height - 0.045, -2.1), "charcoal_soft"
+    )
+    structure.box(
+        (1.3, height - 0.07, -4.5), (1.38, height - 0.045, -2.1), "charcoal_soft"
+    )
+
+    # Posts and the fascia that carries the store name.
+    post = L.STALL_POST_WIDTH
+    opening = L.STALL_OPENING_HEIGHT
+    for sx in (-1, 1):
+        x0, x1 = sorted((sx * (hw + t), sx * (hw + t - post)))
+        structure.box((x0, 0.0, front0), (x1, opening, front1), "charcoal")
+        strip = (x1 if sx < 0 else x0) + sx * 0.09
+        structure.box(
+            (strip - 0.025, 0.3, front1),
+            (strip + 0.025, opening - 0.2, front1 + 0.04),
+            "neon_teal",
+            "-z",
+        )
+        col_box("stall", (x0, 0.0, front0), (x1, opening, front1))
+    structure.box((-hw - t, opening, front0), (hw + t, top, front1), "charcoal")
+    col_box("stall", (-hw - t, opening, front0), (hw + t, top, front1))
+    structure.box(
+        (-hw - t, opening, front1), (hw + t, opening + 0.06, front1 + 0.05), "neon_teal"
+    )
+    structure.box(
+        (-hw - t, top - 0.06, front1), (hw + t, top, front1 + 0.05), "neon_coral"
+    )
+    # Number plate at the left end of the fascia.
+    plate_y = L.FASCIA_CENTER_Y
+    structure.box(
+        (-hw - t + 0.12, plate_y - 0.34, front1),
+        (-hw - t + 0.8, plate_y + 0.34, front1 + 0.03),
+        "coral",
+        "-z",
+    )
+
+    decor = Part("StallDecor")
+    # Back-right corner: a stack of stock crates.
+    crates = [
+        ((2.25, 0.0, -5.95), 0.62, "blue_dark", 8.0),
+        ((2.72, 0.0, -5.3), 0.5, "cream_shade", -14.0),
+        ((2.3, 0.62, -5.9), 0.5, "coral", -20.0),
+    ]
+    for (x, y, z), size, mat, yaw in crates:
+        with decor.at(x, y, z, yaw=yaw):
+            half = size / 2
+            decor.box((-half, 0.0, -half), (half, size, half), mat)
+            decor.box(
+                (-half - 0.005, size * 0.42, -half - 0.005),
+                (half + 0.005, size * 0.58, half + 0.005),
+                "charcoal",
+            )
+    col_box("stall", (1.9, 0.0, -6.3), (3.05, 1.15, -4.95))
+    # Back-left corner: a neon floor lamp.
+    lamp_x, lamp_z = -2.5, -5.6
+    decor.cylinder((lamp_x, 0.0, lamp_z), 0.22, 0.05, "charcoal", 12)
+    decor.cylinder((lamp_x, 0.05, lamp_z), 0.03, 0.35, "charcoal", 8, caps="")
+    decor.cylinder((lamp_x, 0.4, lamp_z), 0.045, 1.7, "neon_coral", 10)
+    decor.cylinder((lamp_x, 2.1, lamp_z), 0.07, 0.05, "charcoal", 10)
+    col_box(
+        "stall", (lamp_x - 0.2, 0.0, lamp_z - 0.2), (lamp_x + 0.2, 2.15, lamp_z + 0.2)
+    )
+    return [structure, decor]
+
+
+def build_fountain() -> list[Part]:
+    part = Part("Fountain")
+    part.ring((0, 0, 0), 2.25, 2.6, 0.55, "cream", 24)
+    part.ring((0, 0.55, 0), 2.18, 2.67, 0.08, "charcoal", 24)
+    part.ring((0, 0.2, 0), 2.6, 2.625, 0.12, "coral", 24)
+    part.disc((0, 0.42, 0), 2.25, "water", 24)
+    part.cylinder((0, 0, 0), 0.55, 1.25, "charcoal", 16)
+    part.cylinder((0, 1.25, 0), 0.55, 0.35, "cream", 20, top_radius=1.35, caps="")
+    part.ring((0, 1.6, 0), 1.2, 1.4, 0.07, "charcoal", 20)
+    part.disc((0, 1.62, 0), 1.2, "water", 20)
+    part.cylinder((0, 1.6, 0), 0.16, 0.75, "charcoal", 10)
+    part.cylinder((0, 2.35, 0), 0.16, 0.2, "teal", 12, top_radius=0.42, caps="")
+    part.disc((0, 2.55, 0), 0.42, "water", 12)
+    part.sphere((0, 2.85, 0), 0.26, "neon_coral", 12, 8)
+    # Eight low spouts around the rim.
+    for i in range(8):
+        angle = math.tau * (i + 0.5) / 8
+        x, z = 2.0 * math.cos(angle), 2.0 * math.sin(angle)
+        part.cylinder((x, 0.42, z), 0.07, 0.22, "neon_teal", 8)
+    col_cylinder("fountain", (0, 0, 0), 2.67, 0.63)
+    col_cylinder("fountain", (0, 0, 0), 1.4, 3.1)
+    return [part]
+
+
+def build_palm() -> list[Part]:
+    part = Part("PalmPlanter")
+    part.box((-0.5, 0.0, -0.5), (0.5, 0.62, 0.5), "blue")
+    part.box((-0.53, 0.2, -0.53), (0.53, 0.3, 0.53), "cream")
+    part.box((-0.55, 0.62, -0.55), (0.55, 0.7, 0.55), "charcoal")
+    part.box((-0.44, 0.7, -0.44), (0.44, 0.705, 0.44), "charcoal_soft", "-y")
+    # Trunk: stacked, slightly tapered segments.
+    segments = 7
+    trunk_height = 2.6
+    for i in range(segments):
+        y = 0.7 + trunk_height * i / segments
+        r0 = 0.15 - 0.07 * i / segments
+        part.cylinder(
+            (0, y, 0),
+            r0 + 0.025,
+            trunk_height / segments,
+            "cream_shade" if i % 2 == 0 else "charcoal_soft",
+            8,
+            top_radius=r0,
+            caps="t",
+        )
+    crown = 0.7 + trunk_height
+    fronds = 9
+    for f in range(fronds):
+        yaw = 360.0 * f / fronds + (12 if f % 2 else 0)
+        length = 1.9 if f % 2 == 0 else 1.55
+        lift = 0.55 if f % 2 == 0 else 0.95
+        with part.at(0, crown, 0, yaw=yaw):
+            steps = 6
+            sections = []
+            for s in range(steps + 1):
+                u = s / steps
+                out = length * u
+                up = lift * math.sin(math.pi * min(u * 1.15, 1.0)) - 1.1 * u * u
+                half = 0.03 + 0.26 * math.sin(math.pi * (0.12 + 0.88 * u)) * (
+                    1 - u * 0.35
+                )
+                sections.append((out, up, half))
+            for (o0, u0, h0), (o1, u1, h1) in zip(sections, sections[1:], strict=False):
+                ridge = 0.06
+                part.poly(
+                    [
+                        (o0, u0, h0),
+                        (o1, u1, h1),
+                        (o1, u1 + ridge, 0),
+                        (o0, u0 + ridge, 0),
+                    ],
+                    "leaf",
+                )
+                part.poly(
+                    [
+                        (o0, u0 + ridge, 0),
+                        (o1, u1 + ridge, 0),
+                        (o1, u1, -h1),
+                        (o0, u0, -h0),
+                    ],
+                    "leaf",
+                )
+    part.sphere((0, crown, 0), 0.16, "teal_dark", 8, 6)
+    col_box("palm_planter", (-0.55, 0.0, -0.55), (0.55, 0.7, 0.55))
+    col_cylinder("palm_planter", (0, 0.7, 0), 0.18, trunk_height)
+    return [part]
+
+
+def build_bench() -> list[Part]:
+    """A slatted bench, 2.2 m long, facing +Z."""
+    part = Part("Bench")
+    for sx in (-1, 1):
+        x = sx * 0.9
+        part.box((x - 0.04, 0.0, -0.26), (x + 0.04, 0.44, 0.24), "charcoal")
+        part.box((x - 0.04, 0.44, -0.3), (x + 0.04, 1.0, -0.22), "charcoal")
+        part.box((x - 0.06, 0.62, -0.28), (x + 0.06, 0.68, 0.26), "coral")
+    for i in range(5):
+        z = -0.2 + i * 0.105
+        part.box((-1.1, 0.44, z - 0.04), (1.1, 0.48, z + 0.04), "blue")
+    for y in (0.62, 0.78, 0.94):
+        part.box((-1.1, y - 0.05, -0.22), (1.1, y + 0.05, -0.18), "blue")
+    col_box("bench", (-1.1, 0.0, -0.3), (1.1, 0.48, 0.26))
+    col_box("bench", (-1.1, 0.48, -0.3), (1.1, 1.0, -0.18))
+    return [part]
+
+
+def build_arcade() -> list[Part]:
+    """An arcade cabinet facing +Z."""
+    part = Part("ArcadeCabinet")
+    part.box((-0.4, 0.0, -0.45), (0.4, 0.95, 0.3), "charcoal")
+    part.box((-0.4, 0.95, -0.45), (0.4, 1.03, 0.46), "cream")
+    part.box((-0.4, 1.03, -0.45), (0.4, 1.72, 0.12), "charcoal")
+    part.box((-0.31, 1.1, 0.12), (0.31, 1.64, 0.135), "screen", "-z")
+    part.box((-0.4, 1.72, -0.45), (0.4, 1.98, 0.22), "charcoal")
+    part.box((-0.36, 1.76, 0.22), (0.36, 1.94, 0.235), "neon_coral", "-z")
+    part.box((-0.3, 0.12, 0.3), (0.3, 0.3, 0.31), "teal", "-z")
+    part.box((-0.12, 0.42, 0.3), (0.12, 0.62, 0.31), "cream_shade", "-z")
+    # Joystick and buttons.
+    part.cylinder((-0.2, 1.03, 0.22), 0.018, 0.09, "charcoal", 6, caps="")
+    part.sphere((-0.2, 1.14, 0.22), 0.035, "coral", 8, 6)
+    for i, mat in enumerate(("teal", "coral", "blue")):
+        part.cylinder(
+            (0.02 + i * 0.11, 1.03, 0.24 - (i % 2) * 0.05), 0.032, 0.02, mat, 8
+        )
+    # Side art.
+    for sx in (-1, 1):
+        x0, x1 = sorted((sx * 0.4, sx * 0.408))
+        part.box((x0, 0.25, -0.4), (x1, 0.4, 0.25), "teal")
+        part.box((x0, 0.45, -0.4), (x1, 0.52, 0.25), "coral")
+        part.box((x0, 1.2, -0.4), (x1, 1.55, 0.05), "blue")
+    col_box("arcade_cabinet", (-0.41, 0.0, -0.45), (0.41, 1.98, 0.46))
+    return [part]
+
+
+def build_neon_sign() -> list[Part]:
+    """The mall's name in neon, on a dark backing board. Origin at the center
+    of the board's back face; faces +Z."""
+    part = Part("NeonSign")
+    hw, hh = 3.5, 0.72
+    part.box((-hw, -hh, 0.0), (hw, hh, 0.06), "charcoal", "-z")
+    tube = 0.05
+    part.box((-hw, hh - tube, 0.06), (hw, hh, 0.06 + tube), "neon_teal", "-z")
+    part.box((-hw, -hh, 0.06), (hw, -hh + tube, 0.06 + tube), "neon_teal", "-z")
+    part.box(
+        (-hw, -hh + tube, 0.06), (-hw + tube, hh - tube, 0.06 + tube), "neon_teal", "-z"
+    )
+    part.box(
+        (hw - tube, -hh + tube, 0.06), (hw, hh - tube, 0.06 + tube), "neon_teal", "-z"
+    )
+    with part.at(0.0, 0.2, 0.06):
+        text(part, "THRIFT WALK", 0.82, 0.06, "neon_coral")
+    with part.at(0.0, -0.42, 0.06):
+        text(part, "M  A  L  L", 0.3, 0.05, "neon_teal")
+    with part.at(-2.45, -0.42, 0.06):
+        squiggle(part, 1.3, "cream", waves=4, width=0.05)
+    with part.at(2.45, -0.42, 0.06):
+        squiggle(part, 1.3, "cream", waves=4, width=0.05)
+    return [part]
+
+
+# --- The building ---------------------------------------------------------------
+
+
+def lobby_tile(ix: int, iz: int, cx: float, cz: float) -> str:
+    fx, fz = cx - L.FOUNTAIN[0], cz - L.FOUNTAIN[2]
+    distance = math.hypot(fx, fz)
+    edge = min(L.MALL_HALF_WIDTH - abs(cx), L.LOBBY_FRONT_Z - cz, cz - L.LOBBY_BACK_Z)
+    checker = (ix + iz) % 2 == 0
+    in_doorway = abs(cx) < L.CONCOURSE_HALF_WIDTH and cz < 0
+    if edge < L.TILE and not in_doorway:
+        return "charcoal"
+    if edge < 3 * L.TILE and not in_doorway:
+        return "blue" if checker else "cream"
+    if 3.3 <= distance < 3.9:
+        return "teal"
+    if 3.9 <= distance < 4.5:
+        return "charcoal"
+    if 4.5 <= distance < 8.4 and abs(abs(fx) - abs(fz)) < L.TILE * 0.5:
+        return "coral"
+    return "cream" if checker else "cream_shade"
+
+
+def concourse_tile(ix: int, iz: int, _cx: float, _cz: float) -> str:
+    checker = (ix + iz) % 2 == 0
+    if ix in (0, 14):
+        return "charcoal"
+    if ix in (4, 10):
+        return "teal_dark"
+    if 5 <= ix <= 9:
+        return "blue" if checker else "cream"
+    return "cream" if checker else "cream_shade"
+
+
+def build_shell() -> list[Part]:
+    """Floors, walls and ceilings of the lobby and concourse. Split into one
+    object per area so no single mesh is lit by more lights than the
+    Compatibility renderer allows (8)."""
+    half, wall_t, ceiling = L.MALL_HALF_WIDTH, L.WALL, L.CEILING
+    front, back = L.LOBBY_FRONT_Z, L.LOBBY_BACK_Z
+    half_c = L.CONCOURSE_HALF_WIDTH
+    opening = L.CONCOURSE_OPENING_HEIGHT
+    parts: list[Part] = []
+
+    # --- Lobby ---
+    floor = Part("LobbyFloor")
+    columns = round(2 * half / L.TILE)
+    rows = round((front - back) / L.TILE)
+    tiles(floor, -half, back, columns, rows, lobby_tile)
+    parts.append(floor)
+
+    walls = Part("LobbyWalls")
+    wall(
+        walls,
+        (-half - wall_t, 0.0, back - wall_t),
+        (-half, ceiling, front + wall_t),
+        "+x",
+    )
+    wall(
+        walls,
+        (half, 0.0, back - wall_t),
+        (half + wall_t, ceiling, front + wall_t),
+        "-x",
+    )
+    wall(walls, (-half, 0.0, front), (half, ceiling, front + wall_t), "-z")
+    wall(walls, (-half, 0.0, back - wall_t), (-half_c, ceiling, back), "+z")
+    wall(walls, (half_c, 0.0, back - wall_t), (half, ceiling, back), "+z")
+    # The beam over the concourse opening carries the neon sign, so no bands.
+    wall(walls, (-half_c, opening, back - wall_t), (half_c, ceiling, back), "+z", [])
+    col_box(
+        "mall_shell",
+        (-half - wall_t, 0.0, back - wall_t),
+        (-half, ceiling, front + wall_t),
+    )
+    col_box(
+        "mall_shell",
+        (half, 0.0, back - wall_t),
+        (half + wall_t, ceiling, front + wall_t),
+    )
+    col_box("mall_shell", (-half, 0.0, front), (half, ceiling, front + wall_t))
+    col_box("mall_shell", (-half, 0.0, back - wall_t), (-half_c, ceiling, back))
+    col_box("mall_shell", (half_c, 0.0, back - wall_t), (half, ceiling, back))
+    col_box("mall_shell", (-half_c, opening, back - wall_t), (half_c, ceiling, back))
+    # Doorway trim around the concourse opening.
+    for sx in (-1, 1):
+        x0, x1 = sorted((sx * half_c, sx * (half_c + 0.35)))
+        walls.box((x0, 0.0, back), (x1, opening + 0.25, back + 0.08), "charcoal", "-z")
+        tx0, tx1 = sorted((sx * (half_c + 0.12), sx * (half_c + 0.2)))
+        walls.box(
+            (tx0, 0.35, back + 0.08), (tx1, opening, back + 0.13), "neon_coral", "-z"
+        )
+    walls.box(
+        (-half_c, opening, back),
+        (half_c, opening + 0.25, back + 0.08),
+        "charcoal",
+        "-z",
+    )
+
+    # Entrance doors (decorative) on the front wall, which faces -Z.
+    with walls.at(0.0, 0.0, front, yaw=180.0):
+        walls.box((-3.4, 0.0, 0.0), (3.4, 3.5, 0.1), "charcoal", "-z")
+        for i in range(4):
+            x0 = -3.2 + i * 1.6 + 0.06
+            walls.box((x0, 0.12, 0.1), (x0 + 1.48, 3.0, 0.115), "glass_night", "-z")
+            handle = x0 + (1.3 if i % 2 == 0 else 0.1)
+            walls.box((handle, 1.2, 0.115), (handle + 0.06, 1.9, 0.16), "cream", "-z")
+        walls.box((-0.9, 3.08, 0.1), (0.9, 3.42, 0.12), "charcoal_soft", "-z")
+        with walls.at(0.0, 3.25, 0.12):
+            text(walls, "EXIT", 0.3, 0.04, "neon_coral")
+    for x, flip in ((-7.2, False), (7.2, True)):
+        with walls.at(x, 2.9, front, yaw=180.0):
+            memphis_cluster(walls, flip)
+    # Shapes on the side walls and beside the concourse opening.
+    for z, flip in ((6.0, False), (-3.6, True)):
+        with walls.at(-half, 3.0, z, yaw=90.0):
+            memphis_cluster(walls, flip)
+        with walls.at(half, 3.0, z, yaw=-90.0):
+            memphis_cluster(walls, not flip)
+    for x, flip in ((-7.8, True), (7.8, False)):
+        with walls.at(x, 3.0, back):
+            memphis_cluster(walls, flip)
+    parts.append(walls)
+
+    ceiling_part = Part("LobbyCeiling")
+    ceiling_part.poly(
+        [
+            (-half, ceiling, back),
+            (half, ceiling, back),
+            (half, ceiling, front),
+            (-half, ceiling, front),
+        ],
+        "charcoal",
+    )
+    # A round skylight over the fountain, and a grid of light panels.
+    fx, _, fz = L.FOUNTAIN
+    ceiling_part.disc((fx, ceiling - 0.02, fz), 3.2, "light_panel", 28, up=False)
+    ceiling_part.ring(
+        (fx, ceiling - 0.14, fz), 3.2, 3.45, 0.14, "charcoal_soft", 28, cap="bottom"
+    )
+    ceiling_part.ring(
+        (fx, ceiling - 0.2, fz), 3.45, 3.52, 0.2, "neon_teal", 28, cap="bottom"
+    )
+    for yaw in (0.0, 45.0, 90.0, 135.0):
+        with ceiling_part.at(fx, ceiling, fz, yaw=yaw):
+            ceiling_part.box(
+                (-3.2, -0.1, -0.04), (3.2, -0.02, 0.04), "charcoal_soft", "+y"
+            )
+    for px in (-8.2, -4.9, 4.9, 8.2):
+        for pz in (-5.6, -2.3, 1.0, 4.3, 7.6):
+            if math.hypot(px - fx, pz - fz) < 4.4:
+                continue
+            ceiling_part.box(
+                (px - 0.75, ceiling - 0.05, pz - 0.75),
+                (px + 0.75, ceiling, pz + 0.75),
+                "light_panel",
+                "+y",
+            )
+            ceiling_part.box(
+                (px - 0.82, ceiling - 0.07, pz - 0.82),
+                (px + 0.82, ceiling - 0.045, pz - 0.75),
+                "charcoal_soft",
+            )
+            ceiling_part.box(
+                (px - 0.82, ceiling - 0.07, pz + 0.75),
+                (px + 0.82, ceiling - 0.045, pz + 0.82),
+                "charcoal_soft",
+            )
+            ceiling_part.box(
+                (px - 0.82, ceiling - 0.07, pz - 0.75),
+                (px - 0.75, ceiling - 0.045, pz + 0.75),
+                "charcoal_soft",
+            )
+            ceiling_part.box(
+                (px + 0.75, ceiling - 0.07, pz - 0.75),
+                (px + 0.82, ceiling - 0.045, pz + 0.75),
+                "charcoal_soft",
+            )
+    parts.append(ceiling_part)
+
+    pillars = Part("LobbyPillars")
+    for x, z in L.LOBBY_PILLARS:
+        pillars.box((x - 0.55, 0.0, z - 0.55), (x + 0.55, 0.35, z + 0.55), "charcoal")
+        pillars.cylinder((x, 0.35, z), 0.38, ceiling - 0.7, "cream", 14, caps="")
+        pillars.cylinder((x, 1.3, z), 0.41, 0.12, "teal", 14)
+        pillars.cylinder((x, 4.82, z), 0.41, 0.16, "neon_teal", 14)
+        pillars.cylinder((x, 5.1, z), 0.41, 0.07, "coral", 14)
+        pillars.box(
+            (x - 0.55, ceiling - 0.35, z - 0.55),
+            (x + 0.55, ceiling, z + 0.55),
+            "charcoal",
+        )
+        col_cylinder("mall_shell", (x, 0.0, z), 0.45, ceiling)
+    parts.append(pillars)
+
+    # --- Concourse, one object per bay ---
+    total_rows = round((back - L.CONCOURSE_END_Z) / L.TILE)
+    for row in range(L.STALL_ROWS):
+        far, near = L.bay_z(row)
+        if row == 0:
+            near = back  # include the threshold under the lobby wall
+        bay = Part(f"ConcourseBay{row + 1}")
+
+        def choose(ix, iz, cx, cz, far=far, near=near):
+            return concourse_tile(ix, iz, cx, cz) if far <= cz < near else None
+
+        tiles(bay, -half_c, L.CONCOURSE_END_Z, 15, total_rows, choose)
+        far, near = L.bay_z(row)
+        for sx in (-1, 1):
+            x0, x1 = sorted((sx * half_c, sx * (half_c + wall_t)))
+            wall(bay, (x0, opening, far), (x1, ceiling, near), "-x" if sx > 0 else "+x")
+        bay.poly(
+            [
+                (-half_c, ceiling, far),
+                (half_c, ceiling, far),
+                (half_c, ceiling, near),
+                (-half_c, ceiling, near),
+            ],
+            "charcoal",
+        )
+        # Skylight strip with mullions, and neon tubes along the ceiling edges.
+        s0, s1 = far + 0.7, near - 0.7
+        bay.box((-1.6, ceiling - 0.04, s0), (1.6, ceiling, s1), "light_panel", "+y")
+        bay.box(
+            (-1.72, ceiling - 0.1, s0 - 0.12),
+            (1.72, ceiling - 0.03, s0),
+            "charcoal_soft",
+        )
+        bay.box(
+            (-1.72, ceiling - 0.1, s1),
+            (1.72, ceiling - 0.03, s1 + 0.12),
+            "charcoal_soft",
+        )
+        bay.box((-1.72, ceiling - 0.1, s0), (-1.6, ceiling - 0.03, s1), "charcoal_soft")
+        bay.box((1.6, ceiling - 0.1, s0), (1.72, ceiling - 0.03, s1), "charcoal_soft")
+        bay.box(
+            (-0.04, ceiling - 0.09, s0), (0.04, ceiling - 0.035, s1), "charcoal_soft"
+        )
+        for k in range(1, 4):
+            z = s0 + (s1 - s0) * k / 4
+            bay.box(
+                (-1.6, ceiling - 0.09, z - 0.04),
+                (1.6, ceiling - 0.035, z + 0.04),
+                "charcoal_soft",
+            )
+        for sx in (-1, 1):
+            x0, x1 = sorted((sx * 3.55, sx * 3.62))
+            bay.box((x0, ceiling - 0.1, far), (x1, ceiling - 0.03, near), "neon_teal")
+            x0, x1 = sorted((sx * 3.85, sx * 3.9))
+            bay.box((x0, ceiling - 0.08, far), (x1, ceiling - 0.03, near), "neon_coral")
+        parts.append(bay)
+
+    end = Part("ConcourseEnd")
+    end_z = L.CONCOURSE_END_Z
+    wall(
+        end,
+        (-half_c - wall_t, 0.0, end_z - wall_t),
+        (half_c + wall_t, ceiling, end_z),
+        "+z",
+    )
+    col_box(
+        "mall_shell",
+        (-half_c - wall_t, 0.0, end_z - wall_t),
+        (half_c + wall_t, ceiling, end_z),
+    )
+    # A striped 80s sunset with two peaks in front of it.
+    sun_radius, sun_y = 1.75, 3.2
+    with end.at(0.0, sun_y, end_z):
+        stripes = [(-0.95, -0.82), (-0.68, -0.5), (-0.36, -0.12), (0.0, 1.0)]
+        for lo, hi in stripes:
+            steps = 10 if hi - lo > 0.5 else 2
+            left, right = [], []
+            for k in range(steps + 1):
+                y = (lo + (hi - lo) * k / steps) * sun_radius
+                half_chord = math.sqrt(max(sun_radius**2 - y**2, 0.0))
+                left.append((-half_chord, y))
+                right.append((half_chord, y))
+            outline = right + list(reversed(left))
+            if hi >= 1.0:
+                outline = right[:-1] + list(reversed(left))
+            end.extrude(outline, 0.045, "neon_coral")
+    with end.at(0.0, 1.55, end_z):
+        end.extrude([(-3.6, 0.0), (-1.2, 0.0), (-2.4, 1.25)], 0.05, "teal")
+        end.extrude([(-2.3, 0.0), (0.6, 0.0), (-0.85, 1.75)], 0.07, "blue")
+        end.extrude([(0.9, 0.0), (3.7, 0.0), (2.3, 1.45)], 0.05, "teal")
+        end.extrude(
+            [(-4.2, -0.07), (4.2, -0.07), (4.2, 0.0), (-4.2, 0.0)], 0.06, "neon_teal"
+        )
+    parts.append(end)
+
+    col_box(
+        "mall_shell",
+        (-half - 1.0, -1.0, L.CONCOURSE_END_Z - 1.0),
+        (half + 1.0, 0.0, front + 1.0),
+    )
+    return parts
+
+
+MODELS = {
+    "display_table": build_table,
+    "display_board": build_board,
+    "stall_sign": build_stall_sign,
+    "stall": build_stall,
+    "fountain": build_fountain,
+    "palm_planter": build_palm,
+    "bench": build_bench,
+    "arcade_cabinet": build_arcade,
+    "neon_sign": build_neon_sign,
+    "mall_shell": build_shell,
+}
+
+
+def main() -> None:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    OUT.mkdir(parents=True, exist_ok=True)
+    scene = bpy.context.scene
+    kit_x = 0.0
+    report = []
+    for name, build in MODELS.items():
+        collection = bpy.data.collections.new(name)
+        scene.collection.children.link(collection)
+        objects = []
+        triangles = 0
+        for part in build():
+            obj = part.to_object()
+            collection.objects.link(obj)
+            objects.append(obj)
+            triangles += sum(len(p.vertices) - 2 for p in obj.data.polygons)
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in objects:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = objects[0]
+        bpy.ops.export_scene.gltf(
+            filepath=str(OUT / f"{name}.glb"),
+            export_format="GLB",
+            use_selection=True,
+            export_apply=True,
+            export_yup=True,
+            export_texcoords=False,
+            export_normals=True,
+            export_materials="EXPORT",
+            export_cameras=False,
+            export_lights=False,
+            export_animations=False,
+        )
+        report.append((name, len(objects), triangles))
+        # Lay the kit out in a row in the .blend (the mall shell stays at the origin).
+        if name != "mall_shell":
+            kit_x += 9.0
+            for obj in objects:
+                obj.location.x = kit_x
+                obj.location.y = 30.0
+    (HERE / "colliders.json").write_text(json.dumps(COLLIDERS, indent=2) + "\n")
+    # No mall_kit.blend1 backup next to the file; git keeps the history.
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(HERE / "mall_kit.blend"), compress=True)
+    for name, count, triangles in report:
+        print(f"MODEL {name}: {count} object(s), {triangles} triangles")
+
+
+main()

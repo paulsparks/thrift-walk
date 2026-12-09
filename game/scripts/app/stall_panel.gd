@@ -1,0 +1,219 @@
+class_name StallPanel
+extends RefCounted
+## The panel a stall's sign opens: claim the stall with one of your stores,
+## give it up, or see who has it. It draws inside AppUI's menu panel.
+##
+## Claims go through the game server (Server.submit_placement), which checks
+## the player is standing at the sign and asks the backend; the backend decides.
+
+var _stall_id := ""
+var _stores: Array = []
+var _stores_loading := false
+var _load_serial := 0
+var _command: Dictionary = {}
+var _serial := 0
+var _busy := false
+var _confirm := false
+var _error := ""
+
+
+func open(stall_id: String) -> void:
+	_stall_id = stall_id
+	_confirm = false
+	_error = ""
+	# Drop any store list still loading for a previously opened sign.
+	_load_serial += 1
+	_stores_loading = false
+	InputMode.set_mode(InputMode.Mode.STALL)
+	if Market.stalls.has(stall_id) or not Market.my_stall().is_empty():
+		_render()
+	else:
+		_load_stores()
+
+
+## Forgets everything, for sign-out or an account change.
+func clear() -> void:
+	_stall_id = ""
+	_stores.clear()
+	_load_serial += 1
+	_stores_loading = false
+	_command.clear()
+	_serial += 1
+	_busy = false
+	_confirm = false
+	_error = ""
+
+
+func world_refreshed() -> void:
+	if _showing() and not _busy and not _stores_loading:
+		_render()
+
+
+## Takes the game server's answer if it is for this panel's command.
+func handle_result(result: Dictionary) -> bool:
+	if _command.is_empty() or result.get("requestId") != _command.get("requestId"):
+		return false
+	var claiming := str(_command.get("op", "")) == "claim"
+	_serial += 1
+	_busy = false
+	_command.clear()
+	_confirm = false
+	if (result.status as int) == 200:
+		# Show the change now; the next snapshot confirms it for everyone.
+		Market.set_my_stall(result.data as Dictionary if claiming else {})
+	else:
+		# For example, someone else claimed the stall first.
+		_error = Api.message(result)
+	Market.poll_world()
+	if _showing():
+		_render()
+	return true
+
+
+func _showing() -> bool:
+	return InputMode.mode == InputMode.Mode.STALL and not _stall_id.is_empty()
+
+
+func _number(stall_id: String) -> String:
+	return stall_id.get_slice("-", 1)
+
+
+func _render() -> void:
+	var claim: Dictionary = Market.stalls.get(_stall_id, {})
+	var mine := claim.get("mine", false) as bool
+	if not claim.is_empty() and not mine:
+		AppUI.open_panel("Stall " + _number(_stall_id))
+		AppUI.label("%s has set up shop here." % str(claim.get("storeName", "Another store")))
+		return
+	var status := AppUI.open_panel(
+		str(claim.get("storeName", "Your stall")) if mine else "Claim stall " + _number(_stall_id)
+	)
+	status.text = _error
+	if mine:
+		_render_own(claim)
+	else:
+		_render_free()
+	if _busy or _stores_loading:
+		AppUI.show_loading()
+
+
+func _render_free() -> void:
+	var own := Market.my_stall()
+	if not own.is_empty():
+		(
+			AppUI
+			. label(
+				(
+					"You already run stall %s (%s). Give that one up at its sign before claiming another."
+					% [_number(str(own.stallId)), str(own.get("storeName", ""))]
+				)
+			)
+		)
+	elif _stores_loading:
+		pass
+	elif _stores.is_empty():
+		AppUI.label("You need a store before you can claim a stall. Create one on the website.")
+		AppUI.button(
+			"Create a store in browser",
+			func() -> void: Api.open_browser("/my-store"),
+			null,
+			false,
+			true
+		)
+		AppUI.button("Refresh", _load_stores)
+	else:
+		AppUI.label(
+			(
+				"Choose which of your stores to open here. "
+				+ "Only items from that store can be displayed in this stall."
+			)
+		)
+		for store: Dictionary in _stores:
+			var store_id := str(store.id)
+			var choice := AppUI.button(
+				str(store.name), func() -> void: _claim(store_id), null, _busy, true
+			)
+			choice.clip_text = true
+			choice.tooltip_text = str(store.name)
+
+
+func _render_own(claim: Dictionary) -> void:
+	if _confirm:
+		AppUI.label(
+			(
+				"Give up stall %s? Everything you placed in it goes back to your inventory."
+				% _number(_stall_id)
+			)
+		)
+		AppUI.button("Give up stall", _release, null, _busy, true)
+		AppUI.button("Keep stall", func() -> void: _set_confirm(false), null, _busy)
+		return
+	AppUI.label(
+		(
+			"This is your stall. Open your inventory (Tab) to place items from this store "
+			+ "on its tables and walls.\nIt stays yours until you leave the mall."
+		)
+	)
+	AppUI.button(
+		"Open inventory",
+		func() -> void: AppUI.open_inventory(str(claim.get("storeId", ""))),
+		null,
+		_busy,
+		true
+	)
+	AppUI.button("Give up stall", func() -> void: _set_confirm(true), null, _busy)
+
+
+func _set_confirm(value: bool) -> void:
+	_confirm = value
+	_render()
+
+
+func _load_stores() -> void:
+	_load_serial += 1
+	var serial := _load_serial
+	_stores_loading = true
+	_error = ""
+	_render()
+	var result := await Api.request("/api/market/stores")
+	if serial != _load_serial:
+		return
+	_stores_loading = false
+	if (result.status as int) == 200:
+		_stores = result.data.stores
+	else:
+		_error = Api.message(result)
+	if _showing():
+		_render()
+
+
+func _claim(store_id: String) -> void:
+	_send({"op": "claim", "requestId": Api.request_id(), "stallId": _stall_id, "storeId": store_id})
+
+
+func _release() -> void:
+	_send({"op": "release", "requestId": Api.request_id()})
+
+
+func _send(command: Dictionary) -> void:
+	if _busy:
+		return
+	_busy = true
+	_error = ""
+	_command = command
+	_serial += 1
+	var serial := _serial
+	_render()
+	Server.submit_placement(command)
+	await AppUI.get_tree().create_timer(15).timeout
+	if not _busy or serial != _serial:
+		return
+	# No answer. The request may still have gone through, so show what the
+	# world says now rather than guessing.
+	_serial += 1
+	_busy = false
+	_command.clear()
+	_error = "The mall did not answer. Check the stall and try again."
+	Market.poll_world()
+	if _showing():
+		_render()

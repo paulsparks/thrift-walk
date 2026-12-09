@@ -2,7 +2,13 @@ import { NextRequest } from "next/server";
 import { Pool } from "pg";
 import sharp from "sharp";
 
-import { GAME_PROTOCOL, listingUrl, placement } from "@/lib/market/validation";
+import {
+    GAME_PROTOCOL,
+    listingUrl,
+    placement,
+    stallSurfaces,
+    WORLD_ID,
+} from "@/lib/market/validation";
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -362,14 +368,14 @@ test("marketplace authorization, persistence and races", async (t) => {
     };
     const admitted = (await serverOperation(serverRequest(), "redeem", {
         ticket: ticket.ticket,
-        worldId: "demo_store",
+        worldId: WORLD_ID,
     })) as { sessionId: string };
     assert.equal(admitted.sessionId, a.sessionId);
     await rejects(
         () =>
             serverOperation(serverRequest(), "redeem", {
                 ticket: ticket.ticket,
-                worldId: "demo_store",
+                worldId: WORLD_ID,
             }),
         401,
     );
@@ -382,7 +388,7 @@ test("marketplace authorization, persistence and races", async (t) => {
             Array.from({ length: 6 }, () =>
                 serverOperation(serverRequest(), "redeem", {
                     ticket: issued.ticket,
-                    worldId: "demo_store",
+                    worldId: WORLD_ID,
                 }),
             ),
         );
@@ -394,13 +400,35 @@ test("marketplace authorization, persistence and races", async (t) => {
     const p = {
         sessionId: a.sessionId,
         itemId: item.id,
-        worldId: "demo_store",
-        surfaceId: "demo-board",
+        worldId: WORLD_ID,
+        surfaceId: "stall-1-wall-back",
         x: 0,
         y: -0.3,
         z: 0.06,
         yaw: 0,
     };
+    const claim = (account: { sessionId: string }, stall: string, id: string) =>
+        serverOperation(serverRequest(), "claim", {
+            sessionId: account.sessionId,
+            stallId: stall,
+            storeId: id,
+            requestId: randomUUID(),
+        });
+    const release = (account: { sessionId: string }) =>
+        serverOperation(serverRequest(), "release", {
+            sessionId: account.sessionId,
+            requestId: randomUUID(),
+        }) as Promise<{ stallId: string | null }>;
+    // Nothing can be placed in a stall nobody has claimed.
+    await assert.rejects(
+        () =>
+            serverOperation(serverRequest(), "place", {
+                ...p,
+                requestId: randomUUID(),
+            }),
+        (e: unknown) => (e as { code: string }).code === "NOT_YOUR_STALL",
+    );
+    await claim(a, "stall-1", store);
     const placements = await Promise.allSettled(
         Array.from({ length: 6 }, () =>
             serverOperation(serverRequest(), "place", {
@@ -574,6 +602,8 @@ test("marketplace authorization, persistence and races", async (t) => {
         deleted,
     );
     assert.equal((await snapshot()).placements.length, 0);
+    // Deleting the store a stall shows also ends the claim on that stall.
+    assert.deepEqual((await snapshot()).stalls, []);
     assert.ok(BigInt((await snapshot()).revision) > BigInt(after.revision));
     assert.equal(
         (await pool.query('SELECT id FROM item WHERE "storeId"=$1', [store]))
@@ -583,49 +613,29 @@ test("marketplace authorization, persistence and races", async (t) => {
     assert.equal((await aDb.wishlistItem.findMany()).length, 0);
     await create(); // Deleting a store frees a slot.
     await t.test(
-        "world lock serializes overlapping placements from different owners",
+        "world lock serializes overlapping placements in a stall",
         async () => {
             const aliceStore = await db.store.findFirstOrThrow({
                 where: { ownerId: a.id },
             });
-            const bobImage = await db.imageAsset.create({
-                data: {
-                    id: randomUUID(),
-                    ownerId: b.id,
-                    storageKey: randomUUID(),
-                    mediaType: "image/webp",
-                    width: 16,
-                    height: 16,
-                    size: 100,
-                },
-            });
-            const owned = [
-                { account: a, storeId: aliceStore.id, imageId: image },
-                { account: b, storeId: duplicated[0].id, imageId: bobImage.id },
-            ];
-            const items = await Promise.all(
-                owned.map(async (entry) => {
-                    const result = await clientOperation(
-                        request(entry.account.cookie),
-                        "item",
-                        {
-                            storeId: entry.storeId,
-                            name: "Overlap test",
-                            details: "A concurrent placement",
-                            externalUrl: "https://example.com/item",
-                            imageAssetId: entry.imageId,
-                            requestId: randomUUID(),
-                        },
-                    );
-                    return result as { id: string };
-                }),
-            );
+            await claim(a, "stall-1", aliceStore.id);
+            const items = (await Promise.all(
+                ["First", "Second"].map((name) =>
+                    clientOperation(request(a.cookie), "item", {
+                        storeId: aliceStore.id,
+                        name,
+                        details: "A concurrent placement",
+                        externalUrl: "https://example.com/item",
+                        imageAssetId: image,
+                        requestId: randomUUID(),
+                    }),
+                ),
+            )) as { id: string }[];
             const results = await Promise.allSettled(
-                owned.map((entry, i) =>
+                items.map((entry) =>
                     serverOperation(serverRequest(), "place", {
                         ...p,
-                        sessionId: entry.account.sessionId,
-                        itemId: items[i].id,
+                        itemId: entry.id,
                         requestId: randomUUID(),
                     }),
                 ),
@@ -636,17 +646,241 @@ test("marketplace authorization, persistence and races", async (t) => {
             );
             const failure = results.find((r) => r.status === "rejected");
             assert.equal(failure?.reason.code, "OCCUPIED");
-            for (const [i, entry] of owned.entries())
-                await clientOperation(
-                    request(entry.account.cookie, "DELETE"),
-                    "item",
-                    {
-                        id: items[i].id,
-                        storeId: entry.storeId,
+            for (const entry of items)
+                await clientOperation(request(a.cookie, "DELETE"), "item", {
+                    id: entry.id,
+                    storeId: aliceStore.id,
+                    requestId: randomUUID(),
+                });
+            assert.equal((await release(a)).stallId, "stall-1");
+        },
+    );
+    await t.test(
+        "a stall has one holder, a player has one stall, and only its store fits",
+        async () => {
+            const [aliceStore, otherStore] = await db.store.findMany({
+                where: { ownerId: a.id },
+                orderBy: { createdAt: "asc" },
+            });
+            const bobStore = duplicated[0].id;
+            const revision = async () => BigInt((await snapshot()).revision);
+            const code = (expected: string) => (e: unknown) =>
+                (e as { code: string }).code === expected;
+            for (const stall of ["stall-0", "stall-11", "stall-1x", "lobby"])
+                await rejects(() => claim(a, stall, aliceStore.id), 422);
+            // A stall can only show a store the player owns.
+            await rejects(() => claim(b, "stall-3", aliceStore.id), 404);
+            await rejects(
+                () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: "missing-session",
+                        stallId: "stall-3",
+                        storeId: bobStore,
                         requestId: randomUUID(),
-                    },
-                );
-            await db.imageAsset.delete({ where: { id: bobImage.id } });
+                    }),
+                401,
+            );
+            assert.deepEqual((await snapshot()).stalls, []);
+
+            // Two players race for one stall: exactly one gets it.
+            const before = await revision();
+            const race = await Promise.allSettled([
+                claim(a, "stall-3", aliceStore.id),
+                claim(b, "stall-3", bobStore),
+            ]);
+            assert.equal(
+                race.filter((r) => r.status === "fulfilled").length,
+                1,
+            );
+            const lost = race.find((r) => r.status === "rejected");
+            assert.equal(lost?.reason.status, 409);
+            assert.equal(lost?.reason.code, "STALL_TAKEN");
+            assert.ok((await revision()) > before);
+            const [winner, loser] =
+                race[0].status === "fulfilled" ? [a, b] : [b, a];
+            const winnerStore = winner === a ? aliceStore.id : bobStore;
+            const loserStore = winner === a ? bobStore : aliceStore.id;
+
+            // One player races for several stalls: they end up with one.
+            const greedy = await Promise.allSettled(
+                ["stall-4", "stall-5", "stall-6", "stall-7"].map((stall) =>
+                    claim(loser, stall, loserStore),
+                ),
+            );
+            assert.equal(
+                greedy.filter((r) => r.status === "fulfilled").length,
+                1,
+            );
+            for (const result of greedy)
+                if (result.status === "rejected")
+                    assert.equal(result.reason.code, "ALREADY_CLAIMED");
+            assert.equal(await db.stallClaim.count(), 2);
+            await assert.rejects(
+                () => claim(winner, "stall-8", winnerStore),
+                code("ALREADY_CLAIMED"),
+            );
+            // Asking again for the stall you hold is not an error...
+            assert.deepEqual(await claim(winner, "stall-3", winnerStore), {
+                stallId: "stall-3",
+                storeId: winnerStore,
+                storeName: (
+                    await db.store.findUniqueOrThrow({
+                        where: { id: winnerStore },
+                    })
+                ).name,
+            });
+            // ...and one request ID always gets the same answer.
+            assert.match((await release(loser)).stallId ?? "", /^stall-[4-7]$/);
+            const key = randomUUID();
+            const repeated = await Promise.all(
+                Array.from({ length: 4 }, () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: loser.sessionId,
+                        stallId: "stall-4",
+                        storeId: loserStore,
+                        requestId: key,
+                    }),
+                ),
+            );
+            assert.equal(
+                new Set(repeated.map((r) => JSON.stringify(r))).size,
+                1,
+            );
+
+            // The game server sees who holds each stall; players only see
+            // which one is theirs.
+            const server = await snapshot();
+            assert.deepEqual(
+                server.stalls.map((s) => [s.stallId, s.userId, s.storeId]),
+                [
+                    ["stall-3", winner.id, winnerStore],
+                    ["stall-4", loser.id, loserStore],
+                ],
+            );
+            const seen = (await clientOperation(
+                request(winner.cookie, "GET"),
+                "world",
+                {},
+            )) as { stalls: Record<string, unknown>[] };
+            assert.deepEqual(seen.stalls, [
+                {
+                    stallId: "stall-3",
+                    storeName: server.stalls[0].storeName,
+                    mine: true,
+                    storeId: winnerStore,
+                },
+                {
+                    stallId: "stall-4",
+                    storeName: server.stalls[1].storeName,
+                    mine: false,
+                    storeId: null,
+                },
+            ]);
+
+            // Only the holder can fill a stall, and only from the store it shows.
+            await release(a);
+            await claim(a, "stall-9", aliceStore.id);
+            const make = async (storeId: string, name: string) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    storeId,
+                    name,
+                    details: "Stall rules",
+                    externalUrl: "https://example.com/item",
+                    imageAssetId: image,
+                    requestId: randomUUID(),
+                })) as { id: string };
+            const shown = await make(aliceStore.id, "From the stall's store");
+            const other = await make(otherStore.id, "From another store");
+            const place = (itemId: string, surfaceId: string) =>
+                serverOperation(serverRequest(), "place", {
+                    ...p,
+                    itemId,
+                    surfaceId,
+                    requestId: randomUUID(),
+                });
+            const bobStall = (await snapshot()).stalls.find(
+                (s) => s.userId === b.id,
+            )?.stallId;
+            assert.ok(bobStall);
+            await assert.rejects(
+                () => place(shown.id, `${bobStall}-wall-back`),
+                code("NOT_YOUR_STALL"),
+            );
+            await assert.rejects(
+                () => place(shown.id, "stall-10-wall-left"),
+                code("NOT_YOUR_STALL"),
+            );
+            await assert.rejects(
+                () => place(other.id, "stall-9-wall-back"),
+                code("WRONG_STORE"),
+            );
+            await rejects(() => place(shown.id, "stall-12-wall-back"), 422);
+            await place(shown.id, "stall-9-wall-right");
+            assert.deepEqual(stallSurfaces("stall-9").sort(), [
+                "stall-9-table-back",
+                "stall-9-table-left",
+                "stall-9-table-right",
+                "stall-9-wall-back",
+                "stall-9-wall-left",
+                "stall-9-wall-right",
+            ]);
+
+            // Giving the stall up returns its items to the inventory and
+            // frees it for someone else.
+            const filled = await snapshot();
+            assert.equal(filled.placements.length, 1);
+            assert.deepEqual(await release(a), { stallId: "stall-9" });
+            const emptied = await snapshot();
+            assert.equal(emptied.placements.length, 0);
+            assert.ok(BigInt(emptied.revision) > BigInt(filled.revision));
+            assert.deepEqual(await release(a), { stallId: null });
+            assert.ok(await db.item.findUnique({ where: { id: shown.id } }));
+            await rejects(() => place(shown.id, "stall-9-wall-right"), 403);
+
+            // The game server releases the stall of a player who has left.
+            await claim(a, "stall-9", aliceStore.id);
+            await place(shown.id, "stall-9-wall-right");
+            await rejects(
+                () => serverOperation(request(a.cookie), "release-absent", {}),
+                403,
+            );
+            assert.deepEqual(
+                await serverOperation(serverRequest(), "release-absent", {
+                    playerId: a.id,
+                }),
+                { stallId: "stall-9" },
+            );
+            assert.deepEqual(
+                await serverOperation(serverRequest(), "release-absent", {
+                    playerId: a.id,
+                }),
+                { stallId: null },
+            );
+            assert.equal((await snapshot()).placements.length, 0);
+            assert.deepEqual(
+                (await snapshot()).stalls.map((s) => s.userId),
+                [b.id],
+            );
+
+            // The database itself refuses a second holder or a second stall.
+            await claim(a, "stall-9", aliceStore.id);
+            await assert.rejects(() =>
+                pool.query(
+                    'INSERT INTO stall_claim("stallId","userId","storeId") VALUES($1,$2,$3)',
+                    ["stall-9", b.id, bobStore],
+                ),
+            );
+            await assert.rejects(() =>
+                pool.query(
+                    'INSERT INTO stall_claim("stallId","userId","storeId") VALUES($1,$2,$3)',
+                    ["stall-10", a.id, aliceStore.id],
+                ),
+            );
+            for (const entry of [shown, other])
+                await db.item.delete({ where: { id: entry.id } });
+            await release(a);
+            await release(b);
+            assert.equal(await db.stallClaim.count(), 0);
         },
     );
     await t.test(
@@ -1148,10 +1382,12 @@ test("marketplace authorization, persistence and races", async (t) => {
                 await assert.rejects(() =>
                     db.scanJob.delete({ where: { id: scan.id } }),
                 );
+                await claim(b, "stall-2", body.storeId);
                 await rejects(
                     () =>
                         serverOperation(serverRequest(), "place", {
                             ...p,
+                            surfaceId: "stall-2-wall-back",
                             itemId: modelItem?.id,
                             sessionId: b.sessionId,
                             requestId: randomUUID(),
@@ -1160,7 +1396,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 );
                 await serverOperation(serverRequest(), "place", {
                     ...p,
-                    surfaceId: "lobby-table",
+                    surfaceId: "stall-2-table-back",
                     x: 0,
                     y: 0.9,
                     z: 0,
@@ -1213,7 +1449,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                     () =>
                         serverOperation(serverRequest(), "place", {
                             ...p,
-                            surfaceId: "lobby-table",
+                            surfaceId: "stall-2-table-back",
                             x: 0,
                             y: 0.9,
                             z: 0,
@@ -1225,6 +1461,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 );
                 await serverOperation(serverRequest(), "place", {
                     ...p,
+                    surfaceId: "stall-2-wall-back",
                     itemId: modelItem?.id,
                     sessionId: b.sessionId,
                     requestId: randomUUID(),
@@ -1256,6 +1493,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                     204,
                 );
             } finally {
+                await db.stallClaim.deleteMany({ where: { userId: b.id } });
                 if (modelItem)
                     await db.item.deleteMany({ where: { id: modelItem.id } });
                 await db.scanJob.deleteMany({
@@ -1403,11 +1641,15 @@ test("reject unsafe links and forged geometry", () => {
         { x: 0.15 },
         { yaw: 1 },
         { surfaceId: "anywhere" },
+        { surfaceId: "demo-board" },
+        { surfaceId: "stall-11-wall-back" },
+        { surfaceId: "stall-1-wall-front" },
+        { worldId: "demo_store" },
     ])
         assert.throws(() =>
             placement({
-                worldId: "demo_store",
-                surfaceId: "demo-board",
+                worldId: WORLD_ID,
+                surfaceId: "stall-1-wall-back",
                 x: 0,
                 y: -0.3,
                 z: 0.06,
@@ -1419,8 +1661,8 @@ test("reject unsafe links and forged geometry", () => {
 
 test("table geometry rejects edge overhang and forged heights", () => {
     const valid = {
-        worldId: "demo_store",
-        surfaceId: "lobby-table",
+        worldId: WORLD_ID,
+        surfaceId: "stall-10-table-left",
         x: 0,
         y: 0.9,
         z: 0,
