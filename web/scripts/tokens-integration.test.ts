@@ -84,10 +84,11 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
     const { grantDaily } = await import("@/lib/tokens/procedures");
     const { getTokenSummary } = await import("@/lib/tokens/summary");
     const { getProfileData } = await import("@/lib/profile");
-    // The balance the profile page shows, loaded as the signed-in player.
+    // What the profile page shows, loaded as the signed-in player.
+    const profile = (userId: string) =>
+        getProfileData(dbWithAuth.$setAuth({ id: userId }), userId);
     const profileTokens = async (userId: string) =>
-        (await getProfileData(dbWithAuth.$setAuth({ id: userId }), userId))
-            .tokenBalance;
+        (await profile(userId)).tokenBalance;
     t.after(async () => {
         await db.$disconnect();
         await pool.end();
@@ -651,4 +652,112 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.ok(rows.every((row) => row.balanceAfter >= 0));
         await consistent(b.id);
     });
+
+    await t.test(
+        "the profile's level counts scans and tokens earned, not the balance",
+        async () => {
+            // Alice has had eight daily grants and lost a bet of 7.
+            assert.deepEqual(await getTokenSummary(a.id), {
+                balance: 73,
+                lifetimeEarned: 80,
+            });
+            // 80 tokens earned are 160 XP: level 2 is at 100, level 3 at 225.
+            const start = {
+                level: 2,
+                xp: 160,
+                xpIntoLevel: 60,
+                xpForNextLevel: 125,
+                title: "Window Shopper",
+            };
+            assert.deepEqual((await profile(a.id)).level, start);
+            // Someone with no scans and no tokens is level 1. (The profile
+            // is read with Cy's own access, whatever their approval.)
+            assert.deepEqual((await profile(c.id)).level, {
+                level: 1,
+                xp: 0,
+                xpIntoLevel: 0,
+                xpForNextLevel: 100,
+                title: "Window Shopper",
+            });
+            // Losing every token empties the balance and leaves the level.
+            assert.equal((await debit(a.sessionId, 73)).balance, 0);
+            const broke = await profile(a.id);
+            assert.equal(broke.tokenBalance, 0);
+            assert.deepEqual(broke.level, start);
+
+            // Only finished scans count, and only the owner's: 100 XP each.
+            const bobBefore = (await profile(b.id)).level;
+            const scans = await Promise.all(
+                (
+                    [
+                        "Completed",
+                        "Completed",
+                        "Completed",
+                        "Failed",
+                        "Cancelled",
+                        "Pending",
+                        "Processing",
+                    ] as const
+                ).map((status) =>
+                    db.scanJob.create({
+                        data: {
+                            name: "Level scan",
+                            status,
+                            imagePaths: [],
+                            ownerId: a.id,
+                        },
+                    }),
+                ),
+            );
+            // 460 XP: level 4 is at 375, level 5 at 550.
+            const scanned = await profile(a.id);
+            assert.equal(scanned.scanCount, 3);
+            assert.deepEqual(scanned.level, {
+                level: 4,
+                xp: 460,
+                xpIntoLevel: 85,
+                xpForNextLevel: 175,
+                title: "Window Shopper",
+            });
+            assert.deepEqual((await profile(b.id)).level, bobBefore);
+
+            // A win of 45 lands exactly on level 5's threshold.
+            assert.equal((await credit(a.id, 45)).lifetimeEarned, 125);
+            const levelFive = {
+                level: 5,
+                xp: 550,
+                xpIntoLevel: 0,
+                xpForNextLevel: 200,
+                title: "Bargain Hunter",
+            };
+            assert.deepEqual((await profile(a.id)).level, levelFive);
+            // Tokens that are not earned (a stake handed back) add nothing,
+            // and betting them all away takes nothing.
+            await credit(a.id, 500, { reason: "casino_refund" });
+            assert.equal((await profile(a.id)).tokenBalance, 545);
+            assert.deepEqual((await profile(a.id)).level, levelFive);
+            assert.equal((await debit(a.sessionId, 545)).balance, 0);
+            assert.deepEqual((await profile(a.id)).level, levelFive);
+
+            // The level is worked out from the scans the player has now, like
+            // the 3D scans count beside it: deleting one takes its XP away.
+            await db.scanJob.delete({ where: { id: scans[0].id } });
+            assert.deepEqual((await profile(a.id)).level, {
+                level: 4,
+                xp: 450,
+                xpIntoLevel: 75,
+                xpForNextLevel: 175,
+                title: "Window Shopper",
+            });
+            await db.scanJob.deleteMany({ where: { name: "Level scan" } });
+            assert.deepEqual((await profile(a.id)).level, {
+                level: 3,
+                xp: 250,
+                xpIntoLevel: 25,
+                xpForNextLevel: 150,
+                title: "Window Shopper",
+            });
+            await consistent(a.id);
+        },
+    );
 });

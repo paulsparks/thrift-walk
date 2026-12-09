@@ -6,6 +6,7 @@ import {
     countCompletedScans,
     listRecentCompletedScans,
 } from "./completed-scans";
+import { levelFor } from "./level";
 import { scanPreviewExists } from "./scan-storage";
 import { getTokenSummary } from "./tokens/summary";
 
@@ -98,6 +99,9 @@ export async function getProfileData(
         scans,
         // Spendable tokens: 0 for someone who has never entered the mall.
         tokenBalance: tokens.balance,
+        // From finished scans and every token ever earned, not the balance:
+        // spending or losing tokens never lowers a level.
+        level: levelFor(scanCount, tokens.lifetimeEarned),
     };
 }
 

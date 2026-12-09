@@ -26,11 +26,6 @@ export const metadata = {
     description: "Your inventory, wishlist, scans, and stores on ThriftWalk.",
 };
 
-// These features do not have data-model fields yet.
-const profilePlaceholders = {
-    level: "Level 24 Explorer",
-};
-
 function ItemPhoto({
     name,
     imageAssetId,
@@ -351,6 +346,8 @@ export default async function Profile({
             label: data.tokenBalance === 1 ? "Token" : "Tokens",
         },
     ];
+    const { level } = data;
+    const nextLevel = (level.level + 1).toLocaleString("en-US");
     const tabs = buildTabs(data);
     if (session.user.role === "Admin") {
         const codes = await listCodes(await headers());
@@ -402,8 +399,22 @@ export default async function Profile({
                                 {data.user.name}
                             </h1>
                             <span className="badge badge-soft badge-lg font-semibold tracking-wide uppercase">
-                                {profilePlaceholders.level}
+                                Level {level.level.toLocaleString("en-US")}{" "}
+                                {level.title}
                             </span>
+                        </div>
+                        <div className="mt-3 max-w-xs">
+                            <progress
+                                className="progress progress-secondary block w-full"
+                                value={level.xpIntoLevel}
+                                max={level.xpForNextLevel}
+                                aria-label={`Progress to level ${nextLevel}`}
+                            />
+                            <p className="mt-1.5 text-xs font-semibold tracking-wide opacity-60">
+                                {level.xpIntoLevel.toLocaleString("en-US")} /{" "}
+                                {level.xpForNextLevel.toLocaleString("en-US")}{" "}
+                                XP to level {nextLevel}
+                            </p>
                         </div>
                         {data.user.bio && (
                             <p className="mt-4 max-w-xl whitespace-pre-wrap break-words opacity-80">
