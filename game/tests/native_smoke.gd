@@ -3,6 +3,7 @@ extends Node
 var _entered := false
 var _connection_failure := ""
 var _last_result: Dictionary = {}
+var _granted := 0
 
 
 # The test's modes each end the run early.
@@ -35,6 +36,7 @@ func _ready() -> void:
 	Server.entered_world.connect(func() -> void: _entered = true)
 	Server.connection_error.connect(func(message: String) -> void: _connection_failure = message)
 	Server.placement_result.connect(func(reply: Dictionary) -> void: _last_result = reply)
+	Tokens.granted.connect(func(amount: int) -> void: _granted += amount)
 	Server.connect_game()
 	for i in 250:
 		if _entered or not _connection_failure.is_empty():
@@ -53,6 +55,11 @@ func _ready() -> void:
 	if OS.get_environment("TEST_HOLD") == "1":
 		print("HOLDER_READY")
 		await get_tree().create_timer(15).timeout
+		get_tree().quit()
+		return
+	if not OS.get_environment("TEST_TOKENS").is_empty():
+		await _tokens(OS.get_environment("TEST_TOKENS"))
+		print("TOKENS_PASS")
 		get_tree().quit()
 		return
 	if OS.get_environment("TEST_ACCOUNT_SWITCH") == "1":
@@ -84,6 +91,7 @@ func _ready() -> void:
 	check(not players.is_empty(), "player spawned after readiness")
 	var local_player := get_viewport().get_camera_3d().get_parent() as PlayerController
 	check(local_player.display_name == str(Api.user.name), "server-authenticated player name")
+	await _tokens("")
 	var escape := InputEventKey.new()
 	escape.keycode = KEY_ESCAPE
 	escape.pressed = true
@@ -514,6 +522,36 @@ func _wait_heard(text: String, mine: bool, seconds: float = 10.0) -> bool:
 
 ## Chat goes through the game server: it comes back cleaned and filtered, and
 ## too many messages at once are refused.
+## The game server says what the player holds once they are in the mall.
+## `expect` is "grant" when this is the account's first join of the day (in US
+## Eastern time) and "held" when it has already had today's tokens.
+func _tokens(expect: String) -> void:
+	for i in 100:
+		if Tokens.balance != Tokens.UNKNOWN:
+			break
+		await get_tree().create_timer(0.1).timeout
+	check(Tokens.balance != Tokens.UNKNOWN, "the game server reports the player's tokens")
+	check(Tokens.lifetime_earned >= 10, "everyone in the mall has had a daily grant")
+	var hud := Tokens.get("_hud") as TokenHud
+	var count := hud.get("_count") as Label
+	check(
+		hud.visible and count.text == TokenHud.amount_text(Tokens.balance),
+		"the token counter is on screen"
+	)
+	if expect == "grant":
+		check(_granted == 10 and Tokens.balance >= 10, "today's 10 tokens arrived on joining")
+		check((hud.get("_notice") as Control).visible, "with a notice")
+	elif expect == "held":
+		check(_granted == 0, "joining again the same day grants nothing more")
+		check(not (hud.get("_notice") as Control).visible, "and shows no notice")
+	print(
+		(
+			"TOKENS balance=%d lifetime=%d granted=%d"
+			% [Tokens.balance, Tokens.lifetime_earned, _granted]
+		)
+	)
+
+
 func _chat() -> void:
 	var greeting := "hello from %s" % str(Api.user.name)
 	Chat.open_input()

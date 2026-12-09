@@ -24,6 +24,7 @@ Graphics="*res://scripts/app/graphics.gd"
 Market="*res://scripts/store/market.gd"
 AppUI="*res://scripts/app/app_ui.gd"
 Chat="*res://scripts/app/chat.gd"
+Tokens="*res://scripts/app/tokens.gd"
 Context="*res://scripts/interactive/context.gd"
 
 [debug]

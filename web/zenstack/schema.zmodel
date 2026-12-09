@@ -31,6 +31,8 @@ model User {
     marketRequests MarketRequest[]
     scanJobs      ScanJob[]
     stallClaim    StallClaim?
+    tokenAccount  TokenAccount?
+    tokenLedger   TokenLedgerEntry[]
 
     @@map('user')
     @@allow('read', auth().id == id)
@@ -239,6 +241,51 @@ model WorldRevision {
     @@map('world_revision')
 }
 
+// Tokens are play money: a player gets some for joining the game each day and
+// can win or lose them in the casino. They cannot be bought, sold, cashed out
+// or passed to another player, so nothing here ever moves tokens between users.
+//
+// One row per player who has ever held tokens. `balance` is what they can
+// spend; `lifetimeEarned` is everything they have been given or have won, and
+// never goes down. Rows change only through the token procedures below
+// (web/src/lib/tokens/procedures.ts), which add a TokenLedgerEntry each time.
+// Internal service state: no access policies permit client reads or writes.
+model TokenAccount {
+    userId String @id
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    balance Int @default(0)
+    lifetimeEarned Int @default(0)
+    createdAt DateTime @default(now())
+    updatedAt DateTime @default(now()) @updatedAt
+    @@map('token_account')
+}
+
+// Every change to a token balance, one row each, never edited afterwards.
+// `amount` is what was added to the balance (negative when tokens were spent)
+// and `earned` how much of it counted towards lifetimeEarned.
+// `grantDay` is set only on the daily grant: the calendar day in US Eastern
+// time ('2026-12-09') it was for. Its unique index is what makes the grant
+// happen once a day however many times a player joins at once.
+// `requestKey` is the caller's ID for a spend or a win. Its unique index makes
+// a repeated request (a retry after a lost reply) change the balance once.
+// Internal service state: no access policies permit client reads or writes.
+model TokenLedgerEntry {
+    id String @id
+    userId String
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    amount Int
+    earned Int @default(0)
+    reason String
+    balanceAfter Int
+    grantDay String?
+    requestKey String?
+    createdAt DateTime @default(now())
+    @@unique([userId, grantDay])
+    @@unique([userId, requestKey])
+    @@index([userId, createdAt])
+    @@map('token_ledger')
+}
+
 // Internal application procedures, exposed only by authenticated /api/market adapters.
 // /api/model deliberately does not expose $procs. Receipts preserve existing HTTP fingerprints.
 type MarketReceipt {
@@ -312,6 +359,31 @@ mutation procedure marketRedeemTicket(ticket: String, worldId: String): MarketAd
 procedure marketValidateSession(sessionId: String): MarketIdentity
 mutation procedure marketPlace(sessionId: String, itemId: String, worldId: String, surfaceId: String, x: Float, y: Float, z: Float, yaw: Float, receipt: MarketReceipt): Json
 mutation procedure marketRemove(sessionId: String, itemId: String, placementId: String, revision: Int, receipt: MarketReceipt): MarketId
+
+// Token procedures, exposed only to the game server (/api/market/server/token-*).
+// `granted` is how many tokens the daily grant just added (0 if the player
+// already had today's). `replayed` marks a request that had already been
+// applied: the balance was not changed again.
+type TokenBalance {
+    balance Int
+    lifetimeEarned Int
+}
+type TokenJoin {
+    balance Int
+    lifetimeEarned Int
+    granted Int
+    day String
+}
+type TokenChange {
+    balance Int
+    lifetimeEarned Int
+    amount Int
+    replayed Boolean
+}
+mutation procedure tokenJoin(sessionId: String): TokenJoin
+procedure tokenBalance(userId: String): TokenBalance
+mutation procedure tokenDebit(sessionId: String, amount: Int, reason: String, requestKey: String): TokenChange
+mutation procedure tokenCredit(userId: String, amount: Int, earned: Int?, reason: String, requestKey: String): TokenChange
 
 type MarketFrame {
     id String

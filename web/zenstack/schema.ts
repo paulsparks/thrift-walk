@@ -200,6 +200,18 @@ export class SchemaType implements SchemaDef {
                     optional: true,
                     relation: { opposite: "user" },
                 },
+                tokenAccount: {
+                    name: "tokenAccount",
+                    type: "TokenAccount",
+                    optional: true,
+                    relation: { opposite: "user" },
+                },
+                tokenLedger: {
+                    name: "tokenLedger",
+                    type: "TokenLedgerEntry",
+                    array: true,
+                    relation: { opposite: "user" },
+                },
             },
             attributes: [
                 {
@@ -2030,6 +2042,298 @@ export class SchemaType implements SchemaDef {
                 id: { type: "String" },
             },
         },
+        TokenAccount: {
+            name: "TokenAccount",
+            fields: {
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    id: true,
+                    attributes: [
+                        { name: "@id" },
+                    ] as readonly AttributeApplication[],
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "tokenAccount",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.literal(0),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: 0 as FieldDefault,
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.literal(0),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: 0 as FieldDefault,
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+                updatedAt: {
+                    name: "updatedAt",
+                    type: "DateTime",
+                    updatedAt: true,
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                        { name: "@updatedAt" },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+            },
+            attributes: [
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("token_account"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["userId"],
+            uniqueFields: {
+                userId: { type: "String" },
+            },
+        },
+        TokenLedgerEntry: {
+            name: "TokenLedgerEntry",
+            fields: {
+                id: {
+                    name: "id",
+                    type: "String",
+                    id: true,
+                    attributes: [
+                        { name: "@id" },
+                    ] as readonly AttributeApplication[],
+                },
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "tokenLedger",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                amount: {
+                    name: "amount",
+                    type: "Int",
+                },
+                earned: {
+                    name: "earned",
+                    type: "Int",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.literal(0),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: 0 as FieldDefault,
+                },
+                reason: {
+                    name: "reason",
+                    type: "String",
+                },
+                balanceAfter: {
+                    name: "balanceAfter",
+                    type: "Int",
+                },
+                grantDay: {
+                    name: "grantDay",
+                    type: "String",
+                    optional: true,
+                },
+                requestKey: {
+                    name: "requestKey",
+                    type: "String",
+                    optional: true,
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+            },
+            attributes: [
+                {
+                    name: "@@unique",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("grantDay"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@unique",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("requestKey"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("createdAt"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("token_ledger"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["id"],
+            uniqueFields: {
+                id: { type: "String" },
+                userId_grantDay: {
+                    userId: { type: "String" },
+                    grantDay: { type: "String" },
+                },
+                userId_requestKey: {
+                    userId: { type: "String" },
+                    requestKey: { type: "String" },
+                },
+            },
+        },
         ScanJob: {
             name: "ScanJob",
             fields: {
@@ -2510,6 +2814,61 @@ export class SchemaType implements SchemaDef {
                 },
             },
         },
+        TokenBalance: {
+            name: "TokenBalance",
+            fields: {
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                },
+            },
+        },
+        TokenJoin: {
+            name: "TokenJoin",
+            fields: {
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                },
+                granted: {
+                    name: "granted",
+                    type: "Int",
+                },
+                day: {
+                    name: "day",
+                    type: "String",
+                },
+            },
+        },
+        TokenChange: {
+            name: "TokenChange",
+            fields: {
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                },
+                amount: {
+                    name: "amount",
+                    type: "Int",
+                },
+                replayed: {
+                    name: "replayed",
+                    type: "Boolean",
+                },
+            },
+        },
         MarketFrame: {
             name: "MarketFrame",
             fields: {
@@ -2756,6 +3115,40 @@ export class SchemaType implements SchemaDef {
                 receipt: { name: "receipt", type: "MarketReceipt" },
             },
             returnType: "MarketId",
+            mutation: true,
+        },
+        tokenJoin: {
+            params: {
+                sessionId: { name: "sessionId", type: "String" },
+            },
+            returnType: "TokenJoin",
+            mutation: true,
+        },
+        tokenBalance: {
+            params: {
+                userId: { name: "userId", type: "String" },
+            },
+            returnType: "TokenBalance",
+        },
+        tokenDebit: {
+            params: {
+                sessionId: { name: "sessionId", type: "String" },
+                amount: { name: "amount", type: "Int" },
+                reason: { name: "reason", type: "String" },
+                requestKey: { name: "requestKey", type: "String" },
+            },
+            returnType: "TokenChange",
+            mutation: true,
+        },
+        tokenCredit: {
+            params: {
+                userId: { name: "userId", type: "String" },
+                amount: { name: "amount", type: "Int" },
+                earned: { name: "earned", optional: true, type: "Int" },
+                reason: { name: "reason", type: "String" },
+                requestKey: { name: "requestKey", type: "String" },
+            },
+            returnType: "TokenChange",
             mutation: true,
         },
     } as const;

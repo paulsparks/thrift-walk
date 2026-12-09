@@ -12,6 +12,7 @@ import { type SchemaType, schema } from "~/zenstack/schema";
 
 import type { auth } from "./auth";
 import { marketProcedures } from "./market/procedures";
+import { tokenProcedures } from "./tokens/procedures";
 
 // Times are stored as UTC in columns without a time zone, and SQL that reads
 // the clock (now(), CURRENT_TIMESTAMP defaults) does so in the session's zone.
@@ -22,7 +23,7 @@ const pool = new Pool({
 });
 
 export const db: ClientContract<SchemaType> = new ZenStackClient(schema, {
-    procedures: marketProcedures,
+    procedures: { ...marketProcedures, ...tokenProcedures },
     dialect: new PostgresDialect({
         pool,
     }),

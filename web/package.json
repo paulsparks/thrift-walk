@@ -15,6 +15,7 @@
         "seed": "tsx scripts/seed.ts",
         "test:market": "tsx --test scripts/market-integration.test.ts",
         "test:market-http": "tsx scripts/market-http-smoke.ts",
+        "test:tokens": "tsx --test scripts/tokens-integration.test.ts",
         "media:cleanup": "tsx scripts/cleanup-media.ts"
     },
     "dependencies": {
