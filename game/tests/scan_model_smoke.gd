@@ -1,5 +1,7 @@
 extends Node3D
 ## No backend or GPU needed: exercise GLB decoding and the normal item trigger.
+const TABLE := "stall-1-table-back"
+const WALL := "stall-1-wall-back"
 var _failed := false
 
 
@@ -69,7 +71,7 @@ func _ready() -> void:
 		"x": 0.0,
 		"y": 0.9,
 		"z": 0.0,
-		"surfaceId": "lobby-table",
+		"surfaceId": TABLE,
 		"imageAssetId": null,
 		"scanJobId": "fixture",
 	}
@@ -116,80 +118,67 @@ func _ready() -> void:
 		is_equal_approx((frame.collider.shape as BoxShape3D).size.z, 0.06),
 		"image interaction volume restored"
 	)
-	# Exercise the actual scene's tabletop, bounds, reach, occlusion and overlap.
+	# Exercise a real stall's tabletop, bounds, reach, occlusion and overlap.
 	Market.set_process(false)
 	Market.placements.clear()
-	var lobby := preload("res://scenes/maps/demo_store.tscn").instantiate()
-	for surface_name: String in ["LobbyTable", "SharedDisplayWall"]:
-		var surface := lobby.get_node(NodePath(surface_name))
-		surface.owner = null
-		surface.reparent(self, false)
-	lobby.free()
+	var stall := preload("res://scenes/objects/store/stall.tscn").instantiate() as Stall
+	add_child(stall)
 	await get_tree().physics_frame
 	await get_tree().physics_frame
+	var table := stall.get_node("Tables/Back") as Node3D
+	var board := stall.get_node("Boards/Back") as Node3D
 	# Placement positions are local to the surface node; eyes are world positions.
 	var tabletop := Vector3(0, 0.9, 0)
-	var eye := Vector3(0, 1.6, 1.0)
+	var eye := Market.surface_transform(table) * Vector3(0, 2.2, 1.0)
 	check(
-		Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
+		Market.validate_position(tabletop, eye, null, true, TABLE).is_empty(),
 		"table accepts model position"
 	)
 	check(
-		not (
-			Market
-			. validate_position(Vector3(1.6, 0.9, 0), eye, null, true, "lobby-table")
-			. is_empty()
-		),
+		not Market.validate_position(Vector3(1.6, 0.9, 0), eye, null, true, TABLE).is_empty(),
 		"table rejects overhang"
 	)
 	check(
-		not Market.validate_position(tabletop, eye, null, true, "demo-board").is_empty(),
+		not Market.validate_position(tabletop, eye, null, true, WALL).is_empty(),
 		"wall rejects table coordinates"
 	)
 	check(
 		not (
 			Market
-			. validate_position(Vector3(1.5, 0.9, 0), eye, null, true, "lobby-table", PI / 4.0)
+			. validate_position(Vector3(1.5, 0.9, 0), eye, null, true, TABLE, PI / 4.0)
 			. is_empty()
 		),
 		"rotation cannot overhang table edge"
 	)
-	Market.placements["occupied"] = {"surfaceId": "lobby-table", "x": 0.0, "y": 0.9, "z": 0.0}
+	Market.placements["occupied"] = {"surfaceId": TABLE, "x": 0.0, "y": 0.9, "z": 0.0}
 	check(
-		(
-			Market.validate_position(tabletop, eye, null, true, "lobby-table")
-			== "That space is occupied"
-		),
+		Market.validate_position(tabletop, eye, null, true, TABLE) == "That space is occupied",
 		"table checks X/Z overlap"
 	)
+	# Standing at the table, the picture wall behind it is still in reach.
+	var wall_eye := Market.surface_transform(board) * Vector3(0, -0.55, 1.8)
 	check(
-		(
-			Market
-			. validate_position(
-				Vector3(0, -0.3, 0.06), Vector3(0, 1.5, -0.5), null, true, "demo-board"
-			)
-			. is_empty()
-		),
+		Market.validate_position(Vector3(0, -0.3, 0.06), wall_eye, null, true, WALL).is_empty(),
 		"table does not block wall slots"
 	)
-	# Moving and rotating the table in the scene must not break placement.
+	# Moving and rotating the stall in the scene must not break placement.
 	Market.placements.clear()
-	var table := get_node("LobbyTable") as Node3D
-	table.global_transform = Transform3D(Basis(Vector3.UP, PI / 2.0), Vector3(5, 0, -3))
+	stall.global_transform = Transform3D(Basis(Vector3.UP, PI / 2.0), Vector3(12, 0, -3))
 	await get_tree().physics_frame
 	await get_tree().physics_frame
-	var moved_eye := Market.surface_transform(table) * Vector3(0, 1.6, -1.4)
+	var moved_eye := Market.surface_transform(table) * Vector3(0, 2.2, 1.0)
 	check(
-		Market.validate_position(tabletop, moved_eye, null, true, "lobby-table").is_empty(),
+		Market.validate_position(tabletop, moved_eye, null, true, TABLE).is_empty(),
 		"moved table accepts model position"
 	)
 	check(
-		not Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
+		not Market.validate_position(tabletop, eye, null, true, TABLE).is_empty(),
 		"moved table rejects reach from its old spot"
 	)
 	frame.update_data(entry)
+	# The back table sits 5.55 m into the stall, which now faces +X.
 	check(
-		frame.global_position.is_equal_approx(Vector3(5, 0.9, -3)),
+		frame.global_position.is_equal_approx(Vector3(6.45, 0.9, -3)),
 		"saved placement follows moved table"
 	)
 	frame.queue_free()

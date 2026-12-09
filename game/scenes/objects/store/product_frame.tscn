@@ -4,7 +4,7 @@
 [ext_resource type="Script" uid="uid://c7ej3prijlyh" path="res://scripts/interactive/interact_component.gd" id="2"]
 
 [sub_resource type="StandardMaterial3D" id="wood"]
-albedo_color = Color(0.36, 0.21, 0.12, 1)
+albedo_color = Color(0.11765, 0.13333, 0.16471, 1)
 
 [sub_resource type="BoxMesh" id="frame"]
 size = Vector3(0.6, 0.8, 0.06)

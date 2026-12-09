@@ -194,6 +194,12 @@ export class SchemaType implements SchemaDef {
                     array: true,
                     relation: { opposite: "owner" },
                 },
+                stallClaim: {
+                    name: "stallClaim",
+                    type: "StallClaim",
+                    optional: true,
+                    relation: { opposite: "user" },
+                },
             },
             attributes: [
                 {
@@ -1139,6 +1145,12 @@ export class SchemaType implements SchemaDef {
                     array: true,
                     relation: { opposite: "store" },
                 },
+                stallClaims: {
+                    name: "stallClaims",
+                    type: "StallClaim",
+                    array: true,
+                    relation: { opposite: "store" },
+                },
             },
             attributes: [
                 {
@@ -1480,6 +1492,142 @@ export class SchemaType implements SchemaDef {
             uniqueFields: {
                 id: { type: "String" },
                 itemId: { type: "String" },
+            },
+        },
+        StallClaim: {
+            name: "StallClaim",
+            fields: {
+                stallId: {
+                    name: "stallId",
+                    type: "String",
+                    id: true,
+                    attributes: [
+                        { name: "@id" },
+                    ] as readonly AttributeApplication[],
+                },
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    unique: true,
+                    attributes: [
+                        { name: "@unique" },
+                    ] as readonly AttributeApplication[],
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "stallClaim",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                storeId: {
+                    name: "storeId",
+                    type: "String",
+                    foreignKeyFor: ["store"] as readonly string[],
+                },
+                store: {
+                    name: "store",
+                    type: "Store",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("storeId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "stallClaims",
+                        fields: ["storeId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+            },
+            attributes: [
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("storeId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("stall_claim"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["stallId"],
+            uniqueFields: {
+                stallId: { type: "String" },
+                userId: { type: "String" },
             },
         },
         GameTicket: {
@@ -2153,6 +2301,66 @@ export class SchemaType implements SchemaDef {
                     type: "MarketFrame",
                     array: true,
                 },
+                stalls: {
+                    name: "stalls",
+                    type: "MarketStall",
+                    array: true,
+                },
+            },
+        },
+        MarketStall: {
+            name: "MarketStall",
+            fields: {
+                stallId: {
+                    name: "stallId",
+                    type: "String",
+                },
+                storeName: {
+                    name: "storeName",
+                    type: "String",
+                },
+                mine: {
+                    name: "mine",
+                    type: "Boolean",
+                    optional: true,
+                },
+                storeId: {
+                    name: "storeId",
+                    type: "String",
+                    optional: true,
+                },
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    optional: true,
+                },
+            },
+        },
+        MarketStallClaim: {
+            name: "MarketStallClaim",
+            fields: {
+                stallId: {
+                    name: "stallId",
+                    type: "String",
+                },
+                storeId: {
+                    name: "storeId",
+                    type: "String",
+                },
+                storeName: {
+                    name: "storeName",
+                    type: "String",
+                },
+            },
+        },
+        MarketStallRelease: {
+            name: "MarketStallRelease",
+            fields: {
+                stallId: {
+                    name: "stallId",
+                    type: "String",
+                    optional: true,
+                },
             },
         },
         MarketFrame: {
@@ -2333,6 +2541,35 @@ export class SchemaType implements SchemaDef {
         marketWorld: {
             params: {},
             returnType: "MarketWorld",
+        },
+        marketServerWorld: {
+            params: {},
+            returnType: "MarketWorld",
+        },
+        marketClaimStall: {
+            params: {
+                sessionId: { name: "sessionId", type: "String" },
+                stallId: { name: "stallId", type: "String" },
+                storeId: { name: "storeId", type: "String" },
+                receipt: { name: "receipt", type: "MarketReceipt" },
+            },
+            returnType: "MarketStallClaim",
+            mutation: true,
+        },
+        marketReleaseStall: {
+            params: {
+                sessionId: { name: "sessionId", type: "String" },
+                receipt: { name: "receipt", type: "MarketReceipt" },
+            },
+            returnType: "MarketStallRelease",
+            mutation: true,
+        },
+        marketReleaseAbsent: {
+            params: {
+                userId: { name: "userId", type: "String" },
+            },
+            returnType: "MarketStallRelease",
+            mutation: true,
         },
         marketRedeemTicket: {
             params: {

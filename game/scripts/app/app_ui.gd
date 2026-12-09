@@ -32,6 +32,7 @@ var _inventory_scroll: ScrollContainer
 var _error := ""
 var _remove_command: Dictionary = {}
 var _remove_serial := 0
+var _stall := StallPanel.new()
 
 
 func _ready() -> void:
@@ -123,6 +124,9 @@ func _reset(title: String, height: float = 360.0) -> void:
 	elif InputMode.mode == InputMode.Mode.DETAILS:
 		width = 760.0
 		_menu_height = 420.0
+	elif InputMode.mode == InputMode.Mode.STALL:
+		width = 520.0
+		_menu_height = 320.0
 	if InputMode.mode == InputMode.Mode.PAUSE:
 		_menu_height = 220.0
 	_panel.custom_minimum_size.x = minf(width, get_viewport().get_visible_rect().size.x - 40)
@@ -134,7 +138,7 @@ func _reset(title: String, height: float = 360.0) -> void:
 	_box.add_child(header)
 	var heading := label(title, header)
 	heading.add_theme_font_size_override("font_size", 28)
-	if InputMode.mode in [InputMode.Mode.STORE, InputMode.Mode.DETAILS]:
+	if InputMode.mode in [InputMode.Mode.STORE, InputMode.Mode.DETAILS, InputMode.Mode.STALL]:
 		button("Close", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING), header)
 	_status = label("")
 	_status.add_theme_color_override("font_color", Color("96502f"))
@@ -371,6 +375,7 @@ func _clear_private() -> void:
 	_inventory_generation += 1
 	_remove_command.clear()
 	_remove_serial += 1
+	_stall.clear()
 	_store_request_name = ""
 	_store_request = ""
 	_error = ""
@@ -489,6 +494,17 @@ func _render_inventory(stale: bool = false) -> void:
 		toolbar,
 		stale or _stores.size() >= 3
 	)
+	var stall := Market.my_stall()
+	var can_place := not stall.is_empty() and str(stall.get("storeId", "")) == _selected
+	if stall.is_empty():
+		_stall_notice("Claim a stall to display items: walk up to a stall's sign and interact.")
+	elif not can_place:
+		_stall_notice(
+			(
+				"Your stall is showing %s, so only items from that store can be placed."
+				% str(stall.get("storeName", "another store"))
+			)
+		)
 	var placed := (
 		_inventory
 		. filter(func(item: Dictionary) -> bool: return item.get("placementId") != null)
@@ -553,7 +569,9 @@ func _render_inventory(stale: bool = false) -> void:
 		):
 			action = button("Finish setup ↗", _open_store_page, row)
 		else:
-			action = button("Place", func() -> void: _place(item), row, stale, true)
+			action = button(
+				"Place", func() -> void: _place(item), row, stale or not can_place, true
+			)
 		action.custom_minimum_size.x = 112
 		action.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	var footer := HBoxContainer.new()
@@ -563,6 +581,11 @@ func _render_inventory(stale: bool = false) -> void:
 	)
 	button("Add items in browser", _open_store_page, footer, false, true)
 	_inventory_scroll.set_deferred("scroll_vertical", _scroll)
+
+
+func _stall_notice(text: String) -> void:
+	var notice := label(text)
+	notice.add_theme_stylebox_override("normal", MarketTheme.surface(Color("e9e6da"), 14))
 
 
 func _open_store_page() -> void:
@@ -696,6 +719,8 @@ func _removal_timeout(serial: int, request_id: String) -> void:
 
 
 func _placement_result(result: Dictionary) -> void:
+	if _stall.handle_result(result):
+		return
 	if _remove_command.is_empty() or result.get("requestId") != _remove_command.get("requestId"):
 		return
 	_remove_serial += 1
@@ -706,6 +731,29 @@ func _placement_result(result: Dictionary) -> void:
 	else:
 		_error = Api.message(result)
 	refresh_inventory()
+
+
+## Opens the panel for a stall's sign: claim it, manage it, or see who has it.
+func show_stall(stall_id: String) -> void:
+	_stall.open(stall_id)
+
+
+## Opens the inventory on one store (used by the stall panel).
+func open_inventory(store_id: String) -> void:
+	if not store_id.is_empty():
+		_selected = store_id
+	InputMode.set_mode(InputMode.Mode.STORE)
+	refresh_inventory()
+
+
+## Starts a fresh menu panel with this title; returns its status line.
+func open_panel(title: String) -> Label:
+	_reset(title)
+	return _status
+
+
+func show_loading() -> void:
+	_start_loading()
 
 
 func show_details(data: Dictionary) -> void:
@@ -795,6 +843,7 @@ func _toggle_wishlist() -> void:
 
 
 func _world_refreshed() -> void:
+	_stall.world_refreshed()
 	if InputMode.mode != InputMode.Mode.DETAILS:
 		return
 	var next: Dictionary = Market.placements.get(str(_details.get("id", "")), {})

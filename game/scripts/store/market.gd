@@ -12,8 +12,17 @@ const TABLE_TOP := 0.9
 const WALL_HALF_X := 2.7
 const WALL_HALF_Y := 1.1
 const WALL_FRONT := 0.06
-const AIM_REACH := 3.0
+# How far the camera may be from the spot an item is placed on.
+const TABLE_REACH := 2.0
+# Picture boards hang above and behind the tables, so frames need more reach.
+const WALL_REACH := 3.5
+const AIM_REACH := 4.0
 var placements: Dictionary = {}
+# Claimed stalls from the latest snapshot, keyed by stall id (see stall.gd).
+# Each is {stallId, storeName, mine, storeId}; a stall that is not listed is
+# free. storeId is only set on the player's own stall. On the dedicated server
+# every entry also has the holder's userId.
+var stalls: Dictionary = {}
 var frames: Dictionary[String, ProductFrame] = {}
 var revision := -1
 var _world: Node
@@ -52,6 +61,7 @@ func clear() -> void:
 			frame.queue_free()
 	frames.clear()
 	placements.clear()
+	stalls.clear()
 	_textures.clear()
 	_models.clear()
 	revision = -1
@@ -126,8 +136,33 @@ func apply_snapshot(data: Dictionary) -> bool:
 				frames[id].queue_free()
 			frames.erase(id)
 	placements = seen
+	var claimed: Dictionary = {}
+	for claim: Dictionary in data.get("stalls", []):
+		claimed[str(claim.stallId)] = claim
+	stalls = claimed
 	refreshed.emit()
 	return true
+
+
+## The stall this player holds, or {} if they have not claimed one.
+func my_stall() -> Dictionary:
+	for claim: Dictionary in stalls.values():
+		if claim.get("mine", false):
+			return claim
+	return {}
+
+
+## Shows the result of this player's own claim or release straight away. The
+## next snapshot (which has a newer revision) replaces it with the real state.
+func set_my_stall(claim: Dictionary) -> void:
+	var previous := str(my_stall().get("stallId", ""))
+	if not previous.is_empty():
+		stalls.erase(previous)
+	if not claim.is_empty():
+		var own := claim.duplicate()
+		own["mine"] = true
+		stalls[str(own.stallId)] = own
+	refreshed.emit()
 
 
 func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture2D:
@@ -233,11 +268,30 @@ func surface_transform(surface: Node3D) -> Transform3D:
 	return xf.orthonormalized()
 
 
-func _first_surface(kind: String) -> Node3D:
+func surface_stall(surface: Node) -> String:
+	return str(surface.get_meta("stall_id", "")) if surface else ""
+
+
+## The closest surface of this kind in the player's own stall, or null if they
+## have no stall.
+func _nearest_own_surface(kind: String, from: Vector3) -> Node3D:
+	var own := str(my_stall().get("stallId", ""))
+	if own.is_empty():
+		return null
+	var nearest: Node3D = null
 	for node: Node in get_tree().get_nodes_in_group("display_surface"):
-		if node is Node3D and surface_kind(node) == kind:
-			return node as Node3D
-	return null
+		if not node is Node3D or surface_kind(node) != kind or surface_stall(node) != own:
+			continue
+		var surface := node as Node3D
+		if (
+			nearest == null
+			or (
+				surface.global_position.distance_squared_to(from)
+				< nearest.global_position.distance_squared_to(from)
+			)
+		):
+			nearest = surface
+	return nearest
 
 
 func _wanted_kind() -> String:
@@ -245,7 +299,7 @@ func _wanted_kind() -> String:
 
 
 ## The surface the camera is aimed at if it is the right kind, otherwise the
-## last surface used, otherwise any surface of that kind.
+## last surface used, otherwise the nearest one in the player's own stall.
 func _aimed_surface(origin: Vector3, ray: Vector3, player: PlayerController) -> Node3D:
 	var kind := _wanted_kind()
 	var world := get_tree().current_scene as Node3D
@@ -261,13 +315,16 @@ func _aimed_surface(origin: Vector3, ray: Vector3, player: PlayerController) -> 
 	var current := find_surface(_surface_id)
 	if surface_kind(current) == kind:
 		return current
-	return _first_surface(kind)
+	return _nearest_own_surface(kind, origin)
 
 
 func begin(item: Dictionary) -> void:
 	cancel()
 	_item = item.duplicate(true)
-	var first := _first_surface(_wanted_kind())
+	var camera := get_viewport().get_camera_3d()
+	var first := _nearest_own_surface(
+		_wanted_kind(), camera.global_position if camera else Vector3.ZERO
+	)
 	_surface_id = str(first.get_meta("surface_id")) if first else ""
 	_preview = MeshInstance3D.new()
 	var mesh := BoxMesh.new()
@@ -362,10 +419,8 @@ func validate_position(
 		return "Choose a display surface"
 	var xf := surface_transform(surface)
 	var world_pos := xf * pos
-	if origin.distance_to(world_pos) > 2.0:
-		return (
-			"Move within two meters of the table" if table else "Move within two meters of the wall"
-		)
+	if origin.distance_to(world_pos) > (TABLE_REACH if table else WALL_REACH):
+		return "Move closer to the table" if table else "Move closer to the display wall"
 	var local_origin := xf.affine_inverse() * origin
 	if (table and local_origin.y <= pos.y) or (not table and local_origin.z <= pos.z):
 		return "Aim at the tabletop" if table else "Use the front of the display wall"
@@ -397,6 +452,19 @@ func validate_position(
 			and delta_second < (separation if table else 0.81)
 		):
 			return "That space is occupied"
+	return ""
+
+
+## Why the item being placed may not go on this surface, or "" if it may. The
+## backend enforces the same rules; this only saves the player a round trip.
+func _stall_problem(surface: Node3D) -> String:
+	var own := my_stall()
+	if own.is_empty():
+		return "Claim a stall before placing items"
+	if surface_stall(surface) != str(own.stallId):
+		return "Place items in your own stall"
+	if str(_item.get("storeId", "")) != str(own.get("storeId", "")):
+		return "Your stall is showing a different store"
 	return ""
 
 
@@ -444,16 +512,18 @@ func _update_preview() -> void:
 		return
 	_failed_position = Vector3(INF, INF, INF)
 	_surface_id = surface_id
-	var reason := (
-		validate_position(pos, origin, player, true, _surface_id, _yaw)
-		if distance > 0
-		else ("Aim at a table" if table else "Choose a display wall")
-	)
+	var reason := _stall_problem(surface)
+	if reason.is_empty():
+		reason = (
+			validate_position(pos, origin, player, true, _surface_id, _yaw)
+			if distance > 0
+			else ("Aim at a table" if table else "Choose a display wall")
+		)
 	_valid = reason.is_empty()
 	_position = pos
 	_surface_xf = xf
 	_preview.global_transform = xf * Transform3D(Basis(Vector3.UP, _yaw), pos)
-	var color := Color(0.3, 0.65, 0.4, 0.55) if _valid else Color(0.9, 0.3, 0.2, 0.55)
+	var color := Color(0.0, 0.659, 0.588, 0.55) if _valid else Color(1.0, 0.294, 0.294, 0.55)
 	if _preview_material.albedo_color != color:
 		_preview_material.albedo_color = color
 	var message := "Click to aim"

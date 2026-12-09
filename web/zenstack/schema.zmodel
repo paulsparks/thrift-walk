@@ -30,6 +30,7 @@ model User {
     images        ImageAsset[]
     marketRequests MarketRequest[]
     scanJobs      ScanJob[]
+    stallClaim    StallClaim?
 
     @@map('user')
     @@allow('read', auth().id == id)
@@ -134,6 +135,7 @@ model Store {
     createdAt DateTime @default(now())
     updatedAt DateTime @default(now()) @updatedAt
     items Item[]
+    stallClaims StallClaim[]
     @@index([ownerId])
     @@map('store')
     @@allow('read', auth().id == ownerId)
@@ -167,6 +169,22 @@ model ItemPlacement {
     updatedAt DateTime @default(now()) @updatedAt
     @@map('item_placement')
     @@allow('read', auth() != null)
+}
+
+// Who holds each market stall in the game, and which of their stores it shows.
+// The primary key allows one holder per stall; the unique userId allows one
+// stall per player. Rows are written only by the stall procedures below, and
+// removed when the player gives the stall up or leaves the game.
+// Internal service state: no access policies permit client reads or writes.
+model StallClaim {
+    stallId String @id
+    userId String @unique
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    storeId String
+    store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+    createdAt DateTime @default(now())
+    @@index([storeId])
+    @@map('stall_claim')
 }
 
 // Internal service state: no access policies permit client reads or writes.
@@ -234,6 +252,24 @@ type MarketAdmission {
 type MarketWorld {
     revision String
     placements MarketFrame[]
+    stalls MarketStall[]
+}
+// A claimed stall. Players are told which stall is theirs (mine, storeId);
+// only the game server is told who holds the others (userId).
+type MarketStall {
+    stallId String
+    storeName String
+    mine Boolean?
+    storeId String?
+    userId String?
+}
+type MarketStallClaim {
+    stallId String
+    storeId String
+    storeName String
+}
+type MarketStallRelease {
+    stallId String?
 }
 procedure marketStores(): MarketStores
 mutation procedure marketCreateStore(name: String, receipt: MarketReceipt): MarketStore
@@ -245,6 +281,10 @@ procedure marketWishlist(itemId: String): MarketSaved
 mutation procedure marketSetWishlist(itemId: String, saved: Boolean, receipt: MarketReceipt): MarketSaved
 mutation procedure marketIssueTicket(): MarketTicket
 procedure marketWorld(): MarketWorld
+procedure marketServerWorld(): MarketWorld
+mutation procedure marketClaimStall(sessionId: String, stallId: String, storeId: String, receipt: MarketReceipt): MarketStallClaim
+mutation procedure marketReleaseStall(sessionId: String, receipt: MarketReceipt): MarketStallRelease
+mutation procedure marketReleaseAbsent(userId: String): MarketStallRelease
 mutation procedure marketRedeemTicket(ticket: String, worldId: String): MarketAdmission
 procedure marketValidateSession(sessionId: String): MarketIdentity
 mutation procedure marketPlace(sessionId: String, itemId: String, worldId: String, surfaceId: String, x: Float, y: Float, z: Float, yaw: Float, receipt: MarketReceipt): Json

@@ -1,0 +1,7 @@
+target-version = "py312"
+
+[lint]
+# Same rules as worker/ruff.toml.
+select = ["E", "F", "I", "UP", "B"]
+# The formatter already handles line length.
+ignore = ["E501"]

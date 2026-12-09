@@ -5,9 +5,16 @@ signal placement_result(result: Dictionary)
 const PORT := 8080
 const PLAYER_SCENE := preload("res://scenes/objects/player/player.tscn")
 const PLAYER_NODE_PREFIX := "Player_"
-const WORLD_SCENE := "res://scenes/maps/demo_store.tscn"
+const WORLD_SCENE := "res://scenes/maps/retro_mall.tscn"
+# Must match WORLD_ID in web/src/lib/market/validation.ts.
+const WORLD_ID := "retro_mall"
 # A spawn point is taken while any player stands within this distance of it.
 const SPAWN_CLEARANCE := 0.8
+# A player must stand this close to a stall's sign to claim the stall.
+const CLAIM_REACH := 5.0
+# A stall is kept this long after its holder disconnects, so a dropped
+# connection or a page reload does not empty it.
+const STALL_GRACE_MS := 120000
 
 
 class PlayerSpawn:
@@ -29,6 +36,11 @@ var _validating: Dictionary = {}
 var _next_check := 0
 var _attempt := 0
 var _world_ready := false
+# Dedicated server only: user id -> the time (ticks, ms) their stall is released
+# unless they have reconnected by then.
+var _stall_deadlines: Dictionary = {}
+var _releasing: Dictionary = {}
+var _next_stall_check := 0
 # Initialized at construction so it is valid before any autoload's _ready.
 var _dedicated := OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args()
 
@@ -53,7 +65,7 @@ func is_dedicated() -> bool:
 ## The current scene if it is the market world, otherwise null.
 func current_world() -> Node:
 	var scene := get_tree().current_scene
-	return scene if scene != null and scene.name == "DemoStore" else null
+	return scene if scene != null and scene.name == "RetroMall" else null
 
 
 func _start_server() -> void:
@@ -225,7 +237,7 @@ func _admit(ticket: String) -> void:
 	_admitting[id] = true
 	var connected: int = _connected_at[id]
 	var result := await Api.request(
-		"/api/market/server/redeem", "POST", {"ticket": ticket, "worldId": "demo_store"}, true
+		"/api/market/server/redeem", "POST", {"ticket": ticket, "worldId": WORLD_ID}, true
 	)
 	if not _connected_at.has(id) or (_connected_at[id] as int) != connected:
 		return
@@ -348,10 +360,12 @@ func _process(_delta: float) -> void:
 			multiplayer.multiplayer_peer.disconnect_peer(id)
 	if Time.get_ticks_msec() >= _next_check:
 		_revalidate()
+	if Time.get_ticks_msec() >= _next_stall_check:
+		_reconcile_stalls()
 
 
 func _flush_pending_spawns() -> void:
-	# Spawns received before DemoStore was the current scene are queued by
+	# Spawns received before the mall was the current scene are queued by
 	# _spawn_player_local; replay them once the world exists.
 	if _pending_spawns.is_empty():
 		return
@@ -405,56 +419,20 @@ func _command(command: Dictionary) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if not admitted(id) or not _players.has(id) or _commands.has(id):
 		return
+	var op := str(command.get("op", ""))
+	if op not in ["place", "remove", "claim", "release"]:
+		return
 	_commands[id] = true
 	var sid: String = _identities[id].sessionId
-	var op := str(command.get("op", ""))
-	var payload := {
-		"sessionId": sid, "requestId": command.get("requestId"), "itemId": command.get("itemId")
-	}
+	var payload := {"sessionId": sid, "requestId": command.get("requestId")}
 	var previous: Dictionary = _validated_commands.get(id, {})
 	if previous.get("command") == command:
 		payload = previous.payload as Dictionary
-	elif op == "place":
-		for key: String in ["x", "y", "z"]:
-			if typeof(command.get(key)) not in [TYPE_FLOAT, TYPE_INT]:
-				_reject_command(id, command.get("requestId"), "Invalid frame transform")
-				return
-		if typeof(command.get("yaw", 0.0)) not in [TYPE_FLOAT, TYPE_INT]:
-			_reject_command(id, command.get("requestId"), "Invalid frame transform")
-			return
-		var position := Vector3(
-			command.get("x", NAN) as float,
-			command.get("y", NAN) as float,
-			command.get("z", NAN) as float
-		)
-		var reason := Market.validate_position(
-			position,
-			_players[id].camera.global_position,
-			_players[id],
-			false,
-			str(command.get("surfaceId", "")),
-			command.get("yaw", 0.0) as float
-		)
-		if not reason.is_empty():
-			_reject_command(id, command.get("requestId"), reason)
-			return
-		payload.merge(
-			{
-				"worldId": "demo_store",
-				"surfaceId": str(command.get("surfaceId", "")),
-				"x": position.x,
-				"y": position.y,
-				"z": position.z,
-				"yaw": command.get("yaw", 0.0) as float
-			}
-		)
-	elif op == "remove":
-		payload.merge(
-			{"placementId": command.get("placementId"), "revision": command.get("revision")}
-		)
 	else:
-		_commands.erase(id)
-		return
+		var problem := _fill_payload(id, command, payload)
+		if not problem.is_empty():
+			_reject_command(id, command.get("requestId"), problem)
+			return
 	_validated_commands[id] = {
 		"command": command.duplicate(true), "payload": payload.duplicate(true)
 	}
@@ -465,6 +443,63 @@ func _command(command: Dictionary) -> void:
 	_commands.erase(id)
 	if (result.status as int) == 200:
 		Market.poll_world()
+
+
+## Checks a player's command against the world and adds what the backend needs
+## to `payload`. Returns why the command is refused, or "" if it may go ahead.
+func _fill_payload(id: int, command: Dictionary, payload: Dictionary) -> String:
+	match str(command.get("op", "")):
+		"claim":
+			var stall := find_stall(str(command.get("stallId", "")))
+			if stall == null or not _within_claim_reach(stall, _players[id]):
+				return "Walk up to the stall's sign to claim it."
+			payload.merge({"stallId": stall.stall_id, "storeId": command.get("storeId")})
+		"place":
+			return _fill_placement(id, command, payload)
+		"remove":
+			payload.merge(
+				{
+					"itemId": command.get("itemId"),
+					"placementId": command.get("placementId"),
+					"revision": command.get("revision")
+				}
+			)
+	return ""
+
+
+func _fill_placement(id: int, command: Dictionary, payload: Dictionary) -> String:
+	for key: String in ["x", "y", "z"]:
+		if typeof(command.get(key)) not in [TYPE_FLOAT, TYPE_INT]:
+			return "Invalid frame transform"
+	if typeof(command.get("yaw", 0.0)) not in [TYPE_FLOAT, TYPE_INT]:
+		return "Invalid frame transform"
+	var position := Vector3(
+		command.get("x", NAN) as float,
+		command.get("y", NAN) as float,
+		command.get("z", NAN) as float
+	)
+	var reason := Market.validate_position(
+		position,
+		_players[id].camera.global_position,
+		_players[id],
+		false,
+		str(command.get("surfaceId", "")),
+		command.get("yaw", 0.0) as float
+	)
+	if not reason.is_empty():
+		return reason
+	payload.merge(
+		{
+			"itemId": command.get("itemId"),
+			"worldId": WORLD_ID,
+			"surfaceId": str(command.get("surfaceId", "")),
+			"x": position.x,
+			"y": position.y,
+			"z": position.z,
+			"yaw": command.get("yaw", 0.0) as float
+		}
+	)
+	return ""
 
 
 func _reject_command(id: int, request_id: Variant, message: String) -> void:
@@ -495,7 +530,88 @@ func world_snapshot(data: Dictionary) -> void:
 
 func broadcast_snapshot(data: Dictionary) -> void:
 	for id in _ready_peers():
-		world_snapshot.rpc_id(id, data)
+		world_snapshot.rpc_id(id, snapshot_for(data, str(_identities[id].userId)))
+
+
+## The world as one player sees it. Who holds each stall stays private: a
+## client only learns which stall is its own (and which store it chose for it).
+## This matches what GET /api/market/world returns to that player.
+func snapshot_for(data: Dictionary, user_id: String) -> Dictionary:
+	var stalls: Array[Dictionary] = []
+	for claim: Dictionary in data.get("stalls", []):
+		var mine := str(claim.get("userId", "")) == user_id
+		stalls.append(
+			{
+				"stallId": claim.get("stallId"),
+				"storeName": claim.get("storeName"),
+				"mine": mine,
+				"storeId": claim.get("storeId") if mine else null
+			}
+		)
+	var personal := data.duplicate()
+	personal["stalls"] = stalls
+	return personal
+
+
+func find_stall(stall_id: String) -> Stall:
+	for node: Node in get_tree().get_nodes_in_group("stall"):
+		if node is Stall and (node as Stall).stall_id == stall_id:
+			return node as Stall
+	return null
+
+
+func _within_claim_reach(stall: Stall, player: PlayerController) -> bool:
+	var offset := stall.sign_body.global_position - player.global_position
+	return Vector2(offset.x, offset.z).length() <= CLAIM_REACH
+
+
+## A stall is released when its holder has been gone from the mall for
+## STALL_GRACE_MS. This runs from the world snapshot rather than from the
+## disconnect itself, so it also covers a server restart (nobody is connected
+## afterwards) and a release request that failed and has to be retried.
+func _reconcile_stalls() -> void:
+	var now := Time.get_ticks_msec()
+	_next_stall_check = now + 1000
+	if current_world() == null:
+		return
+	var present: Dictionary = {}
+	for id: int in _identities:
+		present[str((_identities[id] as Dictionary).get("userId", ""))] = true
+	var holders: Dictionary = {}
+	for claim: Dictionary in Market.stalls.values():
+		var user_id := str(claim.get("userId", ""))
+		if user_id.is_empty():
+			continue
+		holders[user_id] = true
+		if present.has(user_id):
+			_stall_deadlines.erase(user_id)
+		elif not _stall_deadlines.has(user_id):
+			_stall_deadlines[user_id] = now + stall_grace_ms()
+		elif now >= (_stall_deadlines[user_id] as int) and not _releasing.has(user_id):
+			_release_absent(user_id)
+	for user_id: String in _stall_deadlines.keys():
+		if not holders.has(user_id):
+			_stall_deadlines.erase(user_id)
+
+
+## STALL_GRACE_MS, unless STALL_GRACE_SECONDS overrides it (used by tests).
+func stall_grace_ms() -> int:
+	var override := OS.get_environment("STALL_GRACE_SECONDS")
+	return int(override.to_float() * 1000.0) if override.is_valid_float() else STALL_GRACE_MS
+
+
+func _release_absent(user_id: String) -> void:
+	_releasing[user_id] = true
+	var result := await Api.request(
+		"/api/market/server/release-absent", "POST", {"playerId": user_id}, true
+	)
+	_releasing.erase(user_id)
+	if (result.status as int) == 200:
+		_stall_deadlines.erase(user_id)
+		Market.poll_world()
+	else:
+		# Leave the claim in place and try again shortly.
+		_stall_deadlines[user_id] = Time.get_ticks_msec() + 10000
 
 
 @rpc("authority", "reliable")

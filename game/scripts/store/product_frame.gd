@@ -97,7 +97,7 @@ func _load_image(id: String) -> void:
 		return
 	var material := StandardMaterial3D.new()
 	material.albedo_texture = texture
-	material.albedo_color = Color.WHITE if texture else Color("e5d7ba")
+	material.albedo_color = Color.WHITE if texture else Color("f4f1de")
 	picture.material_override = material
 
 

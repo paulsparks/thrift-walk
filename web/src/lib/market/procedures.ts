@@ -15,7 +15,10 @@ import {
     footprintHalf,
     listingUrl,
     placement,
+    stallId,
+    stallSurfaces,
     surfaceKind,
+    surfaceStall,
     text,
     WORLD_ID,
 } from "./validation";
@@ -129,39 +132,124 @@ async function identity(tx: Tx, sessionId: string) {
         fail(401, "SESSION_ENDED", "Your session ended. Sign in again.");
     return session.userId;
 }
+// Every change to what is in the world (placements and stall claims) takes
+// this lock first, so they happen one at a time and cannot interleave: for
+// example, an item cannot be placed in a stall while it is being given up.
+async function lockWorld(tx: Tx) {
+    await tx.$qb
+        .selectFrom("WorldRevision")
+        .select("id")
+        .where("id", "=", WORLD_ID)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+}
 async function placementWrite<T>(
     client: Client,
     args: { sessionId: string; itemId: string; receipt: MarketReceipt },
     fn: (
         tx: Tx,
         item: {
+            storeId: string | null;
             imageAssetId: string | null;
             scanJobId: string | null;
             externalUrl: string | null;
         },
+        uid: string,
     ) => Promise<T>,
 ) {
     const uid = await client.$transaction((tx) => identity(tx, args.sessionId));
     await rate(client, `${uid}:placement`);
     return write(client, uid, args.receipt, async (tx) => {
         await identity(tx, args.sessionId);
-        await tx.$qb
-            .selectFrom("WorldRevision")
-            .select("id")
-            .where("id", "=", WORLD_ID)
-            .forUpdate()
-            .executeTakeFirstOrThrow();
+        await lockWorld(tx);
         const item = await tx.$qb
             .selectFrom("Item")
             .innerJoin("Store", "Store.id", "Item.storeId")
-            .select(["Item.imageAssetId", "Item.scanJobId", "Item.externalUrl"])
+            .select([
+                "Item.storeId",
+                "Item.imageAssetId",
+                "Item.scanJobId",
+                "Item.externalUrl",
+            ])
             .where("Item.id", "=", text(args.itemId, "Item ID"))
             .where("Store.ownerId", "=", uid)
             .forUpdate("Item")
             .executeTakeFirst();
         if (!item) fail(404, "NOT_FOUND", "Item not found.");
-        return fn(tx, item);
+        return fn(tx, item, uid);
     });
+}
+// Ends a player's stall claim and takes everything off the stall's tables and
+// walls, which returns those items to the owner's inventory. Returns the
+// stall that was released, or null if the player had none.
+async function releaseStall(tx: Tx, uid: string) {
+    await lockWorld(tx);
+    const claim = await tx.stallClaim.findUnique({
+        where: { userId: uid },
+        select: { stallId: true },
+    });
+    if (!claim) return null;
+    await tx.itemPlacement.deleteMany({
+        where: {
+            worldId: WORLD_ID,
+            surfaceId: { in: stallSurfaces(claim.stallId) },
+        },
+    });
+    await tx.stallClaim.delete({ where: { stallId: claim.stallId } });
+    return claim.stallId;
+}
+// A snapshot of the world: every placement, and which stalls are claimed.
+// `viewer` is the player asking, who learns which stall is their own. The
+// game server passes null and is the only caller told who holds each stall.
+function world(client: Client, viewer: string | null) {
+    return client.$transaction(
+        async (tx) => {
+            const rev = await tx.worldRevision.findUniqueOrThrow({
+                where: { id: WORLD_ID },
+            });
+            const frames = await tx.itemPlacement.findMany({
+                where: {
+                    worldId: WORLD_ID,
+                    item: { storeId: { not: null } },
+                },
+                include: { item: { include: { store: true } } },
+                orderBy: { id: "asc" },
+            });
+            const claims = await tx.stallClaim.findMany({
+                include: { store: { select: { name: true } } },
+                orderBy: { stallId: "asc" },
+            });
+            return {
+                revision: String(rev.revision),
+                placements: frames.flatMap(({ item, ...frame }) =>
+                    item.store
+                        ? [
+                              {
+                                  ...frame,
+                                  name: item.name,
+                                  details: item.details,
+                                  externalUrl: item.externalUrl,
+                                  imageAssetId: item.imageAssetId,
+                                  scanJobId: item.scanJobId,
+                                  storeName: item.store.name,
+                              },
+                          ]
+                        : [],
+                ),
+                stalls: claims.map((claim) => {
+                    const mine = claim.userId === viewer;
+                    return {
+                        stallId: claim.stallId,
+                        storeName: claim.store.name,
+                        ...(viewer === null
+                            ? { userId: claim.userId, storeId: claim.storeId }
+                            : { mine, storeId: mine ? claim.storeId : null }),
+                    };
+                }),
+            };
+        },
+        { isolationLevel: TransactionIsolationLevel.RepeatableRead },
+    );
 }
 
 export const marketProcedures = {
@@ -377,41 +465,80 @@ export const marketProcedures = {
             return { ticket };
         });
     },
-    marketWorld: async ({ client }) =>
-        client.$transaction(
-            async (tx) => {
-                const rev = await tx.worldRevision.findUniqueOrThrow({
-                    where: { id: WORLD_ID },
-                });
-                const frames = await tx.itemPlacement.findMany({
-                    where: {
-                        worldId: WORLD_ID,
-                        item: { storeId: { not: null } },
-                    },
-                    include: { item: { include: { store: true } } },
-                    orderBy: { id: "asc" },
-                });
-                return {
-                    revision: String(rev.revision),
-                    placements: frames.flatMap(({ item, ...frame }) =>
-                        item.store
-                            ? [
-                                  {
-                                      ...frame,
-                                      name: item.name,
-                                      details: item.details,
-                                      externalUrl: item.externalUrl,
-                                      imageAssetId: item.imageAssetId,
-                                      scanJobId: item.scanJobId,
-                                      storeName: item.store.name,
-                                  },
-                              ]
-                            : [],
-                    ),
-                };
-            },
-            { isolationLevel: TransactionIsolationLevel.RepeatableRead },
-        ),
+    marketWorld: async ({ client }) => world(client, user(client)),
+    marketServerWorld: async ({ client }) => world(client, null),
+    marketClaimStall: async ({ client, args }) => {
+        const stall = stallId(args.stallId);
+        const uid = await client.$transaction((tx) =>
+            identity(tx, args.sessionId),
+        );
+        await rate(client, `${uid}:stall`, 30);
+        return write(client, uid, args.receipt, async (tx) => {
+            await identity(tx, args.sessionId);
+            await lockWorld(tx);
+            const store = await tx.store.findFirst({
+                where: { id: text(args.storeId, "Store ID"), ownerId: uid },
+                select: { id: true, name: true },
+            });
+            if (!store) fail(404, "NOT_FOUND", "Store not found.");
+            const claimed = {
+                stallId: stall,
+                storeId: store.id,
+                storeName: store.name,
+            };
+            const own = await tx.stallClaim.findUnique({
+                where: { userId: uid },
+                select: { stallId: true, storeId: true },
+            });
+            // Claiming the stall you already hold, for the same store, changes
+            // nothing: a retry after a lost reply must not look like a failure.
+            if (own?.stallId === stall && own.storeId === store.id)
+                return claimed;
+            if (own)
+                fail(
+                    409,
+                    "ALREADY_CLAIMED",
+                    "You already have a stall. Give it up before claiming another.",
+                );
+            if (
+                await tx.stallClaim.findUnique({
+                    where: { stallId: stall },
+                    select: { stallId: true },
+                })
+            )
+                fail(
+                    409,
+                    "STALL_TAKEN",
+                    "Someone else has claimed this stall.",
+                );
+            // A newly claimed stall always starts empty.
+            await tx.itemPlacement.deleteMany({
+                where: {
+                    worldId: WORLD_ID,
+                    surfaceId: { in: stallSurfaces(stall) },
+                },
+            });
+            await tx.stallClaim.create({
+                data: { stallId: stall, userId: uid, storeId: store.id },
+            });
+            return claimed;
+        });
+    },
+    marketReleaseStall: async ({ client, args }) => {
+        const uid = await client.$transaction((tx) =>
+            identity(tx, args.sessionId),
+        );
+        await rate(client, `${uid}:stall`, 30);
+        return write(client, uid, args.receipt, async (tx) => {
+            await identity(tx, args.sessionId);
+            return { stallId: await releaseStall(tx, uid) };
+        });
+    },
+    // Called by the game server once a stall's holder has left the game.
+    marketReleaseAbsent: async ({ client, args }) =>
+        client.$transaction(async (tx) => ({
+            stallId: await releaseStall(tx, text(args.userId, "Player ID")),
+        })),
     marketRedeemTicket: async ({ client, args }) =>
         client.$transaction(async (tx) => {
             const ticket = await tx.$qb
@@ -439,7 +566,7 @@ export const marketProcedures = {
             userId: await identity(tx, args.sessionId),
         })),
     marketPlace: async ({ client, args }) =>
-        placementWrite(client, args, async (tx, item) => {
+        placementWrite(client, args, async (tx, item, uid) => {
             if ((!item.imageAssetId && !item.scanJobId) || !item.externalUrl)
                 fail(422, "INCOMPLETE_ITEM", "Finish setup in browser.");
             if (
@@ -452,6 +579,27 @@ export const marketProcedures = {
                     item.scanJobId
                         ? "Place 3D models on a table."
                         : "Place image frames on a wall.",
+                );
+            // Only the player who claimed a stall may fill it, and only with
+            // items from the store they opened it for.
+            const stall = surfaceStall(args.surfaceId);
+            const claim = stall
+                ? await tx.stallClaim.findUnique({
+                      where: { stallId: stall },
+                      select: { userId: true, storeId: true },
+                  })
+                : null;
+            if (claim?.userId !== uid)
+                fail(
+                    403,
+                    "NOT_YOUR_STALL",
+                    "Claim this stall before placing items in it.",
+                );
+            if (claim.storeId !== item.storeId)
+                fail(
+                    422,
+                    "WRONG_STORE",
+                    "Your stall is showing a different store. Place items from that store.",
                 );
             const p = placement(args);
             if (

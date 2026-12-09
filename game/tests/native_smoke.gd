@@ -77,7 +77,7 @@ func _ready() -> void:
 		get_tree().quit()
 		return
 	var world := get_tree().current_scene
-	check(world.name == "DemoStore", "world loaded")
+	check(world.name == "RetroMall", "world loaded")
 	var players := world.find_children("Player_*", "", false, false)
 	check(not players.is_empty(), "player spawned after readiness")
 	var local_player := get_viewport().get_camera_3d().get_parent() as PlayerController
@@ -163,22 +163,29 @@ func _ready() -> void:
 		ui_item = items.data.items[0]
 		item_id = str(ui_item.id)
 	if not item_id.is_empty():
+		var store_id := await _store_of(item_id, inventory.data.stores as Array)
+		check(not store_id.is_empty(), "placement fixture belongs to one of the player's stores")
+		var stall := await _claim_stall(local_player, store_id, inventory.data.stores as Array)
 		var command := {
 			"op": "place",
 			"itemId": item_id,
 			"requestId": Api.request_id(),
-			"x": snappedf(get_viewport().get_camera_3d().global_position.x, 0.1),
-			# Local to the display wall: 0.5 m above its center, on the front face.
+			# Local to the stall's back wall: 0.5 m above its center, on the front face.
+			"x": 0.0,
 			"y": 0.5,
 			"z": 0.06,
-			"surfaceId": "demo-board"
+			"surfaceId": stall.stall_id + "-wall-back"
 		}
 		if not ui_item.is_empty():
+			# Items of the stall's store can be placed once the stall is claimed.
+			AppUI.open_inventory(store_id)
+			check(await _menu_button("Place") != null, "inventory offers the stall's items")
 			await AppUI._place(ui_item)
 			check(InputMode.mode == InputMode.Mode.PLACING, "inventory action starts preview")
 			Market.set(
 				"_position", Vector3(command.x as float, command.y as float, command.z as float)
 			)
+			Market.set("_surface_id", command.surfaceId)
 			Market.set("_valid", true)
 			var click := InputEventMouseButton.new()
 			click.button_index = MOUSE_BUTTON_LEFT
@@ -206,6 +213,11 @@ func _ready() -> void:
 		check((_last_result.get("status", 0) as int) == 200, "idempotent placement retry")
 		await Market.poll_world()
 		check(Market.placements.has(str(placement.id)), "committed frame snapshot")
+		if OS.get_environment("TEST_KEEP_STALL") == "1":
+			# Leave without releasing: the server frees the stall after its grace period.
+			print("STALL_KEPT ", stall.stall_id)
+			get_tree().quit()
+			return
 		await get_tree().create_timer(3).timeout
 		_last_result = {}
 		Server.submit_placement(
@@ -222,13 +234,184 @@ func _ready() -> void:
 				break
 			await get_tree().create_timer(0.1).timeout
 		check((_last_result.get("status", 0) as int) == 200, "authoritative removal")
+		await _release_stall(command, store_id)
 	result = await Api.request("/api/auth/sign-out", "POST")
 	check((result.status as int) == 200, "native sign-out")
 	Server.disconnect_game()
 	result = await Api.validate()
-	check((result.status as int) == 401, "revoked session rejected")
+	check((result.status as int) == 401, "revoked session rejected: %s" % result)
 	print("NATIVE_SMOKE_PASS")
 	get_tree().quit()
+
+
+## The store an inventory item belongs to; a stall only takes items from the
+## store it was claimed for.
+func _store_of(item_id: String, stores: Array) -> String:
+	for store: Dictionary in stores:
+		if not _inventory_item(await _items(str(store.id)), item_id).is_empty():
+			return str(store.id)
+	return ""
+
+
+func _items(store_id: String) -> Array:
+	var result := await Api.request("/api/market/inventory?storeId=" + store_id)
+	check((result.status as int) == 200, "inventory of store " + store_id)
+	return result.data.items as Array
+
+
+func _inventory_item(items: Array, item_id: String) -> Dictionary:
+	for item: Dictionary in items:
+		if str(item.id) == item_id:
+			return item
+	return {}
+
+
+func _reply(command: Dictionary) -> Dictionary:
+	_last_result = {}
+	Server.submit_placement(command)
+	for i in 150:
+		if not _last_result.is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	var reply := _last_result
+	_last_result = {}
+	return reply
+
+
+func _status(result: Dictionary) -> int:
+	return result.get("status", 0) as int
+
+
+## Walks from the lobby to a stall, claims it at the entrance, then steps
+## inside to where the back wall is in reach.
+func _claim_stall(player: PlayerController, store_id: String, stores: Array) -> Stall:
+	var stall: Stall = null
+	var own := str(Market.my_stall().get("stallId", ""))
+	for node: Node in get_tree().get_nodes_in_group("stall"):
+		var candidate := node as Stall
+		var free := (
+			candidate.claim().is_empty() and (stall == null or candidate.number < stall.number)
+		)
+		if candidate.stall_id == own or (own.is_empty() and free):
+			stall = candidate
+	check(stall != null, "a stall is free")
+	var claim := {
+		"op": "claim", "requestId": Api.request_id(), "stallId": stall.stall_id, "storeId": store_id
+	}
+	check(_status(await _reply(claim)) != 200, "a stall cannot be claimed from the lobby")
+	var entrance := stall.global_transform * Vector3(0, 0, 2.5)
+	var side := signf(entrance.x)
+	# Around the fountain, through the concourse opening, along the stall's side.
+	for point: Vector3 in [
+		Vector3(side * 3.55, 0, 7.0),
+		Vector3(side * 3.55, 0, -6.0),
+		Vector3(entrance.x, 0, -8.5),
+		entrance
+	]:
+		check(await _walk_to(player, point), "walk to %s" % point)
+	if own.is_empty():
+		# The way a player does it: use the sign, then pick a store in the panel.
+		stall.sign_body.emit_signal("triggered")
+		check(InputMode.mode == InputMode.Mode.STALL, "the sign opens the stall panel")
+		var store_name := ""
+		for store: Dictionary in stores:
+			if str(store.id) == store_id:
+				store_name = str(store.name)
+		var choice := await _menu_button(store_name)
+		check(choice != null, "stall panel offers the player's stores")
+		choice.pressed.emit()
+	for i in 100:
+		if not Market.my_stall().is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	_last_result = {}
+	check(not Market.my_stall().is_empty(), "stall claimed: " + _menu_status())
+	check(await _menu_button("Give up stall") != null, "panel switches to the player's stall")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	claim.requestId = Api.request_id()
+	check(_status(await _reply(claim)) == 200, "claiming the same stall again is harmless")
+	check(str(Market.my_stall().get("stallId", "")) == stall.stall_id, "claim reaches the client")
+	check(str(Market.my_stall().get("storeId", "")) == store_id, "client knows its stall's store")
+	check((stall.get_node("Sign/Status") as Label3D).text == "Your stall", "sign shows the claim")
+	# Showing a different store means giving the stall up first.
+	for store: Dictionary in stores:
+		if str(store.id) != store_id:
+			claim = claim.merged({"requestId": Api.request_id(), "storeId": store.id}, true)
+			check(_status(await _reply(claim)) == 409, "a held stall keeps its store")
+			break
+	check(await _walk_to(player, stall.global_transform * Vector3(0, 0, -3.7)), "walk into stall")
+	return stall
+
+
+## Drives the local player with the same input frames the keyboard produces.
+## The player ends up facing the way it walked.
+func _walk_to(player: PlayerController, target: Vector3) -> bool:
+	player.set_physics_process(false)
+	var reached := false
+	for tick in 1200:
+		await get_tree().physics_frame
+		var offset := target - player.global_position
+		offset.y = 0
+		if offset.length() < 0.15:
+			reached = true
+			break
+		var frame := PlayerInputFrame.new()
+		frame.move = Vector2(0, -1)
+		frame.sprint = offset.length() > 2.0
+		frame.yaw = atan2(-offset.x, -offset.z)
+		frame.delta = 1.0 / Engine.physics_ticks_per_second
+		player._submit_and_predict(frame)
+	player.set_physics_process(true)
+	# Let the server catch up before it is asked to judge the player's position.
+	await get_tree().create_timer(0.5).timeout
+	return reached
+
+
+## A button in the open menu panel, once it has been drawn.
+func _menu_button(text: String) -> Button:
+	for i in 100:
+		for node: Node in (AppUI.get("_box") as Node).find_children("*", "Button", true, false):
+			var button := node as Button
+			if button.text == text and not button.disabled and not button.is_queued_for_deletion():
+				return button
+		await get_tree().create_timer(0.1).timeout
+	return null
+
+
+func _menu_status() -> String:
+	return (AppUI.get("_status") as Label).text
+
+
+## Giving up a stall sends the items in it back to the inventory.
+func _release_stall(command: Dictionary, store_id: String) -> void:
+	var item_id := str(command.itemId)
+	command.requestId = Api.request_id()
+	var placed := await _reply(command)
+	check(_status(placed) == 200, "place again: " + Api.message(placed))
+	check(
+		_inventory_item(await _items(store_id), item_id).get("placementId") != null,
+		"inventory shows the item as placed"
+	)
+	AppUI.show_stall(str(Market.my_stall().stallId))
+	var give_up := await _menu_button("Give up stall")
+	check(give_up != null, "own stall can be given up at its sign")
+	give_up.pressed.emit()
+	check(not Market.my_stall().is_empty(), "giving up a stall asks first")
+	(await _menu_button("Give up stall")).pressed.emit()
+	for i in 100:
+		if Market.my_stall().is_empty() and not Market.placements.has(str(placed.data.id)):
+			break
+		await get_tree().create_timer(0.1).timeout
+	_last_result = {}
+	check(Market.my_stall().is_empty(), "stall released: " + _menu_status())
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	check(not Market.placements.has(str(placed.data.id)), "released stall is emptied")
+	check(
+		_inventory_item(await _items(store_id), item_id).get("placementId", "") == null,
+		"item is back in the inventory"
+	)
+	command.requestId = Api.request_id()
+	check(_status(await _reply(command)) != 200, "nothing can be placed without a stall")
 
 
 func check(condition: bool, description: String) -> void:

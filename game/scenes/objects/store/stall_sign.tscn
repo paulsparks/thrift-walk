@@ -1,0 +1,41 @@
+[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://resources/models/mall/stall_sign.glb" id="1"]
+[ext_resource type="Script" path="res://scripts/interactive/interact_component.gd" id="2"]
+[ext_resource type="FontFile" path="res://resources/fonts/SimplyMono-Bold.ttf" id="3"]
+
+[sub_resource type="BoxShape3D" id="BoxShape3D_1"]
+size = Vector3(0.72, 1.5, 0.44)
+
+[node name="StallSign" type="StaticBody3D"]
+
+[node name="Shape1" type="CollisionShape3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.75, 0)
+shape = SubResource("BoxShape3D_1")
+
+[node name="Model" parent="." instance=ExtResource("1")]
+
+[node name="InteractComponent" type="Node" parent="."]
+script = ExtResource("2")
+
+[node name="Title" type="Label3D" parent="."]
+pixel_size = 0.0022
+text = "STALL 00"
+font = ExtResource("3")
+font_size = 44
+outline_size = 0
+alpha_cut = 1
+transform = Transform3D(1, 0, 0, 0, 0.86603, 0.5, 0, -0.5, 0.86603, 0, 1.34708, -0.03989)
+modulate = Color(1, 0.29412, 0.29412, 1)
+
+[node name="Status" type="Label3D" parent="."]
+pixel_size = 0.0022
+text = "Available"
+font = ExtResource("3")
+font_size = 30
+outline_size = 0
+alpha_cut = 1
+transform = Transform3D(1, 0, 0, 0, 0.86603, 0.5, 0, -0.5, 0.86603, 0, 1.17388, 0.06011)
+modulate = Color(0, 0.65882, 0.58824, 1)
+width = 280.0
+autowrap_mode = 3
