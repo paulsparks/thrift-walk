@@ -106,10 +106,13 @@ pip install -r worker/requirements.txt
 ```
 
 Then, with `devenv up -d` running, start the worker with `worker-s`. Scan photos
-and finished models are stored in `SCAN_STORAGE_DIR` (see `secretspec.toml`); it
-defaults to a folder under `/tmp`, which may be cleared on restart, so point it
-somewhere permanent to keep your scans. The MASt3R model weights download from
-Hugging Face on first use.
+and finished models are stored in `SCAN_STORAGE_DIR` (see `secretspec.toml`). It
+defaults to `storage/scans` in the repository (ignored by git), so scans
+survive a restart of the services or of the machine. A relative path starts at
+the repository root for both the web app and the worker; production uses an
+absolute path. Don't point it at `/tmp`: that is cleared on restart, and the
+scanned items in players' inventories would be left without their models. The
+MASt3R model weights download from Hugging Face on first use.
 
 Model size and smoothness can be tuned with environment variables when starting
 the worker, for example `SCAN_TARGET_TRIANGLES=2000 worker-s`:

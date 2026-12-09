@@ -15,6 +15,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import psycopg
 
 JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
+# Where a relative SCAN_STORAGE_DIR starts: the folder above worker/, which is
+# the repository root in development. The web app starts from the same place
+# (scanStorageRoot in web/src/lib/scan-storage.ts).
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+
+
+def storage_root(setting: str) -> Path:
+    """The folder a SCAN_STORAGE_DIR setting names.
+
+    A relative setting does not depend on where the worker was started from, so
+    the worker and the web app always end up in the same folder.
+    """
+    return (REPOSITORY_ROOT / setting).resolve()
 
 
 def postgres_url(url: str) -> str:

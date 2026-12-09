@@ -279,7 +279,7 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    storage_root = Path(require_env("SCAN_STORAGE_DIR")).resolve()
+    storage_root = scan_jobs.storage_root(require_env("SCAN_STORAGE_DIR"))
     database_url = require_env("DATABASE_URL")
     queue = redis.Redis.from_url(
         require_env("REDIS_URL"),
