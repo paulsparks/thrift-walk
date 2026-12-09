@@ -512,9 +512,9 @@ Tokens are play money. The first time a player enters the mall each day they
 get 10 free tokens, and the counter in the top corner of the game shows what
 they hold ("+10 tokens" appears when the day's tokens arrive). The day starts
 at midnight US Eastern time (`America/New_York`, so it follows daylight saving
-time). Unspent tokens carry over and there is no cap. Tokens can't be bought,
-sold, cashed out or given to another player; the casino will be the only other
-place they come from or go to.
+time). Unspent tokens carry over and there is no cap on the balance. Tokens
+can't be bought, sold, cashed out or given to another player; the casino will
+be the only other place they come from or go to.
 
 - **Where they live:** `token_account` holds each player's balance and their
   lifetime total (everything they were given or won; spending never lowers
@@ -537,6 +537,16 @@ place they come from or go to.
   They use `/api/market/server/token-debit` and `token-credit`, which like
   every `/api/market/server/*` call need `GAME_SERVER_SECRET`. The allowed
   reasons are listed at the top of `procedures.ts`.
+- **Winnings and the lifetime total:** casino winnings count towards a
+  player's lifetime total up to 20 tokens per player per day (the same US
+  Eastern day as the daily grant, so the allowance resets at midnight in New
+  York). Past that, a win is still paid to the balance in full; it only adds
+  nothing more to the lifetime total until the next day. A win that straddles
+  the limit counts in part. The daily grant always counts in full and uses
+  none of the allowance, and refunds count for nothing either way. The
+  backend applies the limit when it records a `casino_win`
+  (`CASINO_DAILY_EARN_CAP` in `web/src/lib/tokens/procedures.ts`), whatever
+  the game server asked to have counted.
 - **On the website,** `getTokenSummary(userId)` in
   `web/src/lib/tokens/summary.ts` returns the balance and lifetime total for
   server-rendered pages.

@@ -3,8 +3,10 @@ import { Pool } from "pg";
 
 import { GAME_PROTOCOL } from "@/lib/market/validation";
 import {
+    CASINO_DAILY_EARN_CAP,
     DAILY_GRANT,
     easternDay,
+    easternDayBounds,
     MAX_TOKEN_AMOUNT,
 } from "@/lib/tokens/procedures";
 
@@ -59,6 +61,64 @@ test("the Eastern day changes at midnight in New York, summer and winter", () =>
     assert.equal(easternDay(utc("2027-01-01T05:00:00")), "2027-01-01");
 });
 
+test("an Eastern day runs from midnight to midnight in New York", () => {
+    const bounds = (iso: string) => {
+        const { start, end } = easternDayBounds(utc(iso));
+        return [start.toISOString(), end.toISOString()];
+    };
+    // Winter (EST) and summer (EDT).
+    assert.deepEqual(bounds("2026-12-09T15:00:00"), [
+        "2026-12-09T05:00:00.000Z",
+        "2026-12-10T05:00:00.000Z",
+    ]);
+    assert.deepEqual(bounds("2026-07-01T03:59:59"), [
+        "2026-06-30T04:00:00.000Z",
+        "2026-07-01T04:00:00.000Z",
+    ]);
+    // The first and the last instant of a day belong to it.
+    assert.deepEqual(bounds("2026-07-01T04:00:00"), [
+        "2026-07-01T04:00:00.000Z",
+        "2026-07-02T04:00:00.000Z",
+    ]);
+    assert.deepEqual(bounds("2026-07-02T03:59:59.999"), [
+        "2026-07-01T04:00:00.000Z",
+        "2026-07-02T04:00:00.000Z",
+    ]);
+    // Clocks go forward on 8 March 2026 (23 hours) and back on 1 November
+    // 2026 (25 hours).
+    assert.deepEqual(bounds("2026-03-08T12:00:00"), [
+        "2026-03-08T05:00:00.000Z",
+        "2026-03-09T04:00:00.000Z",
+    ]);
+    assert.deepEqual(bounds("2026-11-01T12:00:00"), [
+        "2026-11-01T04:00:00.000Z",
+        "2026-11-02T05:00:00.000Z",
+    ]);
+    // The last day of a month and of a year.
+    assert.deepEqual(bounds("2026-05-01T03:00:00"), [
+        "2026-04-30T04:00:00.000Z",
+        "2026-05-01T04:00:00.000Z",
+    ]);
+    assert.deepEqual(bounds("2027-01-01T04:59:59"), [
+        "2026-12-31T05:00:00.000Z",
+        "2027-01-01T05:00:00.000Z",
+    ]);
+    // Every instant falls inside its own day, hour by hour through a year.
+    for (
+        let at = utc("2026-01-01T00:30:00").getTime();
+        at < utc("2027-01-02T00:00:00").getTime();
+        at += 3_600_000
+    ) {
+        const { start, end } = easternDayBounds(new Date(at));
+        const day = easternDay(new Date(at));
+        assert.ok(start.getTime() <= at && at < end.getTime());
+        assert.equal(easternDay(start), day);
+        assert.equal(easternDay(new Date(end.getTime() - 1)), day);
+        assert.notEqual(easternDay(new Date(start.getTime() - 1)), day);
+        assert.notEqual(easternDay(end), day);
+    }
+});
+
 test("tokens: daily grant, spending, winning and races", async (t) => {
     assert.match(
         process.env.DATABASE_URL || "",
@@ -81,7 +141,9 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
     const { db, dbWithAuth } = await import("@/lib/db");
     const { auth } = await import("@/lib/auth");
     const { serverOperation } = await import("@/lib/market/service");
-    const { grantDaily } = await import("@/lib/tokens/procedures");
+    const { creditTokens, grantDaily } = await import(
+        "@/lib/tokens/procedures"
+    );
     const { getTokenSummary } = await import("@/lib/tokens/summary");
     t.after(async () => {
         await db.$disconnect();
@@ -557,17 +619,19 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
     await t.test(
         "winnings add to the balance and to what was earned",
         async () => {
-            assert.deepEqual(await credit(b.id, 25), {
-                balance: 25,
-                lifetimeEarned: DAILY_GRANT + 25,
-                amount: 25,
+            // (These stay under the day's cap on what winnings add to the
+            // lifetime total, which has a test of its own below.)
+            assert.deepEqual(await credit(b.id, 15), {
+                balance: 15,
+                lifetimeEarned: DAILY_GRANT + 15,
+                amount: 15,
                 replayed: false,
             });
             // A win where only part counts as earned (the stake coming back).
-            assert.deepEqual(await credit(b.id, 10, { earned: 4 }), {
+            assert.deepEqual(await credit(b.id, 20, { earned: 4 }), {
                 balance: 35,
-                lifetimeEarned: DAILY_GRANT + 29,
-                amount: 10,
+                lifetimeEarned: DAILY_GRANT + 19,
+                amount: 20,
                 replayed: false,
             });
             // A refund is the player's own tokens: nothing earned.
@@ -575,7 +639,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 await credit(b.id, 5, { reason: "casino_refund" }),
                 {
                     balance: 40,
-                    lifetimeEarned: DAILY_GRANT + 29,
+                    lifetimeEarned: DAILY_GRANT + 19,
                     amount: 5,
                     replayed: false,
                 },
@@ -605,7 +669,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             ]);
             assert.deepEqual(await getTokenSummary(b.id), {
                 balance: 40,
-                lifetimeEarned: DAILY_GRANT + 29,
+                lifetimeEarned: DAILY_GRANT + 19,
             });
             await consistent(b.id);
             await consistent(d.id);
@@ -618,14 +682,14 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         const bet = () => debit(b.sessionId, 7, { requestId });
         assert.deepEqual(await bet(), {
             balance: 33,
-            lifetimeEarned: DAILY_GRANT + 29,
+            lifetimeEarned: DAILY_GRANT + 19,
             amount: -7,
             replayed: false,
         });
         // The reply was lost and the game server asks again.
         assert.deepEqual(await bet(), {
             balance: 33,
-            lifetimeEarned: DAILY_GRANT + 29,
+            lifetimeEarned: DAILY_GRANT + 19,
             amount: -7,
             replayed: true,
         });
@@ -671,24 +735,277 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 assert.equal(bet.reason.code, "INSUFFICIENT_TOKENS");
         assert.equal((await getTokenSummary(b.id)).balance, 13);
         // Bets, a win and a join together: every one is applied in full.
+        // (The bets come to 12 of his 13, so they fit in whatever order
+        // the five take their turns.)
         const mixed = await Promise.allSettled([
-            debit(b.sessionId, 5),
-            debit(b.sessionId, 5),
+            debit(b.sessionId, 4),
+            debit(b.sessionId, 4),
             credit(b.id, 30),
             join(b.sessionId),
-            debit(b.sessionId, 5),
+            debit(b.sessionId, 4),
         ]);
         assert.ok(mixed.every((r) => r.status === "fulfilled"));
         const joined = (mixed[3] as PromiseFulfilledResult<Joined>).value
             .granted;
         assert.equal(
             (await getTokenSummary(b.id)).balance,
-            13 - 15 + 30 + joined,
+            13 - 12 + 30 + joined,
         );
         const rows = await ledger(b.id);
         assert.ok(rows.every((row) => row.balanceAfter >= 0));
         await consistent(b.id);
     });
+
+    await t.test(
+        "casino winnings count towards the lifetime total up to a daily cap",
+        async () => {
+            assert.equal(CASINO_DAILY_EARN_CAP, 20);
+            // Dee's wins, at chosen times. Unless said otherwise the whole
+            // win is asked to count as earned.
+            const winAt = (
+                at: string,
+                amount: number,
+                extra: Record<string, unknown> = {},
+            ) =>
+                db.$transaction((tx) =>
+                    creditTokens(
+                        tx,
+                        d.id,
+                        {
+                            amount,
+                            earned: amount,
+                            reason: "casino_win",
+                            requestKey: randomUUID(),
+                            ...extra,
+                        },
+                        utc(at),
+                    ),
+                );
+            const counted = async (requestKey: string) =>
+                (
+                    await pool.query(
+                        `SELECT amount, earned FROM token_ledger
+                         WHERE "userId"=$1 AND "requestKey"=$2`,
+                        [d.id, requestKey],
+                    )
+                ).rows;
+            const start = await getTokenSummary(d.id);
+            let balance = start.balance;
+            let earned = start.lifetimeEarned;
+            const held = () => ({ balance, lifetimeEarned: earned });
+            // What Dee should hold once `paid` more tokens have arrived, of
+            // which `counts` were added to her lifetime total.
+            const after = (paid: number, counts: number) => {
+                balance += paid;
+                earned += counts;
+                return held();
+            };
+            // 15 June 2026, noon in New York (16:00 UTC). Wins under the cap
+            // count as asked: in full, or only the part above the stake.
+            assert.deepEqual(await winAt("2026-06-15T16:00:00", 12), {
+                ...after(12, 12),
+                amount: 12,
+                replayed: false,
+            });
+            assert.deepEqual(
+                await winAt("2026-06-15T16:05:00", 5, { earned: 2 }),
+                {
+                    ...after(5, 2),
+                    amount: 5,
+                    replayed: false,
+                },
+            );
+            // 14 of the day's 20 are used. A win of 10 is paid in full, and
+            // only 6 of it counts.
+            const straddling = randomUUID();
+            const straddle = (at: string, extra = {}) =>
+                winAt(at, 10, { requestKey: straddling, ...extra });
+            assert.deepEqual(await straddle("2026-06-15T17:00:00"), {
+                ...after(10, 6),
+                amount: 10,
+                replayed: false,
+            });
+            assert.deepEqual(await counted(straddling), [
+                { amount: 10, earned: 6 },
+            ]);
+            // After that, wins still pay and count for nothing more.
+            const past = randomUUID();
+            assert.deepEqual(
+                await winAt("2026-06-15T18:00:00", 7, { requestKey: past }),
+                {
+                    ...after(7, 0),
+                    amount: 7,
+                    replayed: false,
+                },
+            );
+            assert.deepEqual(await counted(past), [{ amount: 7, earned: 0 }]);
+            assert.equal(earned, start.lifetimeEarned + CASINO_DAILY_EARN_CAP);
+            // The cut-down win asked for again (its reply was lost): answered
+            // without changing anything, that day or the next, when it would
+            // otherwise have counted in full.
+            for (const at of ["2026-06-15T19:00:00", "2026-06-16T19:00:00"])
+                assert.deepEqual(await straddle(at), {
+                    ...held(),
+                    amount: 10,
+                    replayed: true,
+                });
+            assert.deepEqual(await counted(straddling), [
+                { amount: 10, earned: 6 },
+            ]);
+            // The same ID for a different win is still a mistake.
+            for (const different of [
+                { amount: 11, earned: 10 },
+                { earned: 5 },
+                { reason: "casino_refund", earned: 0 },
+            ])
+                await rejects(
+                    () => straddle("2026-06-15T19:00:00", different),
+                    409,
+                    "REQUEST_REUSED",
+                );
+            // The daily grant is not winnings: it counts in full on a day the
+            // cap is used up, and takes nothing from the cap on a day it is not.
+            assert.deepEqual(
+                await db.$transaction((tx) =>
+                    grantDaily(tx, d.id, utc("2026-06-15T20:00:00")),
+                ),
+                {
+                    ...after(DAILY_GRANT, DAILY_GRANT),
+                    granted: DAILY_GRANT,
+                    day: "2026-06-15",
+                },
+            );
+            // A refund earns nothing, capped day or not.
+            assert.deepEqual(
+                await winAt("2026-06-15T20:30:00", 5, {
+                    reason: "casino_refund",
+                    earned: 0,
+                }),
+                {
+                    ...after(5, 0),
+                    amount: 5,
+                    replayed: false,
+                },
+            );
+            // 23:59:59 in New York is already 16 June in UTC: still capped.
+            assert.deepEqual(await winAt("2026-06-16T03:59:59", 4), {
+                ...after(4, 0),
+                amount: 4,
+                replayed: false,
+            });
+            // Midnight in New York: a new day's allowance, all of it.
+            await db.$transaction((tx) =>
+                grantDaily(tx, d.id, utc("2026-06-16T04:00:00")),
+            );
+            balance += DAILY_GRANT;
+            earned += DAILY_GRANT;
+            assert.deepEqual(await winAt("2026-06-16T04:00:00", 20), {
+                ...after(20, 20),
+                amount: 20,
+                replayed: false,
+            });
+            assert.equal(
+                (await winAt("2026-06-16T04:00:01", 1)).lifetimeEarned,
+                earned,
+            );
+            balance += 1;
+            // One win larger than the whole allowance.
+            assert.deepEqual(await winAt("2026-06-20T16:00:00", 360), {
+                ...after(360, CASINO_DAILY_EARN_CAP),
+                amount: 360,
+                replayed: false,
+            });
+            // The day the clocks go back lasts 25 hours (04:00 UTC on
+            // 1 November 2026 to 05:00 UTC on the 2nd), and the cap with it.
+            assert.deepEqual(await getTokenSummary(d.id), held());
+            assert.equal(
+                (await winAt("2026-11-01T04:00:00", 20)).lifetimeEarned,
+                after(20, 20).lifetimeEarned,
+            );
+            // 23:30 that evening, 24.5 hours in.
+            assert.equal(
+                (await winAt("2026-11-02T04:30:00", 5)).lifetimeEarned,
+                after(5, 0).lifetimeEarned,
+            );
+            assert.equal(
+                (await winAt("2026-11-02T05:00:00", 5)).lifetimeEarned,
+                after(5, 5).lifetimeEarned,
+            );
+            // The day they go forward lasts 23 (05:00 UTC on 8 March 2026
+            // to 04:00 UTC on the 9th).
+            assert.equal(
+                (await winAt("2026-03-08T05:00:00", 20)).lifetimeEarned,
+                after(20, 20).lifetimeEarned,
+            );
+            assert.equal(
+                (await winAt("2026-03-09T03:59:59", 5)).lifetimeEarned,
+                after(5, 0).lifetimeEarned,
+            );
+            assert.equal(
+                (await winAt("2026-03-09T04:00:00", 5)).lifetimeEarned,
+                after(5, 5).lifetimeEarned,
+            );
+            assert.deepEqual(await getTokenSummary(d.id), held());
+            // Eight wins of 5 at the same moment on a fresh day: all are
+            // paid, and together they count for the cap and no more.
+            const raced = await Promise.all(
+                Array.from({ length: 8 }, () =>
+                    winAt("2026-07-04T16:00:00", 5),
+                ),
+            );
+            assert.ok(raced.every((r) => !r.replayed && r.amount === 5));
+            assert.deepEqual(await getTokenSummary(d.id), {
+                ...after(40, CASINO_DAILY_EARN_CAP),
+            });
+            assert.deepEqual(
+                (
+                    await pool.query(
+                        `SELECT earned, count(*)::int AS wins FROM token_ledger
+                         WHERE "userId"=$1 AND reason='casino_win'
+                           AND "createdAt" >= '2026-07-04 04:00:00'
+                           AND "createdAt" < '2026-07-05 04:00:00'
+                         GROUP BY earned ORDER BY earned`,
+                        [d.id],
+                    )
+                ).rows,
+                [
+                    { earned: 0, wins: 4 },
+                    { earned: 5, wins: 4 },
+                ],
+            );
+            // The game server's own call, on today's date. Dee won 3 earlier
+            // today; Bob's and Alice's winnings are no business of hers.
+            const today = easternDay(new Date());
+            const won = await credit(d.id, 30);
+            const more = await credit(d.id, 5, { earned: 5 });
+            if (easternDay(new Date()) === today) {
+                assert.deepEqual(won, {
+                    ...after(30, CASINO_DAILY_EARN_CAP - 3),
+                    amount: 30,
+                    replayed: false,
+                });
+                assert.deepEqual(more, {
+                    ...after(5, 0),
+                    amount: 5,
+                    replayed: false,
+                });
+            }
+            // No day's winnings counted for more than the cap.
+            assert.deepEqual(
+                (
+                    await pool.query(
+                        `SELECT 1 FROM token_ledger WHERE reason='casino_win'
+                         GROUP BY "userId",
+                           (("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'America/New_York')::date
+                         HAVING sum(earned) > $1`,
+                        [CASINO_DAILY_EARN_CAP],
+                    )
+                ).rows,
+                [],
+            );
+            await consistent(d.id);
+        },
+    );
 
     // --- Open casino bets ---
     // One roulette spin that Alice and Bob both bet on, and a later one.
@@ -703,8 +1020,8 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
 
     await t.test("a bet is held open from the moment it is paid", async () => {
         // Enough for everything below.
-        await credit(a.id, 100);
-        await credit(b.id, 100);
+        await credit(a.id, 100, { earned: 0 });
+        await credit(b.id, 100, { earned: 0 });
         const before = await getTokenSummary(a.id);
         const bet = () =>
             debit(a.sessionId, 5, { requestId: keys.first, round: spin });

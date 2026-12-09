@@ -22,6 +22,10 @@ import { randomUUID } from "node:crypto";
 // server stopped or was restarted) be refunded when it next starts. Those
 // rows are deleted as bets are settled; the ledger keeps the history.
 //
+// Casino winnings count towards the lifetime total only up to
+// CASINO_DAILY_EARN_CAP tokens per player per day. Past that a win is still
+// paid in full; it just adds nothing more to the lifetime total that day.
+//
 // Like the market procedures, these run on the internal client after the HTTP
 // adapter (serverOperation in ../market/service.ts) has authenticated the game
 // server. Never expose them through the generic model API.
@@ -32,6 +36,14 @@ export const DAILY_GRANT = 10;
 export const MAX_TOKEN_AMOUNT = 1_000_000;
 // Balances are 32-bit integer columns.
 const MAX_BALANCE = 2_147_483_647;
+/**
+ * The most that casino winnings add to a player's lifetime total in one day
+ * (a calendar day in US Eastern time, like the daily grant). The lifetime
+ * total feeds a player's level, and this keeps a lucky or a long day at the
+ * tables from deciding it. Winnings past the cap are still paid to the
+ * balance in full. The daily grant is not counted against it.
+ */
+export const CASINO_DAILY_EARN_CAP = 20;
 
 // Why a balance changed, as recorded in the ledger. They are stored as text,
 // so adding one here needs no migration. "daily_grant" is written only by
@@ -42,11 +54,16 @@ export const DEBIT_REASONS = ["casino_bet"] as const;
  * Reasons the game server may give for adding tokens, and whether the tokens
  * count towards the lifetime total unless the request says otherwise. A
  * refund returns a player's own tokens, so it earns them nothing.
+ * `dailyEarnCap` is the most that credits with this reason add to a player's
+ * lifetime total in one Eastern day; without it there is no limit.
  */
-export const CREDIT_REASONS = {
-    casino_win: { earns: true },
+export const CREDIT_REASONS: Record<
+    "casino_win" | "casino_refund",
+    { earns: boolean; dailyEarnCap?: number }
+> = {
+    casino_win: { earns: true, dailyEarnCap: CASINO_DAILY_EARN_CAP },
     casino_refund: { earns: false },
-} as const;
+};
 
 const easternDate = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/New_York",
@@ -64,6 +81,29 @@ export function easternDay(at: Date): string {
         easternDate.formatToParts(at).map((part) => [part.type, part.value]),
     );
     return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+// Midnight in New York as an instant, for a day given as "2026-12-09".
+// Midnight there is 04:00 UTC in summer time and 05:00 UTC in winter time
+// (the clocks change at 2 a.m., never at midnight), so it is whichever of
+// the two falls on that day.
+function easternMidnight(day: string): Date {
+    const summer = new Date(`${day}T04:00:00Z`);
+    return easternDay(summer) === day ? summer : new Date(`${day}T05:00:00Z`);
+}
+/**
+ * The Eastern day an instant falls on, as the instants it starts and ends
+ * (`end` is the next day's midnight, so the day is start <= t < end). A day
+ * is 23 or 25 hours long when the clocks change.
+ */
+export function easternDayBounds(at: Date): { start: Date; end: Date } {
+    const day = easternDay(at);
+    const [year, month, date] = day.split("-").map(Number);
+    // The calendar date after `day`; Date.UTC carries month and year ends.
+    const next = new Date(Date.UTC(year, month - 1, date + 1))
+        .toISOString()
+        .slice(0, 10);
+    return { start: easternMidnight(day), end: easternMidnight(next) };
 }
 
 /** A whole number of tokens from 1 to MAX_TOKEN_AMOUNT. */
@@ -142,6 +182,8 @@ async function record(
         reason: string;
         grantDay?: string;
         requestKey?: string;
+        // Left out, the database's clock is used.
+        createdAt?: Date;
     },
 ) {
     const account = await tx.$qb
@@ -200,6 +242,13 @@ export async function grantDaily(tx: Tx, userId: string, now = new Date()) {
 // player's open bets in that round are settled along with it, and there must
 // be some, so a round is never paid twice or paid after it was refunded.
 // Neither happens on a replay, which changes nothing at all.
+//
+// `earnCap` limits how much credits with this entry's reason add to the
+// lifetime total in one Eastern day (the day `earnCap.now` falls on). What
+// the entry asks to count as earned is cut down to what is left of the day's
+// allowance, possibly to nothing; the amount itself is always added in full.
+// The player's account is held while the day's total is read and the entry
+// is written, so wins arriving together cannot each take the same allowance.
 async function change(
     tx: Tx,
     userId: string,
@@ -210,6 +259,7 @@ async function change(
         requestKey: string;
     },
     bets: { open?: string; settle?: string } = {},
+    earnCap?: { cap: number; now: Date },
 ) {
     const requestKey = text(entry.requestKey, "Request ID", 100);
     const account = await lockAccount(tx, userId);
@@ -218,9 +268,16 @@ async function change(
         select: { amount: true, earned: true, reason: true },
     });
     if (before) {
+        // The same request must ask for the same thing. Under a daily cap
+        // the ledger holds what was counted, which may be less than what was
+        // asked for (and the request is not kept), so there a retry is
+        // recognised by having asked for at least as much.
+        const sameEarned = earnCap
+            ? before.earned <= entry.earned
+            : before.earned === entry.earned;
         if (
             before.amount !== entry.amount ||
-            before.earned !== entry.earned ||
+            !sameEarned ||
             before.reason !== entry.reason
         )
             fail(
@@ -229,6 +286,19 @@ async function change(
                 "Request ID was already used for different data.",
             );
         return { ...account, amount: entry.amount, replayed: true };
+    }
+    if (earnCap) {
+        const { start, end } = easternDayBounds(earnCap.now);
+        const today = await tx.tokenLedgerEntry.aggregate({
+            where: {
+                userId,
+                createdAt: { gte: start, lt: end },
+                reason: entry.reason,
+            },
+            _sum: { earned: true },
+        });
+        const left = Math.max(0, earnCap.cap - (today._sum.earned ?? 0));
+        entry = { ...entry, earned: Math.min(entry.earned, left) };
     }
     if (
         account.balance + entry.amount > MAX_BALANCE ||
@@ -242,7 +312,13 @@ async function change(
         if (settled.count === 0)
             fail(409, "BET_NOT_OPEN", "That bet has already been settled.");
     }
-    const after = await record(tx, userId, { ...entry, requestKey });
+    const after = await record(tx, userId, {
+        ...entry,
+        requestKey,
+        // The time the day's allowance was worked out for, so the entry is
+        // counted on that same day by the wins that follow.
+        ...(earnCap ? { createdAt: earnCap.now } : {}),
+    });
     if (bets.open !== undefined)
         await tx.casinoBet.create({
             data: {
@@ -253,6 +329,37 @@ async function change(
             },
         });
     return { ...after, amount: entry.amount, replayed: false };
+}
+
+/**
+ * Adds tokens to a player: a win or a refund, applied once per requestKey.
+ * `earned` is how much of the amount is asked to count towards their lifetime
+ * total. For a reason with a daily cap (casino winnings) no more of it counts
+ * than is left of the day's allowance, `now` deciding which day that is.
+ * With a `round`, the player's open bets on that round are settled as well,
+ * and there must be some.
+ */
+export async function creditTokens(
+    tx: Tx,
+    userId: string,
+    entry: {
+        amount: number;
+        earned: number;
+        reason: keyof typeof CREDIT_REASONS;
+        requestKey: string;
+        round?: string;
+    },
+    now = new Date(),
+) {
+    const { round, ...credit } = entry;
+    const cap = CREDIT_REASONS[entry.reason].dailyEarnCap;
+    return change(
+        tx,
+        userId,
+        credit,
+        { settle: round },
+        cap === undefined ? undefined : { cap, now },
+    );
 }
 
 // Gives a player back the stake of each of these open bets and settles them.
@@ -327,16 +434,18 @@ export const tokenProcedures = {
     },
     // Adds tokens to a player, who may have left the game since (a win is
     // still theirs). `earned` is how much of it counts towards their lifetime
-    // total: all of it for a win unless the caller says otherwise. With a
+    // total: all of it for a win unless the caller says otherwise, and for
+    // casino winnings no more than is left of the day's allowance
+    // (CASINO_DAILY_EARN_CAP). The amount is added in full either way. With a
     // `round`, this is what the player's bets on that round came to: it
     // settles them, and fails with BET_NOT_OPEN if they have none open there.
     tokenCredit: async ({ client, args }) => {
         const amount = tokenAmount(args.amount);
         const reason = Object.hasOwn(CREDIT_REASONS, args.reason)
-            ? CREDIT_REASONS[args.reason as keyof typeof CREDIT_REASONS]
+            ? (args.reason as keyof typeof CREDIT_REASONS)
             : fail(422, "INVALID_REASON", "Unknown reason for adding tokens.");
         const earned = tokenEarned(
-            args.earned ?? (reason.earns ? amount : 0),
+            args.earned ?? (CREDIT_REASONS[reason].earns ? amount : 0),
             amount,
         );
         const userId = text(args.userId, "Player ID");
@@ -347,17 +456,13 @@ export const tokenProcedures = {
                 select: { id: true },
             });
             if (!player) fail(404, "NOT_FOUND", "Player not found.");
-            return change(
-                tx,
-                userId,
-                {
-                    amount,
-                    earned,
-                    reason: args.reason,
-                    requestKey: args.requestKey,
-                },
-                { settle },
-            );
+            return creditTokens(tx, userId, {
+                amount,
+                earned,
+                reason,
+                requestKey: args.requestKey,
+                round: settle,
+            });
         });
     },
     // Calls one bet off: if it is open, the player gets its tokens back.
