@@ -47,7 +47,7 @@ export function SiteFooter() {
                     </p>
                 </div>
                 <nav
-                    className="flex flex-col gap-2 text-base"
+                    className="flex flex-col text-base sm:gap-2"
                     aria-label="Game"
                 >
                     <h4 className="mb-1 font-display text-lg font-extrabold">
@@ -56,7 +56,7 @@ export function SiteFooter() {
                     {gameLinks.map((l) => (
                         <Link
                             key={l.label}
-                            className="link link-hover opacity-80"
+                            className="link link-hover opacity-80 max-sm:py-2.5"
                             href={l.href}
                         >
                             {l.label}
@@ -64,7 +64,7 @@ export function SiteFooter() {
                     ))}
                 </nav>
                 <nav
-                    className="flex flex-col gap-2 text-base"
+                    className="flex flex-col text-base sm:gap-2"
                     aria-label="Company"
                 >
                     <h4 className="mb-1 font-display text-lg font-extrabold">
@@ -73,7 +73,7 @@ export function SiteFooter() {
                     {companyLinks.map((l) => (
                         <Link
                             key={l.label}
-                            className="link link-hover opacity-80"
+                            className="link link-hover opacity-80 max-sm:py-2.5"
                             href={l.href}
                         >
                             {l.label}
@@ -94,10 +94,12 @@ export function SiteFooter() {
                             required
                             placeholder="Email address"
                             aria-label="Email address"
-                            className="input join-item w-full bg-base-200"
+                            className="input join-item w-full border-base-content bg-base-200 max-sm:h-11"
                         />
                         <button
-                            className="btn btn-primary join-item"
+                            // The site-wide offset shadow and hover nudge would push the button
+                            // out of line with the input it is joined to.
+                            className="btn btn-primary join-item border-base-content shadow-none! transform-none! max-sm:h-11"
                             type="submit"
                         >
                             Join

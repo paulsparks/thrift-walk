@@ -33,7 +33,7 @@ export function WishlistRemoveButton({
         <div className="mt-3">
             <button
                 type="button"
-                className="btn btn-ghost-outline btn-block btn-sm"
+                className="btn btn-ghost-outline btn-block btn-sm max-sm:h-11"
                 aria-label={`Remove ${name} from wishlist`}
                 disabled={remove.isPending}
                 onClick={onClick}

@@ -168,7 +168,7 @@ function buildTabs({ wishlist, inventory, stores }: ProfileData): Tab[] {
                                     </p>
                                     <Link
                                         href={`/my-store?store=${encodeURIComponent(item.storeId)}`}
-                                        className="btn btn-ghost-outline btn-sm"
+                                        className="btn btn-ghost-outline btn-sm max-sm:h-11"
                                     >
                                         Manage item
                                     </Link>
@@ -280,7 +280,7 @@ export default async function Profile({
             <div className="mx-auto max-w-6xl px-6">
                 <section className="flex flex-wrap items-start gap-8 lg:flex-nowrap">
                     <div className="relative shrink-0">
-                        <div className="grid size-40 place-items-center overflow-hidden rounded-3xl border-2 border-base-content bg-base-200 shadow-[6px_6px_0_var(--color-base-content)]">
+                        <div className="grid size-32 place-items-center sm:size-40 overflow-hidden rounded-3xl border-2 border-base-content bg-base-200 shadow-[6px_6px_0_var(--color-base-content)]">
                             {data.user.image ? (
                                 <Image
                                     unoptimized
@@ -301,16 +301,16 @@ export default async function Profile({
                         </div>
                         <Link
                             href="/profile/edit"
-                            className="btn btn-primary btn-circle btn-sm absolute -right-2 -bottom-2"
+                            className="btn btn-primary btn-circle btn-sm absolute -right-2 -bottom-2 max-sm:size-11"
                             aria-label="Change profile photo"
                         >
                             <IconCamera size={16} aria-hidden="true" />
                         </Link>
                     </div>
 
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 max-sm:basis-full">
                         <div className="flex flex-wrap items-center gap-3">
-                            <h1 className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl">
+                            <h1 className="font-display text-4xl font-extrabold tracking-tight break-words sm:text-5xl">
                                 {data.user.name}
                             </h1>
                             <span className="badge badge-soft badge-lg font-semibold tracking-wide uppercase">
@@ -325,7 +325,7 @@ export default async function Profile({
                                 {data.user.bio}
                             </p>
                         )}
-                        <dl className="mt-6 flex flex-wrap gap-10">
+                        <dl className="mt-6 flex flex-wrap gap-x-8 gap-y-4 sm:gap-10">
                             {stats.map((s) => (
                                 <div
                                     key={s.label}
@@ -342,7 +342,7 @@ export default async function Profile({
                         </dl>
                     </div>
 
-                    <div className="flex items-center gap-4 lg:self-end">
+                    <div className="flex items-center gap-4 max-lg:basis-full lg:self-end">
                         <Link
                             href="/profile/edit"
                             className="btn btn-primary btn-lg"

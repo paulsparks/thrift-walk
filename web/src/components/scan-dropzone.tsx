@@ -82,7 +82,7 @@ export function ScanDropzone() {
 
     return (
         <form onSubmit={onSubmit}>
-            <div className="relative flex flex-col items-center rounded-box border-2 border-dashed border-base-content/50 bg-base-200 px-6 py-14 text-center transition-colors hover:bg-base-300/50 has-[:focus-visible]:outline-3 has-[:focus-visible]:outline-offset-4 has-[:focus-visible]:outline-accent">
+            <div className="relative flex flex-col items-center rounded-box border-2 border-dashed border-base-content/50 bg-base-200 px-4 py-10 text-center sm:px-6 sm:py-14 transition-colors hover:bg-base-300/50 has-[:focus-visible]:outline-3 has-[:focus-visible]:outline-offset-4 has-[:focus-visible]:outline-accent">
                 <input
                     ref={inputRef}
                     type="file"
@@ -126,7 +126,7 @@ export function ScanDropzone() {
                         </output>
                         <button
                             type="button"
-                            className="btn btn-ghost-outline btn-sm"
+                            className="btn btn-ghost-outline btn-sm max-sm:h-11"
                             onClick={clear}
                             disabled={uploading}
                         >
@@ -149,9 +149,9 @@ export function ScanDropzone() {
                         {files.slice(0, 6).map((f) => (
                             <li
                                 key={`${f.name}-${f.size}-${f.lastModified}`}
-                                className="badge badge-soft"
+                                className="badge badge-soft max-w-full"
                             >
-                                {f.name}
+                                <span className="truncate">{f.name}</span>
                             </li>
                         ))}
                         {files.length > 6 && (

@@ -57,13 +57,13 @@ function ApprovalCodeRow({ code }: { code: string }) {
     }
     return (
         <li className="border-base-300 border-t py-2">
-            <form action={remove} className="flex items-center gap-2">
+            <form action={remove} className="flex flex-wrap items-center gap-2">
                 <code className="mr-auto select-all text-lg tabular-nums">
                     {code}
                 </code>
                 <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm max-sm:h-11"
                     onClick={copy}
                     aria-label={`Copy code ${code}`}
                 >
@@ -71,7 +71,7 @@ function ApprovalCodeRow({ code }: { code: string }) {
                 </button>
                 <button
                     type="submit"
-                    className="btn btn-sm btn-error btn-outline"
+                    className="btn btn-sm btn-error btn-outline max-sm:h-11"
                     disabled={pending}
                     aria-label={`Delete code ${code}`}
                 >
