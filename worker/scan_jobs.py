@@ -24,6 +24,23 @@ def postgres_url(url: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
+def connect(database_url: str) -> psycopg.Connection:
+    """Open an autocommit connection whose clock reads UTC.
+
+    The web app stores times as UTC in columns that carry no time zone. Postgres
+    reads `now()` into such a column in the session's zone, so in any other zone
+    the times written here would be hours off, and the web app would see a
+    running scan as stalled (or a stalled one as running).
+    """
+    conn = psycopg.connect(postgres_url(database_url), autocommit=True)
+    try:
+        conn.execute("SET TIME ZONE 'UTC'")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def remove_job_folder(storage_root: Path, job_id: str) -> None:
     """Delete a scan's folder; ignores ids that aren't a single safe path part."""
     if JOB_ID.fullmatch(job_id):

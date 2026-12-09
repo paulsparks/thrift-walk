@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import psycopg
 import requests
@@ -13,6 +13,7 @@ from psycopg import sql
 os.environ.setdefault("PUBLIC_ORIGIN", "https://app.example.com")
 
 import runpod_dispatcher as dispatch
+import scan_jobs
 
 
 @unittest.skipUnless(os.environ.get("TEST_RUNPOD_DB_URL"), "requires disposable PostgreSQL")
@@ -103,6 +104,20 @@ class DatabaseTests(unittest.TestCase):
         self.tick()
         self.assertIsNotNone(self.conn.execute("SELECT cancelled_at FROM scan_runpod_dispatch").fetchone()[0])
 
+    def test_cancel_after_a_lost_submission_removes_the_folder_once(self):
+        self.add("job")
+        self.session.post.side_effect = requests.Timeout()
+        self.tick()
+        (self.root / "job").mkdir()
+        (self.root / "job" / "0.jpg").write_bytes(b"original")
+        self.conn.execute("UPDATE scan_job SET status='Cancelled'")
+        self.session.post.side_effect = None
+        self.tick()
+        self.assertFalse((self.root / "job").exists())
+        self.assertIsNotNone(self.conn.execute("SELECT cancelled_at FROM scan_runpod_dispatch").fetchone()[0])
+        # One submission attempt, and no cancel request for a job with no remote ID.
+        self.assertEqual(self.session.post.call_count, 1)
+
     def test_delete_during_submit_preserves_cancellation(self):
         self.add("job")
         response = self.session.post.return_value
@@ -142,6 +157,21 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT status,progress,"imagePaths","glbPath" FROM scan_job').fetchone(), ("Completed", 100, [], "job/model.glb"))
         self.assertFalse((folder / "0.jpg").exists())
         self.assertTrue((folder / "model.glb").exists())
+
+
+@unittest.skipUnless(os.environ.get("TEST_RUNPOD_DB_URL"), "requires disposable PostgreSQL")
+class ClockTests(unittest.TestCase):
+    def test_times_are_written_in_utc_whatever_zone_the_session_starts_in(self):
+        # libpq starts the session in this zone, as a non-UTC server would.
+        with patch.dict(os.environ, {"PGTZ": "America/Chicago"}):
+            with psycopg.connect(os.environ["TEST_RUNPOD_DB_URL"]) as plain:
+                self.assertEqual(plain.execute("SHOW TimeZone").fetchone()[0], "America/Chicago")
+            with scan_jobs.connect(os.environ["TEST_RUNPOD_DB_URL"]) as conn:
+                # What the worker writes into a column without a time zone.
+                drift = conn.execute(
+                    "SELECT abs(extract(epoch from now()::timestamp - (now() AT TIME ZONE 'UTC')))"
+                ).fetchone()[0]
+        self.assertEqual(drift, 0)
 
 
 if __name__ == "__main__": unittest.main()

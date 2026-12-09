@@ -1,5 +1,14 @@
 import { db } from "@/lib/db";
 
+// The failures this file writes. Each one moves the job's updatedAt, so they
+// must not be read back as the worker having done something. (The dispatcher
+// words two of them the same way; a live one also claims and advances jobs.)
+const EXPIRED =
+    "Cloud scan expired before a complete model was received. Please try a new scan.";
+const NEVER_STARTED =
+    "The scanner did not start within 3 minutes. Please try a new scan.";
+const STOPPED = "The scanner stopped responding. Please try a new scan.";
+
 /** A stopped dispatcher must not leave scans active indefinitely. */
 export async function expireScans(ownerId: string) {
     const now = Date.now();
@@ -31,7 +40,7 @@ export async function expireScans(ownerId: string) {
             },
             data: {
                 status: "Failed",
-                error: "Cloud scan expired before a complete model was received. Please try a new scan.",
+                error: EXPIRED,
             },
         });
     if (dispatches.length)
@@ -44,7 +53,7 @@ export async function expireScans(ownerId: string) {
             },
             data: {
                 status: "Failed",
-                error: "The scanner did not start within 3 minutes. Please try a new scan.",
+                error: NEVER_STARTED,
             },
         });
     // Not owner-scoped: other users' stuck jobs count toward the global
@@ -52,7 +61,7 @@ export async function expireScans(ownerId: string) {
     const stale = new Date(now - 61 * 60_000);
     const stopped = {
         status: "Failed" as const,
-        error: "The scanner stopped responding. Please try a new scan.",
+        error: STOPPED,
     };
     // The worker refreshes updatedAt as a Processing job advances.
     await db.scanJob.updateMany({
@@ -64,10 +73,18 @@ export async function expireScans(ownerId: string) {
     // jobs when the worker has not claimed, advanced, finished or failed
     // anything in that time. Both backends stop a scan after 5 minutes, so a
     // live worker always touches some job well within this window.
+    // A job failed from here says nothing about the worker, or one stalled job
+    // would keep every waiting job alive for another hour.
     const workerActive = await db.scanJob.findFirst({
         where: {
-            status: { in: ["Processing", "Completed", "Failed"] },
             updatedAt: { gte: stale },
+            OR: [
+                { status: { in: ["Processing", "Completed"] } },
+                {
+                    status: "Failed",
+                    error: { notIn: [EXPIRED, NEVER_STARTED, STOPPED] },
+                },
+            ],
         },
         select: { id: true },
     });

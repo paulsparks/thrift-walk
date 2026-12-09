@@ -57,6 +57,12 @@ test("marketplace authorization, persistence and races", async (t) => {
     const databaseName = `market_test_${randomUUID().replaceAll("-", "")}`;
     const admin = new Pool({ connectionString: process.env.DATABASE_URL });
     await admin.query(`CREATE DATABASE "${databaseName}"`);
+    // Times are stored as UTC without a zone. A server whose own zone is ahead
+    // of UTC would see every fresh ticket as expired unless the app pins its
+    // sessions to UTC, so run everything against one.
+    await admin.query(
+        `ALTER DATABASE "${databaseName}" SET timezone TO 'Asia/Tokyo'`,
+    );
     const url = new URL(process.env.DATABASE_URL as string);
     url.pathname = `/${databaseName}`;
     process.env.DATABASE_URL = url.href;
@@ -1188,6 +1194,15 @@ test("marketplace authorization, persistence and races", async (t) => {
                     401,
                 );
                 assert.equal((await call("server/world", {})).status, 403);
+                // Names every object inherits are not operations.
+                for (const op of ["constructor", "toString", "__proto__"]) {
+                    const unknown = await call(op, {});
+                    assert.equal(unknown.status, 405, op);
+                    assert.equal(
+                        (await unknown.json()).code,
+                        "METHOD_NOT_ALLOWED",
+                    );
+                }
                 const invalid = await call("item", {
                     storeId: duplicated[0].id,
                     requestId: randomUUID(),
@@ -1495,6 +1510,54 @@ test("marketplace authorization, persistence and races", async (t) => {
         },
     );
     await t.test(
+        "waiting scans expire with a stopped worker, not behind a live one",
+        async () => {
+            const { expireScans } = await import("@/lib/scan-lifecycle");
+            const make = (status: "Pending" | "Processing" | "Completed") =>
+                db.scanJob.create({
+                    data: {
+                        name: "Expiry test",
+                        ownerId: b.id,
+                        status,
+                        progress: 1,
+                        imagePaths: ["expiry/0.jpg"],
+                    },
+                });
+            const status = async (id: string) =>
+                (await db.scanJob.findUniqueOrThrow({ where: { id } })).status;
+            // Last touched this long ago, in the UTC the app stores.
+            const touch = (hours: number, ids?: string[]) =>
+                pool.query(
+                    `UPDATE scan_job SET "updatedAt" = timezone('utc', now()) - make_interval(hours => $2)
+                     WHERE $1::text[] IS NULL OR id = ANY($1)`,
+                    [ids ?? null, hours],
+                );
+            // Nothing from the earlier tests may pass for a live worker.
+            await touch(2);
+            const running = await make("Processing");
+            const waiting = await make("Pending");
+            await touch(2, [running.id, waiting.id]);
+            await expireScans(a.id);
+            assert.equal(await status(running.id), "Failed");
+            assert.equal(await status(waiting.id), "Failed");
+            // The ORM leaves updatedAt alone on a bulk update today. Should it
+            // start stamping them, a job failed from the web must still not
+            // pass for the worker's own doing.
+            await touch(0, [running.id]);
+            const later = await make("Pending");
+            await touch(2, [later.id]);
+            await expireScans(a.id);
+            assert.equal(await status(later.id), "Failed");
+            // A worker that finished something recently is alive: keep waiting.
+            await make("Completed");
+            const queued = await make("Pending");
+            await touch(2, [queued.id]);
+            await expireScans(a.id);
+            assert.equal(await status(queued.id), "Pending");
+            await db.scanJob.deleteMany({ where: { name: "Expiry test" } });
+        },
+    );
+    await t.test(
         "scan items enforce ownership, survive placement, and protect their models",
         async () => {
             const models = await import("@/app/api/media/models/[id]/route");
@@ -1794,7 +1857,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 abandoned = randomUUID();
             for (const id of [attached, abandoned])
                 await pool.query(
-                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,now()-interval '25 hours')`,
+                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,timezone('utc',now())-interval '25 hours')`,
                     [id, a.id],
                 );
             await attaching.query("BEGIN");

@@ -148,6 +148,12 @@ func cookie_headers() -> PackedStringArray:
 	return PackedStringArray(["Cookie: " + "; ".join(pairs)])
 
 
+## Whether a failed request says the backend could not be reached or is briefly
+## down (restarting, overloaded), rather than that it answered "no".
+func is_outage(status: int) -> bool:
+	return status == 0 or status == 408 or status == 429 or status >= 500
+
+
 func validate() -> Dictionary:
 	var result := await request("/api/market/session")
 	if (result.status as int) == 200:

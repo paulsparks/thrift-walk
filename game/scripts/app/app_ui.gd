@@ -27,6 +27,8 @@ var _wishlist_known := false
 var _detail_generation := 0
 var _session_check := false
 var _next_session_check := 0
+# Session checks in a row that could not reach the backend.
+var _session_misses := 0
 var _scroll := 0
 var _inventory_scroll: ScrollContainer
 var _error := ""
@@ -945,5 +947,15 @@ func _validate_session() -> void:
 	_next_session_check = Time.get_ticks_msec() + 25000
 	var result := await Api.validate()
 	_session_check = false
-	if (result.status as int) not in [200, 401] and InputMode.mode != InputMode.Mode.LOGIN:
-		_connection_error("Session validation unavailable. Reconnect to retry.")
+	var status := result.status as int
+	if status in [200, 401] or InputMode.mode == InputMode.Mode.LOGIN:
+		_session_misses = 0
+		return
+	# The backend restarting is not a reason to leave the mall: look again soon,
+	# and give up only when it stays away. The game server keeps its own watch.
+	if Api.is_outage(status) and _session_misses < 2:
+		_session_misses += 1
+		_next_session_check = Time.get_ticks_msec() + 5000
+		return
+	_session_misses = 0
+	_connection_error("Session validation unavailable. Reconnect to retry.")

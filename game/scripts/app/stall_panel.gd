@@ -9,6 +9,10 @@ extends RefCounted
 var _stall_id := ""
 var _stores: Array = []
 var _stores_loading := false
+# Whether the list above has been fetched since the sign was opened. Until it
+# has, an empty list does not mean the player has no store.
+var _stores_known := false
+var _stores_failed := false
 var _load_serial := 0
 var _command: Dictionary = {}
 var _serial := 0
@@ -27,11 +31,11 @@ func open(stall_id: String) -> void:
 	# Drop any store list still loading for a previously opened sign.
 	_load_serial += 1
 	_stores_loading = false
+	_stores_known = false
+	_stores_failed = false
 	InputMode.set_mode(InputMode.Mode.STALL)
-	if Market.stalls.has(stall_id) or not Market.my_stall().is_empty():
-		_render()
-	else:
-		_load_stores()
+	# Fetches the store list first if the stall is free to claim.
+	_render()
 
 
 ## Forgets everything, for sign-out or an account change.
@@ -40,6 +44,8 @@ func clear() -> void:
 	_stores.clear()
 	_load_serial += 1
 	_stores_loading = false
+	_stores_known = false
+	_stores_failed = false
 	_command.clear()
 	_serial += 1
 	_busy = false
@@ -92,6 +98,11 @@ func _render() -> void:
 		AppUI.open_panel("Stall " + _number(_stall_id))
 		AppUI.label("%s has set up shop here." % str(claim.get("storeName", "Another store")))
 		return
+	if _needs_stores(claim):
+		# The stall can be free without the list having been asked for: the
+		# player just gave it up, or its owner left while the sign was open.
+		_load_stores()
+		return
 	var status := AppUI.open_panel(
 		str(claim.get("storeName", "Your stall")) if mine else "Claim stall " + _number(_stall_id)
 	)
@@ -102,6 +113,18 @@ func _render() -> void:
 		_render_free()
 	if _busy or _stores_loading:
 		AppUI.show_loading()
+
+
+## Whether the panel is about to offer the stall without knowing the player's
+## stores. One failed fetch is enough: after that the player asks again.
+func _needs_stores(claim: Dictionary) -> bool:
+	return (
+		claim.is_empty()
+		and Market.my_stall().is_empty()
+		and not _stores_known
+		and not _stores_loading
+		and not _stores_failed
+	)
 
 
 func _render_free() -> void:
@@ -118,6 +141,9 @@ func _render_free() -> void:
 		)
 	elif _stores_loading:
 		pass
+	elif not _stores_known:
+		AppUI.label("Your stores could not be loaded.")
+		AppUI.button("Try again", _load_stores, null, _busy, true)
 	elif _stores.is_empty():
 		AppUI.label("You need a store before you can claim a stall. Create one on the website.")
 		AppUI.button(
@@ -194,6 +220,7 @@ func _load_stores() -> void:
 	_load_serial += 1
 	var serial := _load_serial
 	_stores_loading = true
+	_stores_failed = false
 	_error = ""
 	_render()
 	var result := await Api.request("/api/market/stores")
@@ -202,7 +229,9 @@ func _load_stores() -> void:
 	_stores_loading = false
 	if (result.status as int) == 200:
 		_stores = result.data.stores
+		_stores_known = true
 	else:
+		_stores_failed = true
 		_error = Api.message(result)
 	if _showing():
 		_render()

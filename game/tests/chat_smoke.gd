@@ -37,6 +37,10 @@ func _check_filter() -> void:
 	# Whole words only: these merely contain a blocked word.
 	for innocent: String in ["Scunthorpe", "class", "shitake", "assassin", "cockpit", "spice"]:
 		check(ChatFilter.mask(innocent) == innocent, innocent + " is left alone")
+	# Ordinary words that a blocked word plus an ending spells.
+	var stall_talk := "Selling spicy noodles, spices and spiced tea. Sp1cy! Spiiicy!"
+	check(ChatFilter.mask(stall_talk) == stall_talk, "food words are left alone")
+	check(ChatFilter.mask("spics") == "*****", "the slur's own plural is still masked")
 	check(ChatFilter.mask("") == "", "empty text")
 	check(ChatFilter.mask("…shit…") == "…****…", "punctuation around a word")
 

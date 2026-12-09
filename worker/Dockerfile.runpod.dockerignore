@@ -5,6 +5,7 @@
 !worker/blender.py
 !worker/diagnostics.py
 !worker/photo_texture.py
+!worker/volume.py
 !worker/test_photo_texture.py
 !worker/preview.py
 !worker/render_preview.py

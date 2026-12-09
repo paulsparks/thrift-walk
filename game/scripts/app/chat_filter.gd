@@ -7,7 +7,8 @@ extends RefCounted
 ## asterisks. The filter is deliberately basic: it matches whole words, with
 ## common endings and digit-for-letter spellings, so ordinary words that merely
 ## contain a blocked one ("class", "Scunthorpe") are left alone. Add words to
-## BLOCKED in lower case.
+## BLOCKED in lower case, and to ALLOWED any ordinary word that a blocked one
+## plus an ending then spells.
 
 const BLOCKED: Array[String] = [
 	"asshole",
@@ -39,6 +40,8 @@ const BLOCKED: Array[String] = [
 	"wetback",
 	"whore",
 ]
+# Ordinary words that a blocked word plus an ending happens to spell.
+const ALLOWED: Array[String] = ["spiced", "spices", "spicing", "spicy"]
 # Endings a blocked word may carry ("fucking", "bitches", "retarded").
 const ENDINGS: Array[String] = ["", "s", "es", "ed", "er", "ers", "ing", "in", "y"]
 # Digits and symbols commonly typed in place of letters.
@@ -97,6 +100,8 @@ static func is_blocked(word: String) -> bool:
 		plain += str(LOOKALIKES.get(character, character))
 	# "fuuuuck" and "shiiit" are read with the stretched letter once or twice.
 	for candidate: String in [plain, _squeeze(plain, 1), _squeeze(plain, 2)]:
+		if candidate in ALLOWED:
+			continue
 		for ending in ENDINGS:
 			if candidate.ends_with(ending):
 				var stem := candidate.left(candidate.length() - ending.length())

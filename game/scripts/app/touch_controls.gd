@@ -38,6 +38,11 @@ var _fingers: Dictionary = {}
 var _lookers: Dictionary = {}
 var _stick_finger := -1
 var _stick := Vector2.ZERO
+# Whether the stick, or the jump button, is holding its actions down. Only then
+# are they these controls' to release: on a computer the same actions belong
+# to keys, and letting go of them would stop a player who is holding W.
+var _pushing := false
+var _jumping := false
 var _running := false
 var _ducking := false
 var _fullscreen := false
@@ -70,10 +75,13 @@ func _reset() -> void:
 	_lookers.clear()
 	_stick_finger = -1
 	_move(Vector2.ZERO)
+	_hold_jump(false)
+	if _running:
+		Input.action_release("sprint")
+	if _ducking:
+		Input.action_release("crouch")
 	_running = false
 	_ducking = false
-	for action: String in ["jump", "sprint", "crouch"]:
-		Input.action_release(action)
 	queue_redraw()
 
 
@@ -209,7 +217,7 @@ func _finger_up(finger: int, point: Vector2) -> void:
 func _pressed(button: String) -> void:
 	match button:
 		"jump":
-			Input.action_press("jump")
+			_hold_jump(true)
 		"run":
 			_running = not _running
 			_hold("sprint", _running)
@@ -222,7 +230,7 @@ func _pressed(button: String) -> void:
 ## fullscreen is only allowed by browsers at that moment, not on touch-down.
 func _released(button: String, on_button: bool) -> void:
 	if button == "jump":
-		Input.action_release("jump")
+		_hold_jump(false)
 	if not on_button:
 		return
 	match button:
@@ -253,6 +261,14 @@ func _released(button: String, on_button: bool) -> void:
 			InputMode.store_requested.emit()
 
 
+func _hold_jump(down: bool) -> void:
+	if down:
+		Input.action_press("jump")
+	elif _jumping:
+		Input.action_release("jump")
+	_jumping = down
+
+
 func _hold(action: String, down: bool) -> void:
 	if down:
 		Input.action_press(action)
@@ -268,6 +284,9 @@ func _move(offset: Vector2) -> void:
 	var push := Vector2.ZERO
 	if _stick.length() > STICK_SLACK:
 		push = _stick.normalized() * (0.5 + 0.5 * _stick.length())
+	if push == Vector2.ZERO and not _pushing:
+		return
+	_pushing = push != Vector2.ZERO
 	_axis("left", "right", push.x)
 	_axis("forwards", "backwards", push.y)
 
