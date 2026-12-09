@@ -22,6 +22,7 @@ export type Store = $ModelResult<$Schema, "Store">;
 export type ImageAsset = $ModelResult<$Schema, "ImageAsset">;
 export type ItemPlacement = $ModelResult<$Schema, "ItemPlacement">;
 export type StallClaim = $ModelResult<$Schema, "StallClaim">;
+export type StallLayoutItem = $ModelResult<$Schema, "StallLayoutItem">;
 export type GameTicket = $ModelResult<$Schema, "GameTicket">;
 export type MarketRequest = $ModelResult<$Schema, "MarketRequest">;
 export type MarketRate = $ModelResult<$Schema, "MarketRate">;

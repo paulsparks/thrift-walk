@@ -792,6 +792,12 @@ export class SchemaType implements SchemaDef {
                     optional: true,
                     relation: { opposite: "item" },
                 },
+                stallLayout: {
+                    name: "stallLayout",
+                    type: "StallLayoutItem",
+                    optional: true,
+                    relation: { opposite: "item" },
+                },
             },
             attributes: [
                 {
@@ -1148,6 +1154,12 @@ export class SchemaType implements SchemaDef {
                 stallClaims: {
                     name: "stallClaims",
                     type: "StallClaim",
+                    array: true,
+                    relation: { opposite: "store" },
+                },
+                stallLayout: {
+                    name: "stallLayout",
+                    type: "StallLayoutItem",
                     array: true,
                     relation: { opposite: "store" },
                 },
@@ -1628,6 +1640,137 @@ export class SchemaType implements SchemaDef {
             uniqueFields: {
                 stallId: { type: "String" },
                 userId: { type: "String" },
+            },
+        },
+        StallLayoutItem: {
+            name: "StallLayoutItem",
+            fields: {
+                itemId: {
+                    name: "itemId",
+                    type: "String",
+                    id: true,
+                    attributes: [
+                        { name: "@id" },
+                    ] as readonly AttributeApplication[],
+                    foreignKeyFor: ["item"] as readonly string[],
+                },
+                item: {
+                    name: "item",
+                    type: "Item",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("itemId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "stallLayout",
+                        fields: ["itemId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                storeId: {
+                    name: "storeId",
+                    type: "String",
+                    foreignKeyFor: ["store"] as readonly string[],
+                },
+                store: {
+                    name: "store",
+                    type: "Store",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("storeId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "stallLayout",
+                        fields: ["storeId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                surface: {
+                    name: "surface",
+                    type: "String",
+                },
+                x: {
+                    name: "x",
+                    type: "Float",
+                },
+                y: {
+                    name: "y",
+                    type: "Float",
+                },
+                z: {
+                    name: "z",
+                    type: "Float",
+                },
+                yaw: {
+                    name: "yaw",
+                    type: "Float",
+                },
+            },
+            attributes: [
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("storeId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("stall_layout_item"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["itemId"],
+            uniqueFields: {
+                itemId: { type: "String" },
             },
         },
         GameTicket: {
@@ -2350,6 +2493,10 @@ export class SchemaType implements SchemaDef {
                 storeName: {
                     name: "storeName",
                     type: "String",
+                },
+                restored: {
+                    name: "restored",
+                    type: "Int",
                 },
             },
         },

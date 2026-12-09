@@ -44,9 +44,29 @@ TARGET_TRIANGLES = int(os.environ.get("SCAN_TARGET_TRIANGLES", "6000"))
 # that noise so the decimator can collapse flat areas into a few big triangles.
 # 0 turns it off; higher is flatter (and rounds sharp edges slightly more).
 SMOOTH_ITERATIONS = int(os.environ.get("SCAN_SMOOTHING", "10"))
-POISSON_DEPTH = 7  # surface detail before decimation (8 = finer, slower, heavier)
+# Surface detail before decimation: each step up doubles the grid. 8 is a little
+# crisper on well-photographed sides but slower, and it also keeps the noise on
+# sides the photos only glanced at.
+POISSON_DEPTH = int(os.environ.get("SCAN_POISSON_DEPTH", "7"))
+if not 6 <= POISSON_DEPTH <= 9:
+    raise ValueError("SCAN_POISSON_DEPTH must be between 6 and 9")
 # Smoothing passes on the final low-poly mesh, to even out jagged vertices.
 SMOOTH_FINAL_ITERATIONS = int(os.environ.get("SCAN_VERTEX_SMOOTHING", "2"))
+# The item is resampled on a grid this many cells across its own diagonal,
+# however much floor the photos also show. Finer keeps the noise on sides the
+# photos only glanced at; coarser rounds off edges.
+ITEM_VOXELS = 150
+# How the surface is built. "carve" uses the photos' depth maps and what they
+# saw through (see volume.py); "poisson" fits a smooth surface to the merged
+# points alone, and is what a scan without camera records falls back to.
+MESHER = os.environ.get("SCAN_MESHER", "carve")
+if MESHER not in ("carve", "poisson"):
+    raise ValueError("SCAN_MESHER must be carve or poisson")
+# Cells across the item's diagonal on the carving grid.
+CARVE_CELLS = int(os.environ.get("SCAN_CARVE_CELLS", "200"))
+# Scanned points in this lowest share of the item's height are not trusted for
+# colour: see _carve_mesh.
+FLOOR_BAND = 0.3
 POISSON_THREADS = int(os.environ.get("SCAN_POISSON_THREADS", "8"))
 if POISSON_THREADS < 1:
     raise ValueError("SCAN_POISSON_THREADS must be positive")
@@ -158,6 +178,47 @@ def _alignment_progress(module, report: ProgressFn):
             setattr(module, name, function)
 
 
+# Similarity values (4 bytes each) computed per step of the matching search.
+MATCH_CELLS = 1 << 26
+
+
+@contextmanager
+def _fast_matching():
+    """Speed up MASt3R's descriptor matching without modifying its checkout.
+
+    Upstream finds each query's best match by walking the other image in
+    8192-pixel blocks and merging the partial results one small GPU call at a
+    time; that bookkeeping takes longer than the network itself. Scoring whole
+    rows of queries at once gives the same matches in a fraction of the calls.
+    Only the dot-product search used during alignment is replaced, and only
+    the query side: the alignment discards the reverse direction.
+    """
+    import torch
+
+    from mast3r import fast_nn
+
+    original = fast_nn.bruteforce_reciprocal_nns
+
+    @torch.no_grad()
+    def nearest(A, B, device="cuda", block_size=None, dist="l2"):
+        if dist != "dot" or len(A) == 0:
+            return original(A, B, device=device, block_size=block_size, dist=dist)
+        A = torch.as_tensor(A, device=device)
+        B = torch.as_tensor(B, device=device)
+        rows = max(1, MATCH_CELLS // len(B))
+        best = [
+            (A[start : start + rows] @ B.T).argmax(dim=1)
+            for start in range(0, len(A), rows)
+        ]
+        return torch.cat(best).cpu().numpy(), None
+
+    fast_nn.bruteforce_reciprocal_nns = nearest
+    try:
+        yield
+    finally:
+        fast_nn.bruteforce_reciprocal_nns = original
+
+
 # --------------------------------------------------------------------------
 # 1. Input images
 # --------------------------------------------------------------------------
@@ -248,8 +309,13 @@ def reconstruct_point_cloud(
     *,
     photo_views: list | None = None,
     original_paths: Sequence[Path] | None = None,
+    viewpoints: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run MASt3R on the photos. Returns (points Nx3, colours Nx3 in 0..1).
+
+    When given, `photo_views` receives one camera record per photo for
+    texturing, and `viewpoints` receives a single Nx3 array holding the
+    position of the camera that saw each returned point.
 
     This follows the flow of worker/mast3r/mast3r/demo.py
     (get_reconstructed_scene + _convert_scene_output_to_glb). If a MASt3R
@@ -269,7 +335,7 @@ def reconstruct_point_cloud(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     report(10)
-    with _alignment_progress(sparse_ga, report):
+    with _fast_matching(), _alignment_progress(sparse_ga, report):
         scene = sparse_ga.sparse_global_alignment(
             image_files,
             pairs,
@@ -308,9 +374,29 @@ def reconstruct_point_cloud(
         )
     report(59)
 
+    all_points, all_colours, cameras = fuse_views(
+        pts3d, confs, colours, to_numpy(scene.get_im_poses())
+    )
+    if viewpoints is not None:
+        viewpoints.append(cameras)
+    return all_points, all_colours
+
+
+def fuse_views(
+    pts3d, confs, colours, camera_to_world
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge every view's confident points.
+
+    Returns (points Nx3, colours Nx3 in 0..1, cameras Nx3). `cameras` is the
+    position of the camera that saw each point, which later tells the mesher
+    which side of the surface is the outside.
+    """
     points: list[np.ndarray] = []
     rgb: list[np.ndarray] = []
-    for view_pts, view_conf, view_rgb in zip(pts3d, confs, colours, strict=True):
+    cameras: list[np.ndarray] = []
+    for view_pts, view_conf, view_rgb, pose in zip(
+        pts3d, confs, colours, camera_to_world, strict=True
+    ):
         pts = np.asarray(view_pts).reshape(-1, 3)
         col = np.asarray(view_rgb).reshape(-1, 3)
         keep = np.asarray(view_conf).reshape(-1) > MIN_CONFIDENCE
@@ -319,19 +405,22 @@ def reconstruct_point_cloud(
                 "MASt3R returned points, colours and confidences of different "
                 "sizes. Compare with worker/mast3r/mast3r/demo.py."
             )
+        keep &= np.isfinite(pts).all(axis=1)
         points.append(pts[keep])
         rgb.append(col[keep])
+        centre = np.asarray(pose, dtype=np.float32)[:3, 3]
+        cameras.append(np.broadcast_to(centre, (int(keep.sum()), 3)))
 
     all_points = np.concatenate(points)
     all_colours = np.concatenate(rgb).astype(np.float64)
-    if all_colours.max() > 1.0:  # tolerate 0..255 input
+    if all_colours.size and all_colours.max() > 1.0:  # tolerate 0..255 input
         all_colours /= 255.0
     if len(all_points) < 1000:
         raise RuntimeError(
             "Too few 3D points were reconstructed. Try more photos with more "
             "overlap, even lighting and a non-shiny item."
         )
-    return all_points, np.clip(all_colours, 0.0, 1.0)
+    return all_points, np.clip(all_colours, 0.0, 1.0), np.concatenate(cameras)
 
 
 # --------------------------------------------------------------------------
@@ -339,45 +428,132 @@ def reconstruct_point_cloud(
 # --------------------------------------------------------------------------
 
 
-def _close_bottom(pcd, plane: np.ndarray, voxel: float):
+def _extent(points: np.ndarray) -> float:
+    """Size of a cloud, ignoring the stray 1% at either end of each axis."""
+    low, high = np.percentile(points, [1, 99], axis=0)
+    return float(np.linalg.norm(high - low))
+
+
+def _find_support(pcd, voxel: float) -> tuple[np.ndarray, float] | None:
+    """Find the table or floor the item stands on, if one dominates the scan.
+
+    Returns (plane, cut). `plane` is (a, b, c, d) with a unit normal pointing
+    from the surface towards the item, so `points @ plane[:3] + plane[3]` is the
+    height above it. Everything up to `cut` belongs to the surface: a hard table
+    is flat and loses very little, a carpet's pile needs more.
+    """
+    (a, b, c, d), _ = pcd.voxel_down_sample(voxel).segment_plane(
+        distance_threshold=voxel * 3, ransac_n=3, num_iterations=2000
+    )
+    scale = float(np.linalg.norm([a, b, c]))
+    normal, d = np.array([a, b, c]) / scale, d / scale
+    points = np.asarray(pcd.points)
+    height = points @ normal + d
+    on_plane = np.abs(height) < voxel * 3
+    if on_plane.mean() <= 0.4:  # only if a big flat surface is most of the cloud
+        return None
+
+    # RANSAC fitted three points; refit to everything it explains.
+    inliers = points[on_plane][:: max(1, int(on_plane.sum()) // 200_000)]
+    centre = inliers.mean(axis=0)
+    _, axes = np.linalg.eigh(np.cov((inliers - centre).T))
+    refined = axes[:, 0] if axes[:, 0] @ normal >= 0 else -axes[:, 0]
+    normal, d = refined, -float(refined @ centre)
+    height = points @ normal + d
+    above = height[np.abs(height) >= voxel * 3]
+    if len(above) and np.median(above) < 0:  # +normal points at the item
+        normal, d, height = -normal, -d, -height
+
+    near = height[np.abs(height) < voxel * 3]
+    middle = float(np.median(near))
+    spread = 1.4826 * float(np.median(np.abs(near - middle)))  # robust sigma
+    cut = float(np.clip(5 * spread, voxel, voxel * 3))
+    log.info(
+        "Removing support plane (%.0f%% of points, roughness %.2f voxels, cut %.2f)",
+        on_plane.mean() * 100,
+        spread / voxel,
+        cut / voxel,
+    )
+    return np.array([*normal, d - middle]), cut
+
+
+def _footprint(uv: np.ndarray, cell: float) -> np.ndarray:
+    """Grid points (Mx2) covering the outline that `uv` (Nx2) traces on the table.
+
+    A convex hull of the raw points reaches out to every stray point near the
+    floor and gives the item a brim. Rasterising first lets thin spurs and
+    loose fragments be dropped; the hull is only the fallback for outlines
+    that are not closed (a side the camera never saw).
+    """
+    from scipy import ndimage
+    from scipy.spatial import Delaunay
+
+    pad = 4
+    cell = max(cell, float(np.ptp(uv, axis=0).max()) / 2000)  # bound the grid
+    origin = uv.min(axis=0) - pad * cell
+    index = np.floor((uv - origin) / cell).astype(int)
+    grid = np.zeros(index.max(axis=0) + pad + 1, dtype=bool)
+    grid[index[:, 0], index[:, 1]] = True
+
+    # A full 3x3 neighbourhood: the default cross cannot bridge a gap in a line
+    # one cell thick, which is what a sparsely sampled edge rasterises to.
+    outline = ndimage.binary_closing(
+        grid, structure=np.ones((3, 3), bool), iterations=2
+    )
+    solid = ndimage.binary_fill_holes(outline)
+    core = ndimage.binary_opening(solid, iterations=3)
+    labels, count = ndimage.label(core)
+    if count and core.sum() >= 0.5 * solid.sum():
+        sizes = ndimage.sum(core, labels, range(1, count + 1))
+        cells = np.argwhere(labels == 1 + int(np.argmax(sizes)))
+    else:
+        labels, count = ndimage.label(outline)
+        sizes = ndimage.sum(outline, labels, range(1, count + 1))
+        large = 1 + np.flatnonzero(sizes >= 0.05 * outline.sum())
+        corners = np.argwhere(np.isin(labels, large))
+        if len(corners) < 3:
+            return np.empty((0, 2))
+        try:
+            hull = Delaunay(corners)
+        except Exception:  # noqa: BLE001 - degenerate (collinear) outline
+            return np.empty((0, 2))
+        every = np.argwhere(np.ones_like(grid))
+        cells = every[hull.find_simplex(every) >= 0]
+    return origin + (cells + 0.5) * cell
+
+
+def _close_bottom(pcd, plane: np.ndarray, level: float, voxel: float):
     """Add points across the item's footprint on the support surface.
 
     The camera never sees the underside, so without this Poisson leaves the
-    bottom open (or trims it away as unsupported).
+    bottom open or bulges out below the item.
     """
     import open3d as o3d
-    from scipy.spatial import Delaunay
 
-    normal, d = plane[:3].copy(), float(plane[3])
+    normal, d = plane[:3], float(plane[3])
     pts = np.asarray(pcd.points)
-    height = pts @ normal + d  # signed distance from the support plane
-    if np.median(height) < 0:  # make +normal point from the table up to the item
-        normal, d, height = -normal, -d, -height
-
+    height = pts @ normal + d
     low_part = height <= np.percentile(height, 25)
     base = pts[low_part]
     base_colour = np.asarray(pcd.colors)[low_part].mean(axis=0)
 
-    # 2D coordinates on the plane, then fill the footprint's convex hull.
+    # 2D coordinates on the plane.
     u = np.cross(normal, [1.0, 0.0, 0.0] if abs(normal[0]) < 0.9 else [0.0, 1.0, 0.0])
     u /= np.linalg.norm(u)
     v = np.cross(normal, u)
-    uv = np.column_stack([base @ u, base @ v])
-    lo, hi = uv.min(axis=0), uv.max(axis=0)
-    gu, gv = np.meshgrid(np.arange(lo[0], hi[0], voxel), np.arange(lo[1], hi[1], voxel))
-    grid = np.column_stack([gu.ravel(), gv.ravel()])
-    grid = grid[Delaunay(uv).find_simplex(grid) >= 0]
+    grid = _footprint(np.column_stack([base @ u, base @ v]), voxel)
     if len(grid) == 0:
         return pcd
 
     origin = -d * normal  # a point on the plane
-    level = voxel * 3  # same distance the plane was cut at
     fill = origin + grid[:, :1] * u + grid[:, 1:] * v + level * normal
     log.info("Closing the bottom with %d points", len(fill))
 
     bottom = o3d.geometry.PointCloud()
     bottom.points = o3d.utility.Vector3dVector(fill)
     bottom.colors = o3d.utility.Vector3dVector(np.tile(base_colour, (len(fill), 1)))
+    if pcd.has_normals():  # the underside is "seen" from below
+        bottom.normals = o3d.utility.Vector3dVector(np.tile(-normal, (len(fill), 1)))
     return pcd + bottom
 
 
@@ -446,25 +622,12 @@ def _stand_on_bottom(
     return vertices - shift
 
 
-def _close_holes(
-    vertices: np.ndarray,
-    triangles: np.ndarray,
-    colours: np.ndarray,
-    max_fraction: float = 0.05,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Patch holes and drop unused vertices.
+def _rim_loops(triangles: np.ndarray, n: int) -> list[list[int]]:
+    """Closed loops of vertex ids around every opening in the mesh.
 
-    Each hole gets a fan of triangles around a new point at its centre, coloured
-    like the hole's rim. Small holes are repaired directly. Medium holes are
-    repaired only when their rim wraps around a corner (is nonplanar); flat
-    openings and holes larger than 20% of the model diagonal are left alone.
+    A rim edge has a triangle on one side only. Each loop follows those edges
+    in the direction their triangle winds, so a loop can be capped consistently.
     """
-    vertices = np.asarray(vertices, dtype=np.float64)
-    triangles = np.asarray(triangles, dtype=np.int64)
-    colours = np.asarray(colours, dtype=np.float64)
-    n = len(vertices)
-
-    # A rim edge has a triangle on one side only (its reverse is not in the mesh).
     edges = np.concatenate(
         [triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]]
     )
@@ -472,52 +635,51 @@ def _close_holes(
     backward = edges[:, 1] * n + edges[:, 0]
     rim = edges[~np.isin(backward, forward)]
 
+    following: dict[int, list[int]] = {}
+    for a, b in rim.tolist():
+        following.setdefault(a, []).append(b)
+    loops: list[list[int]] = []
+    for start in list(following):
+        while following.get(start):
+            loop, current = [start], following[start].pop()
+            while current != start and following.get(current):
+                loop.append(current)
+                current = following[current].pop()
+            if current == start and len(loop) >= 3:
+                loops.append(loop)
+    return loops
+
+
+def _close_holes(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    colours: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Patch every hole and drop unused vertices.
+
+    Each hole gets a fan of triangles around a new point at its centre, coloured
+    like the hole's rim.
+    """
+    vertices = np.asarray(vertices, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.int64)
+    colours = np.asarray(colours, dtype=np.float64)
+    n = len(vertices)
+
     new_vertices: list[np.ndarray] = []
     new_colours: list[np.ndarray] = []
     new_triangles: list[tuple[int, int, int]] = []
-    if len(rim):
-        parent: dict[int, int] = {}
-
-        def find(x: int) -> int:
-            root = x
-            while parent.get(root, root) != root:
-                root = parent[root]
-            while x != root:  # shorten the path for next time
-                parent[x], x = root, parent.get(x, x)
-            return root
-
-        # Rim edges that share a vertex belong to the same hole.
-        for a, b in rim:
-            ra, rb = find(int(a)), find(int(b))
-            if ra != rb:
-                parent[ra] = rb
-        holes: dict[int, list[tuple[int, int]]] = {}
-        for a, b in rim:
-            holes.setdefault(find(int(a)), []).append((int(a), int(b)))
-
-        size = float(np.linalg.norm(np.ptp(vertices, axis=0)))
-        next_index = n
-        for hole in holes.values():
-            ids = np.unique(np.array(hole).ravel())
-            # Only a simple closed boundary can safely receive a triangle fan.
-            endpoints, counts = np.unique(np.asarray(hole).ravel(), return_counts=True)
-            if len(endpoints) < 3 or np.any(counts != 2):
-                continue
-            rim_points = vertices[ids]
-            extent = np.linalg.norm(np.ptp(rim_points, axis=0))
-            if extent > max_fraction * size:
-                singular = np.linalg.svd(
-                    rim_points - rim_points.mean(axis=0), compute_uv=False
-                )
-                corner = singular[-1] > 0.1 * singular[0]
-                if extent > 0.2 * size or not corner:
-                    continue
-            new_vertices.append(vertices[ids].mean(axis=0))
-            new_colours.append(colours[ids].mean(axis=0))
-            # Reversed edge direction keeps the new triangles facing the same way.
-            new_triangles.extend((b, a, next_index) for a, b in hole)
-            next_index += 1
-        log.info("Patched %d hole(s) along %d rim edges", len(new_vertices), len(rim))
+    loops = _rim_loops(triangles, n)
+    next_index = n
+    for loop in loops:
+        new_vertices.append(vertices[loop].mean(axis=0))
+        new_colours.append(colours[loop].mean(axis=0))
+        # Reversed edge direction keeps the new triangles facing the same way.
+        new_triangles.extend(
+            (b, a, next_index) for a, b in zip(loop, loop[1:] + loop[:1], strict=True)
+        )
+        next_index += 1
+    if loops:
+        log.info("Patched %d hole(s)", len(loops))
 
     if new_vertices:
         vertices = np.vstack([vertices, new_vertices])
@@ -566,6 +728,58 @@ def _smooth_vertices(
     return smoothed
 
 
+def _unfold_flat_areas(
+    vertices: np.ndarray, triangles: np.ndarray, iterations: int = 40
+) -> np.ndarray:
+    """Spread out the vertices inside perfectly flat areas.
+
+    Simplifying a flat face (the cut-off underside, say) costs nothing wherever
+    a vertex goes, so some triangles end up folded over their neighbours and
+    face the wrong way. Moving each vertex that lies inside a flat area to the
+    middle of its neighbours pulls those folds open, and cannot leave the plane.
+    """
+    from scipy import sparse
+
+    n = len(vertices)
+    corners = vertices[triangles]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
+    # A vertex is inside a flat area when all its triangles share one plane,
+    # facing either way: the sum of n n^T then has a single direction.
+    spread = np.zeros((n, 3, 3))
+    outer = normals[:, :, None] * normals[:, None, :]
+    for corner in range(3):
+        np.add.at(spread, triangles[:, corner], outer)
+    values = np.linalg.eigvalsh(spread)
+    flat = values[:, 2] > 0.9995 * np.maximum(values.sum(axis=1), 1e-20)
+    if not flat.any():
+        return vertices
+
+    edges = np.concatenate(
+        [triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]]
+    )
+    a = np.concatenate([edges[:, 0], edges[:, 1]])
+    b = np.concatenate([edges[:, 1], edges[:, 0]])
+    adjacency = sparse.coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)).tocsr()
+    adjacency.data[:] = 1.0
+    degree = np.maximum(np.asarray(adjacency.sum(axis=1)).ravel(), 1.0)
+    average = sparse.diags(1.0 / degree) @ adjacency
+    relaxed = np.array(vertices, dtype=np.float64)
+    for _ in range(iterations):
+        relaxed[flat] = (average @ relaxed)[flat]
+    return relaxed
+
+
+def _largest_cluster(pcd, voxel: float):
+    """Drop stray dots, then keep the biggest connected blob of points."""
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+    labels = np.asarray(pcd.cluster_dbscan(eps=voxel * 4, min_points=20))
+    if labels.size and labels.max() >= 0:
+        largest = np.bincount(labels[labels >= 0]).argmax()
+        pcd = pcd.select_by_index(np.where(labels == largest)[0])
+    return pcd
+
+
 @timed("build_mesh")
 def build_mesh(
     points: np.ndarray,
@@ -575,85 +789,198 @@ def build_mesh(
     dense: dict | None = None,
     photo_views=None,
     device="cpu",
+    viewpoints: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Returns (vertices Nx3, triangles Mx3, vertex colours Nx3 in 0..1)."""
+    """Returns (vertices Nx3, triangles Mx3, vertex colours Nx3 in 0..1).
+
+    `viewpoints` (Nx3) is the camera position each point was seen from. With it
+    the surface is oriented by what the cameras saw, which also gets hollows
+    (a bowl, an open box) right; without it the item is assumed to be compact.
+    """
     import open3d as o3d
 
+    points = np.asarray(points, dtype=np.float64)
     pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+    pcd.points = o3d.utility.Vector3dVector(points)
     pcd.colors = o3d.utility.Vector3dVector(colours.astype(np.float64))
+    if viewpoints is not None:
+        # Carry the direction to the camera in the normal slot: it survives
+        # downsampling (averaged per voxel) and every later selection.
+        towards = np.asarray(viewpoints, dtype=np.float64) - points
+        towards /= np.maximum(np.linalg.norm(towards, axis=1, keepdims=True), 1e-12)
+        pcd.normals = o3d.utility.Vector3dVector(towards)
 
     # Pick sizes relative to the cloud, because MASt3R's scale varies per scan.
-    # Percentiles ignore stray far-away points when measuring the size.
-    low, high = np.percentile(points, [1, 99], axis=0)
-    voxel = float(np.linalg.norm(high - low)) / 300
+    voxel = _extent(points) / 300
     if voxel <= 0:
         raise RuntimeError("The reconstructed point cloud has no extent")
 
-    support = None  # plane (a, b, c, d) of the table, if we cut one away
-    # Remove the table/floor the item sits on, if one dominates the scan.
-    plane, _ = pcd.voxel_down_sample(voxel).segment_plane(
-        distance_threshold=voxel * 3, ransac_n=3, num_iterations=2000
-    )
-    a, b, c, d = plane
-    pts = np.asarray(pcd.points)
-    on_plane = np.abs(pts @ np.array([a, b, c]) + d) < voxel * 3
-    if on_plane.mean() > 0.4:  # only if a big flat surface is most of the cloud
-        log.info("Removing support plane (%.0f%% of points)", on_plane.mean() * 100)
-        support = np.array([a, b, c, d])
-        pcd = pcd.select_by_index(np.where(~on_plane)[0])
-        low, high = np.percentile(np.asarray(pcd.points), [1, 99], axis=0)
-        voxel = float(np.linalg.norm(high - low)) / 300
+    support = None  # plane of the table, if we cut one away
+    level = 0.0
+    found = _find_support(pcd, voxel)
+    if found is not None:
+        support, level = found
+        height = points @ support[:3] + support[3]
+        pcd = pcd.select_by_index(np.where(height > level)[0])
+        if len(pcd.points) < 500:
+            raise RuntimeError("Nothing was left after removing the support surface")
+        voxel = _extent(np.asarray(pcd.points)) / 300
         if voxel <= 0:
             raise RuntimeError("Nothing was left after removing the support surface")
 
+    # Find the item at scene scale first. What is left of the scene around it
+    # (far floor, background) would otherwise decide how finely it is sampled.
     log.info("Cleaning %d points (voxel %.5f)...", len(pcd.points), voxel)
-    pcd = pcd.voxel_down_sample(voxel)
+    item = _largest_cluster(pcd.voxel_down_sample(voxel), voxel)
+    if len(item.points) < 500:
+        raise RuntimeError("Not enough points left after cleaning the scan")
     report(61)
-    # Stray dots floating in the air.
-    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+    corners = np.asarray(item.points)
+    low, high = corners.min(axis=0) - voxel * 2, corners.max(axis=0) + voxel * 2
+    raw = np.asarray(pcd.points)
+    pcd = pcd.select_by_index(np.where(((raw >= low) & (raw <= high)).all(axis=1))[0])
+    mesh = None
+    if photo_views and MESHER == "carve":
+        mesh = _carve_mesh(pcd, corners, support, level, photo_views, device)
+    if mesh is None:
+        mesh = _poisson_mesh(pcd, corners, support, level, report)
+    report(80)
+    if dense is not None and support is not None:
+        dense["floor"] = (support, level)  # for texturing: what is not the item
+    return _finish_mesh(mesh, support, dense, report)
+
+
+def _carve_mesh(pcd, corners, support, level, photo_views, device):
+    """Surface of the space no photo saw through (see volume.py).
+
+    Returns None when the photos' depths contradict each other so much that
+    little of the item is left, so the caller can fall back to the points.
+    """
+    import open3d as o3d
+    from scipy.spatial import cKDTree
+
+    from volume import carve_field, extract_surface
+
+    frame, floor = np.eye(3), None
+    if support is not None:
+        # Lay the grid on the table, so its last axis is height above it.
+        normal = support[:3]
+        u = np.cross(
+            normal, [1.0, 0.0, 0.0] if abs(normal[0]) < 0.9 else [0.0, 1.0, 0.0]
+        )
+        u /= np.linalg.norm(u)
+        frame = np.stack([u, np.cross(normal, u), normal])
+        floor = level - float(support[3])
+    local = corners @ frame.T
+    cell = float(np.linalg.norm(np.ptp(local, axis=0))) / CARVE_CELLS
+    low, high = local.min(axis=0) - 3 * cell, local.max(axis=0) + 3 * cell
+    if floor is not None:
+        low[2] = floor - cell
+    field, origin = carve_field(photo_views, frame, low, high, cell, device, floor)
+    vertices, triangles = extract_surface(field, origin, cell, frame)
+    log.info(
+        "Carved a %s grid (cell %.5f) into %d triangles",
+        "x".join(str(n) for n in field.shape),
+        cell,
+        len(triangles),
+    )
+    mesh = o3d.geometry.TriangleMesh()
+    mesh.vertices = o3d.utility.Vector3dVector(vertices)
+    mesh.triangles = o3d.utility.Vector3iVector(triangles)
+    if len(triangles):
+        clusters, sizes, _ = mesh.cluster_connected_triangles()
+        clusters, sizes = np.asarray(clusters), np.asarray(sizes)
+        if len(sizes) > 1:
+            mesh.remove_triangles_by_mask(clusters != sizes.argmax())
+            mesh.remove_unreferenced_vertices()
+        vertices = np.asarray(mesh.vertices)
+    size = float(np.linalg.norm(np.ptp(vertices, axis=0))) if len(vertices) else 0.0
+    if size < 0.5 * float(np.linalg.norm(np.ptp(corners, axis=0))):
+        log.warning("The photos' depths contradict each other; using the points alone")
+        return None
+    points, colours = np.asarray(pcd.points), np.asarray(pcd.colors)
+    _, nearest = cKDTree(points).query(vertices)
+    body = np.arange(len(points))
+    if floor is not None:
+        # Points just above the cut are as likely carpet pile or the item's
+        # shadow as the item. They would colour whatever no photo shows near
+        # the floor (the foot of a side seen only from above), so a point
+        # further up does that instead when one lies about straight above. A
+        # part that lies along the floor has none there, and keeps its own.
+        height = points @ frame[2] - (floor - level)
+        top = floor - level + FLOOR_BAND * float(np.percentile(height, 99.5))
+        clear = np.flatnonzero(points @ frame[2] > top)
+        if len(clear) >= 100:
+            body = clear
+            reach, above = cKDTree(points[body]).query(vertices)
+            gap = np.clip(top - vertices @ frame[2], 0.0, None)
+            swap = reach <= gap + 2 * cell
+            nearest[swap] = body[above[swap]]
+    vertex_colours = colours[nearest]
+    if floor is not None:
+        # No photo shows the underside. Give it the colour of the item's lower
+        # part.
+        height = points[body] @ frame[2]
+        low_part = body[height <= np.percentile(height, 25)]
+        underside = vertices @ frame[2] < floor + cell
+        vertex_colours[underside] = colours[low_part].mean(axis=0)
+    colours = vertex_colours
+    mesh.vertex_colors = o3d.utility.Vector3dVector(colours)
+    return mesh
+
+
+def _poisson_mesh(pcd, corners, support, level, report):
+    """Smooth closed surface fitted to the item's points."""
+    import open3d as o3d
+
+    voxel = float(np.linalg.norm(np.ptp(corners, axis=0))) / ITEM_VOXELS
+    coarsest = voxel * 3
+    sampled = pcd.voxel_down_sample(voxel)
+    # Photos that show the item small give fewer points than that grid has
+    # cells. Coarsen until neighbouring samples can average out their noise.
+    while len(pcd.points) < 3 * len(sampled.points) and voxel < coarsest:
+        voxel *= 1.25
+        sampled = pcd.voxel_down_sample(voxel)
     report(62)
-    # Keep the largest connected blob; drops detached background fragments.
-    labels = np.asarray(pcd.cluster_dbscan(eps=voxel * 4, min_points=20))
-    if labels.size and labels.max() >= 0:
-        largest = np.bincount(labels[labels >= 0]).argmax()
-        pcd = pcd.select_by_index(np.where(labels == largest)[0])
+    pcd = _largest_cluster(sampled, voxel)
+    log.info("Item has %d points (voxel %.5f)", len(pcd.points), voxel)
     if len(pcd.points) < 500:
         raise RuntimeError("Not enough points left after cleaning the scan")
     if support is not None:
-        pcd = _close_bottom(pcd, support, voxel)
+        pcd = _close_bottom(pcd, support, level, voxel)
     report(65)
 
     log.info("Estimating normals on %d points...", len(pcd.points))
+    towards = np.asarray(pcd.normals).copy() if pcd.has_normals() else None
     pcd.estimate_normals(
         search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=voxel * 3, max_nn=30)
     )
-    # Point every normal away from the middle of the item. Works for compact
-    # items (boxes, shoes, bottles); a deep hollow (mug interior) would need
-    # orient_normals_consistent_tangent_plane(k=15) instead.
-    centre = pcd.get_center()
     normals = np.asarray(pcd.normals)
-    flip = ((np.asarray(pcd.points) - centre) * normals).sum(axis=1) < 0
+    if towards is None:
+        # Point every normal away from the middle of the item. Works for compact
+        # items (boxes, shoes, bottles) but not for the inside of a hollow.
+        towards = np.asarray(pcd.points) - pcd.get_center()
+    flip = (towards * normals).sum(axis=1) < 0
     normals[flip] *= -1
     pcd.normals = o3d.utility.Vector3dVector(normals)
     report(72)
 
-    log.info("Poisson surface reconstruction...")
+    log.info("Poisson surface reconstruction (depth %d)...", POISSON_DEPTH)
     with stage("poisson"):
-        mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        mesh, _densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
             pcd, depth=POISSON_DEPTH, n_threads=POISSON_THREADS
         )
     report(77)
-    # First trim sparse bubbles, out-of-bounds geometry and loose fragments.
-    # Camera depth checks below also remove some gaps Poisson invented surfaces
-    # across; a scan need not be watertight when its photos show openings.
-    densities = np.asarray(densities)
-    mesh.remove_vertices_by_mask(densities < np.quantile(densities, 0.005))
+    # Poisson closes the surface over what no photo showed. Keep that closure:
+    # trimming or cropping it away is what used to leave holes. Where it
+    # balloons past the item, press it back onto the box around the points.
     seen = np.asarray(pcd.points)
     margin = voxel * 3
-    mesh = mesh.crop(
-        o3d.geometry.AxisAlignedBoundingBox(
-            seen.min(axis=0) - margin, seen.max(axis=0) + margin
+    mesh.vertices = o3d.utility.Vector3dVector(
+        np.clip(
+            np.asarray(mesh.vertices),
+            seen.min(axis=0) - margin,
+            seen.max(axis=0) + margin,
         )
     )
     clusters, sizes, _ = mesh.cluster_connected_triangles()
@@ -662,18 +989,13 @@ def build_mesh(
         mesh.remove_triangles_by_mask(clusters != sizes.argmax())
     mesh.remove_degenerate_triangles()
     mesh.remove_unreferenced_vertices()
-    log.info("Mesh is %s", "watertight" if mesh.is_watertight() else "not fully closed")
-    report(80)
+    return mesh
 
-    # Depth carving is experimental: imperfect depths can perforate real surfaces.
-    if photo_views and os.environ.get("SCAN_DEPTH_CARVING", "0") == "1":
-        from photo_texture import free_space_mask
 
-        centroids = np.asarray(mesh.vertices)[np.asarray(mesh.triangles)].mean(axis=1)
-        mesh.remove_triangles_by_mask(free_space_mask(centroids, photo_views, device))
-        mesh.remove_unreferenced_vertices()
-        if not len(mesh.triangles):
-            raise RuntimeError("Camera depths disagree with the reconstructed surface")
+def _finish_mesh(mesh, support, dense, report):
+    """Simplify the detailed surface into the light model the game loads."""
+    openings = len(_rim_loops(np.asarray(mesh.triangles), len(mesh.vertices)))
+    log.info("Surface has %d opening(s) before simplification", openings)
 
     # Preserve surface colors before smoothing/decimation averages them away.
     if dense is not None:
@@ -709,6 +1031,7 @@ def build_mesh(
         vertices, triangles, vertex_colours
     )
     vertices = _smooth_vertices(vertices, triangles, SMOOTH_FINAL_ITERATIONS)
+    vertices = _unfold_flat_areas(vertices, triangles)
     if dense is not None:
         # Camera poses refer to reconstruction space, before game orientation.
         dense["projection_vertices"] = vertices.copy()
@@ -734,12 +1057,19 @@ def build_textured_model(
     *,
     photo_views=None,
     device="cpu",
+    viewpoints=None,
 ):
     from texture import export_textured_glb
 
     dense = {}
     vertices, triangles, _ = build_mesh(
-        points, colours, report, dense=dense, photo_views=photo_views, device=device
+        points,
+        colours,
+        report,
+        dense=dense,
+        photo_views=photo_views,
+        device=device,
+        viewpoints=viewpoints,
     )
     export_textured_glb(
         vertices,
@@ -769,11 +1099,12 @@ def run_pipeline(
         raise ValueError("A scan requires 3 to 20 photos")
     log_resources()
     log.info(
-        "Scan settings: subsample=%d triangles=%d smoothing=%d final_smoothing=%d poisson_threads=%d",
+        "Scan settings: subsample=%d triangles=%d smoothing=%d final_smoothing=%d poisson_depth=%d poisson_threads=%d",
         reconstruction_subsample(),
         TARGET_TRIANGLES,
         SMOOTH_ITERATIONS,
         SMOOTH_FINAL_ITERATIONS,
+        POISSON_DEPTH,
         POISSON_THREADS,
     )
     work_dir = output_glb.parent / "work"
@@ -782,7 +1113,8 @@ def run_pipeline(
         files = prepare_images(image_paths, work_dir / "images")
         report(8)
         device = get_device()
-        photo_views = []
+        photo_views: list = []
+        viewpoints: list = []
         points, colours = reconstruct_point_cloud(
             files,
             work_dir / "mast3r-cache",
@@ -790,6 +1122,7 @@ def run_pipeline(
             report,
             photo_views=photo_views,
             original_paths=image_paths,
+            viewpoints=viewpoints,
         )
         report(60)
         build_textured_model(
@@ -800,6 +1133,7 @@ def run_pipeline(
             report,
             photo_views=photo_views,
             device=device,
+            viewpoints=viewpoints[0],
         )
         report(95)
     finally:

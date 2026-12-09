@@ -79,6 +79,7 @@ class ReconstructionSettingsTests(unittest.TestCase):
             [np.full(1200, 2.0)],
         )
         scene.imgs = [np.ones((1200, 3))]
+        scene.get_im_poses.return_value = [np.eye(4)]
         sparse = SimpleNamespace(sparse_global_alignment=MagicMock(return_value=scene))
         modules = {
             "dust3r.utils.device": SimpleNamespace(to_numpy=lambda value: value),
@@ -98,8 +99,14 @@ class ReconstructionSettingsTests(unittest.TestCase):
                 patch.dict("sys.modules", modules),
                 patch.object(pipeline, "load_model"),
                 patch.object(pipeline, "_alignment_progress"),
+                patch.object(pipeline, "_fast_matching"),
             ):
-                pipeline.reconstruct_point_cloud(["a", "b", "c"], Path(tmp), "cpu")
+                cameras = []
+                points, _ = pipeline.reconstruct_point_cloud(
+                    ["a", "b", "c"], Path(tmp), "cpu", viewpoints=cameras
+                )
+                # One camera position per returned point, for the mesher.
+                self.assertEqual(cameras[0].shape, points.shape)
                 self.assertEqual(
                     sparse.sparse_global_alignment.call_args.kwargs["subsample"], stride
                 )
@@ -125,8 +132,8 @@ class TimingTests(unittest.TestCase):
 
 
 class MeshDetailTests(unittest.TestCase):
-    def test_wheel_sized_opening_is_not_patched(self):
-        # Square frame: inner opening occupies 20% of the model diagonal.
+    def test_every_rim_is_capped_whatever_its_size(self):
+        # A flat square frame has two rims: its opening and its outer edge.
         vertices = np.array(
             [
                 [-1, -1, 0],
@@ -144,21 +151,9 @@ class MeshDetailTests(unittest.TestCase):
             + [[i, 4 + (i + 1) % 4, 4 + i] for i in range(4)]
         )
         colors = np.ones_like(vertices)
-        _, retained, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(retained), 8)
-        _, filled, _ = pipeline._close_holes(
-            vertices, triangles, colors, max_fraction=0.5
-        )
-        self.assertEqual(len(filled), 12)  # old policy sealed the opening
-
-        # A similarly sized boundary wrapping over a corner should be closed.
-        vertices[4:, :2] *= 0.8
-        vertices[4:, 2] = [0.08, -0.08, 0.08, -0.08]
-        _, corner, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(corner), 12)
-        vertices[4:] *= 3
-        _, large, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(large), 8)
+        sealed_vertices, sealed, _ = pipeline._close_holes(vertices, triangles, colors)
+        self.assertEqual(len(sealed), 16)
+        self.assertEqual(pipeline._rim_loops(sealed, len(sealed_vertices)), [])
 
 
 if __name__ == "__main__":

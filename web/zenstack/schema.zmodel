@@ -106,6 +106,7 @@ model Item {
     @@index([scanJobId])
     externalUrl String?
     placement ItemPlacement?
+    stallLayout StallLayoutItem?
 
     @@map('item')
     @@allow('read', auth() != null)
@@ -136,6 +137,7 @@ model Store {
     updatedAt DateTime @default(now()) @updatedAt
     items Item[]
     stallClaims StallClaim[]
+    stallLayout StallLayoutItem[]
     @@index([ownerId])
     @@map('store')
     @@allow('read', auth().id == ownerId)
@@ -185,6 +187,25 @@ model StallClaim {
     createdAt DateTime @default(now())
     @@index([storeId])
     @@map('stall_claim')
+}
+
+// How a store's stall was arranged when it was last given up: one row per item
+// that was on display. Claiming a stall for the store puts those items back.
+// `surface` is the surface within a stall ("table-left", "wall-back"), without
+// the stall number, so a layout fits whichever stall the store opens in next.
+// Internal service state: no access policies permit client reads or writes.
+model StallLayoutItem {
+    itemId String @id
+    item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+    storeId String
+    store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+    surface String
+    x Float
+    y Float
+    z Float
+    yaw Float
+    @@index([storeId])
+    @@map('stall_layout_item')
 }
 
 // Internal service state: no access policies permit client reads or writes.
@@ -263,10 +284,12 @@ type MarketStall {
     storeId String?
     userId String?
 }
+// `restored` is how many items the store's saved layout put back on display.
 type MarketStallClaim {
     stallId String
     storeId String
     storeName String
+    restored Int
 }
 type MarketStallRelease {
     stallId String?

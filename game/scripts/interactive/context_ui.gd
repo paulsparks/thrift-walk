@@ -16,6 +16,8 @@ func _process(_delta: float) -> void:
 		tooltip.hide()
 		return
 
+	# With touch controls the Use button stands in for the key.
+	(interact_key_label.get_parent() as Control).visible = not InputMode.touch
 	tooltip_label.text = Context.tooltip
 	if Context.tooltip.is_empty():
 		tooltip_label.hide()

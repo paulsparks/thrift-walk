@@ -186,12 +186,28 @@ func admitted(id: int) -> bool:
 
 
 func sync_player(id: int, state: Dictionary) -> void:
-	for other in _ready_peers():
+	for other in ready_peers():
 		_player_state.rpc_id(other, id, state)
 
 
+## Whether this peer is an admitted player with a body in the mall.
+func in_world(id: int) -> bool:
+	return admitted(id) and (_identities[id].ready as bool) and _players.has(id)
+
+
+## How a player appears to others in chat: their name, and a stable code for
+## their account that does not reveal it (used by clients to mute someone).
+func speaker(id: int) -> Dictionary:
+	var identity: Dictionary = _identities.get(id, {})
+	var account := str(identity.get("userId", ""))
+	return {
+		"name": str(identity.get("name", "Visitor")),
+		"chatId": (account + ":" + OS.get_environment("GAME_SERVER_SECRET")).sha256_text().left(16)
+	}
+
+
 ## Admitted peers which have loaded the world and announced readiness.
-func _ready_peers() -> Array[int]:
+func ready_peers() -> Array[int]:
 	var peers: Array[int] = []
 	for id: int in _identities:
 		if admitted(id) and (_identities[id].ready as bool):
@@ -315,7 +331,7 @@ func _client_ready() -> void:
 		)
 	var spawn := _choose_spawn()
 	_spawn_player_local(id, spawn, str(_identities[id].name))
-	for other in _ready_peers():
+	for other in ready_peers():
 		_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
 	_entered.rpc_id(id)
 
@@ -529,7 +545,7 @@ func world_snapshot(data: Dictionary) -> void:
 
 
 func broadcast_snapshot(data: Dictionary) -> void:
-	for id in _ready_peers():
+	for id in ready_peers():
 		world_snapshot.rpc_id(id, snapshot_for(data, str(_identities[id].userId)))
 
 

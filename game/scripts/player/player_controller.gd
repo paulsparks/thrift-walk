@@ -5,6 +5,9 @@ extends CharacterBody3D
 ## and reconciles against snapshots; other clients interpolate the server state.
 const RECONCILIATION_SPEED := 14.0
 const HARD_SNAP_DISTANCE := 1.5
+# A speech bubble shows at most this much of a message, for this long.
+const SPEECH_LENGTH := 90
+const SPEECH_MS := 6000
 
 ## Set by the server. Only this peer may submit input for this player.
 var controlling_peer_id := 0
@@ -12,6 +15,9 @@ var display_name := "Visitor"
 var hand_ray: Dictionary = {"collider": null, "hold_pos": null}
 
 var _nameplate: Label3D
+# What the player last said in chat, shown above the name for a few seconds.
+var _speech: Label3D
+var _speech_until := 0
 
 # Server-side input state. Input from anyone except the assigned peer is ignored.
 var _move_input := Vector2.ZERO
@@ -59,9 +65,23 @@ func _ready() -> void:
 	_nameplate.text = display_name
 	_nameplate.visibility_range_end = 25.0
 	add_child(_nameplate)
+	_speech = Label3D.new()
+	_speech.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_speech.font_size = 32
+	_speech.pixel_size = 0.005
+	_speech.outline_size = 10
+	_speech.modulate = Color("f4f1de")
+	_speech.outline_modulate = Color("1e222a")
+	_speech.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_speech.width = 420.0
+	_speech.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	_speech.visibility_range_end = 25.0
+	_speech.visible = false
+	add_child(_speech)
 	_server_position = global_position
 	_movement = PlayerMovement.new(self, camera)
 	_view = PlayerView.new(camera, ui)
+	InputMode.look.connect(_touch_look)
 	_update_local_presentation()
 
 
@@ -76,8 +96,23 @@ func _is_local_controller() -> bool:
 func _update_local_presentation() -> void:
 	var is_local := _is_local_controller()
 	_view.set_local_control(is_local)
-	playermodel.visible = not is_local
+	# Your own body is never drawn, but it still casts a shadow.
+	playermodel.cast_shadow = (
+		GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+		if is_local
+		else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	)
 	_nameplate.visible = not is_local
+
+
+## Shows a chat message above this player's head for a few seconds. A player
+## never sees their own (the camera is inside their head).
+func show_speech(text: String) -> void:
+	if _is_local_controller():
+		return
+	_speech.text = text if text.length() <= SPEECH_LENGTH else text.left(SPEECH_LENGTH - 1) + "…"
+	_speech.visible = true
+	_speech_until = Time.get_ticks_msec() + SPEECH_MS
 
 
 ## Authority-only: clients cannot claim a player for themselves.
@@ -95,6 +130,14 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and InputMode.accept_mouse_motion():
 		var mouse_motion := event as InputEventMouseMotion
 		_view.apply_mouse_motion(mouse_motion.relative)
+		_look_yaw = _view.get_yaw()
+		_look_pitch = _view.get_pitch()
+
+
+## Looking around by dragging a finger (see TouchControls).
+func _touch_look(relative: Vector2) -> void:
+	if _is_local_controller() and InputMode.controls_active():
+		_view.apply_mouse_motion(relative)
 		_look_yaw = _view.get_yaw()
 		_look_pitch = _view.get_pitch()
 
@@ -298,6 +341,9 @@ func _update_head_bob(delta: float) -> void:
 	playermodel.scale.y = 1.4 / 2.2 if _movement.crouched else 1.0
 	playermodel.position.y = -0.5 if _movement.crouched else -0.1
 	_nameplate.position.y = 0.85 if _movement.crouched else 1.65
+	_speech.position.y = _nameplate.position.y + 0.14
+	if _speech.visible and Time.get_ticks_msec() >= _speech_until:
+		_speech.visible = false
 
 
 func _input(event: InputEvent) -> void:

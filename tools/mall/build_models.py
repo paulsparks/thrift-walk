@@ -33,67 +33,39 @@ import layout as L  # noqa: E402
 OUT = HERE.parent.parent / "game" / "resources" / "models" / "mall"
 
 Vec = tuple[float, float, float]
+UV = tuple[float, float]
 
 # --- Materials -----------------------------------------------------------------
-
-
-def _rgb(hex_color: str) -> Vec:
-    value = hex_color.lstrip("#")
-    return tuple(int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))
-
-
-def _mix(a: str, b: str, amount: float) -> Vec:
-    """`a` blended towards `b` by `amount` (0..1), in sRGB."""
-    ca, cb = _rgb(L.PALETTE[a]), _rgb(L.PALETTE[b])
-    return tuple(x + (y - x) * amount for x, y in zip(ca, cb, strict=True))
 
 
 def _linear(channel: float) -> float:
     return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
 
 
-# name: (sRGB color, roughness, emission strength, two-sided)
-MATERIALS: dict[str, tuple[Vec, float, float, bool]] = {
-    "charcoal": (_rgb(L.PALETTE["primary"]), 0.7, 0.0, False),
-    "charcoal_soft": (_mix("primary", "neutral", 0.14), 0.8, 0.0, False),
-    "cream": (_rgb(L.PALETTE["neutral"]), 0.6, 0.0, False),
-    "cream_shade": (_mix("neutral", "primary", 0.12), 0.6, 0.0, False),
-    "teal": (_rgb(L.PALETTE["secondary"]), 0.5, 0.0, False),
-    "teal_dark": (_mix("secondary", "primary", 0.45), 0.6, 0.0, False),
-    "coral": (_rgb(L.PALETTE["accent"]), 0.5, 0.0, False),
-    "blue": (_rgb(L.PALETTE["muted"]), 0.7, 0.0, False),
-    "blue_dark": (_mix("muted", "primary", 0.45), 0.8, 0.0, False),
-    "neon_teal": (_rgb(L.PALETTE["secondary"]), 0.4, 1.8, False),
-    "neon_coral": (_rgb(L.PALETTE["accent"]), 0.4, 1.8, False),
-    "light_panel": (_rgb(L.PALETTE["neutral"]), 0.4, 1.2, False),
-    "screen": (_mix("muted", "neutral", 0.25), 0.2, 1.0, False),
-    "water": (_mix("secondary", "neutral", 0.15), 0.08, 0.35, False),
-    "glass_night": (_mix("muted", "primary", 0.55), 0.1, 0.25, False),
-    "leaf": (_rgb(L.PALETTE["secondary"]), 0.6, 0.0, True),
-}
-
-
 def material(name: str) -> bpy.types.Material:
+    """The plain-color version of a material from layout.MATERIALS. The game
+    swaps in the textured version of every material that has a detail; see
+    build_scenes.py."""
     existing = bpy.data.materials.get(name)
     if existing:
         return existing
-    color, roughness, emission, two_sided = MATERIALS[name]
+    surface = L.MATERIALS[name]
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
-    mat.use_backface_culling = not two_sided
+    mat.use_backface_culling = not surface.two_sided
     shader = mat.node_tree.nodes["Principled BSDF"]
-    rgba = (*(_linear(c) for c in color), 1.0)
+    rgba = (*(_linear(c) for c in surface.color), 1.0)
     # Fully glowing materials (neon, light panels) get a black base, so room
     # lighting adds nothing and the glow keeps the palette color's hue.
-    glowing = emission >= 1.0
+    glowing = surface.emission >= 1.0
     shader.inputs["Base Color"].default_value = (
         (0.0, 0.0, 0.0, 1.0) if glowing else rgba
     )
-    shader.inputs["Roughness"].default_value = roughness
+    shader.inputs["Roughness"].default_value = surface.roughness
     shader.inputs["Metallic"].default_value = 0.0
-    if emission > 0:
+    if surface.emission > 0:
         shader.inputs["Emission Color"].default_value = rgba
-        shader.inputs["Emission Strength"].default_value = emission
+        shader.inputs["Emission Strength"].default_value = surface.emission
     mat.diffuse_color = rgba
     return mat
 
@@ -103,7 +75,10 @@ def material(name: str) -> bpy.types.Material:
 
 class Part:
     """Collects faces for one mesh object. Faces wind counter-clockwise when
-    seen from outside, so normals point out of the surface."""
+    seen from outside, so normals point out of the surface.
+
+    Texture coordinates are in meters, so a texture covers the same area on
+    every surface; each material sets how many meters one repeat spans."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -111,6 +86,8 @@ class Part:
         self.faces: list[list[int]] = []
         self.face_materials: list[str] = []
         self.face_smooth: list[bool] = []
+        self.face_uvs: list[list[UV]] = []
+        self._local: list[Vec] = []  # each vertex before `at` moved it
         self._stack: list[Matrix] = [Matrix.Identity(4)]
 
     @contextmanager
@@ -132,15 +109,46 @@ class Part:
     def _vert(self, point: Vec) -> int:
         world = self._stack[-1] @ Vector(point)
         self.verts.append((world.x, world.y, world.z))
+        self._local.append(point)
         return len(self.verts) - 1
 
-    def poly(self, points: list[Vec], mat: str, smooth: bool = False) -> None:
-        self._face([self._vert(p) for p in points], mat, smooth)
+    def poly(
+        self,
+        points: list[Vec],
+        mat: str,
+        smooth: bool = False,
+        uvs: list[UV] | None = None,
+    ) -> None:
+        self._face([self._vert(p) for p in points], mat, smooth, uvs)
 
-    def _face(self, indices: list[int], mat: str, smooth: bool = False) -> None:
+    def _face(
+        self,
+        indices: list[int],
+        mat: str,
+        smooth: bool = False,
+        uvs: list[UV] | None = None,
+    ) -> None:
         self.faces.append(indices)
         self.face_materials.append(mat)
         self.face_smooth.append(smooth)
+        self.face_uvs.append(uvs or self._flat_uvs(indices))
+
+    def _flat_uvs(self, indices: list[int]) -> list[UV]:
+        """Looks at the face along whichever axis it mostly points down, and
+        uses the other two coordinates."""
+        points = [self._local[i] for i in indices]
+        nx = ny = nz = 0.0
+        for (ax, ay, az), (bx, by, bz) in zip(
+            points, points[1:] + points[:1], strict=True
+        ):
+            nx += (ay - by) * (az + bz)
+            ny += (az - bz) * (ax + bx)
+            nz += (ax - bx) * (ay + by)
+        if abs(ny) >= abs(nx) and abs(ny) >= abs(nz):
+            return [(x, z) for x, _, z in points]
+        if abs(nx) >= abs(nz):
+            return [(z, y) for _, y, z in points]
+        return [(x, y) for x, y, _ in points]
 
     def box(self, lo: Vec, hi: Vec, mat: str, skip: str = "") -> None:
         """An axis-aligned box. `skip` lists faces to leave out, e.g. "-y +z"."""
@@ -183,9 +191,16 @@ class Part:
             top.append(
                 self._vert((bx + top_radius * c, by + height, bz - top_radius * s))
             )
+        around = math.tau * max(radius, top_radius) / segments
         for i in range(segments):
             j = (i + 1) % segments
-            self._face([bottom[i], bottom[j], top[j], top[i]], mat, smooth)
+            u0, u1, v0, v1 = around * i, around * (i + 1), by, by + height
+            self._face(
+                [bottom[i], bottom[j], top[j], top[i]],
+                mat,
+                smooth,
+                [(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
+            )
         if "t" in caps:
             self._face(list(top), cap_mat or mat)
         if "b" in caps:
@@ -216,6 +231,7 @@ class Part:
             i0 = (cx + inner * c0, cz + inner * s0)
             i1 = (cx + inner * c1, cz + inner * s1)
             y0, y1 = cy, cy + height
+            u0, u1 = (math.tau * outer / segments * k for k in (i, i + 1))
             self.poly(
                 [
                     (o0[0], y0, o0[1]),
@@ -225,6 +241,7 @@ class Part:
                 ],
                 mat,
                 True,
+                [(u0, y0), (u1, y0), (u1, y1), (u0, y1)],
             )
             self.poly(
                 [
@@ -235,6 +252,7 @@ class Part:
                 ],
                 mat,
                 True,
+                [(u1, y0), (u0, y0), (u0, y1), (u1, y1)],
             )
             if cap == "top":
                 self.poly(
@@ -326,6 +344,10 @@ class Part:
             "material_index", [names.index(m) for m in self.face_materials]
         )
         mesh.polygons.foreach_set("use_smooth", self.face_smooth)
+        # The exporter flips v; flipping it here first leaves v in meters.
+        mesh.uv_layers.new(name="UVMap").data.foreach_set(
+            "uv", [c for uvs in self.face_uvs for u, v in uvs for c in (u, 1.0 - v)]
+        )
         mesh.set_sharp_from_angle(angle=math.radians(40))
         if mesh.validate():
             raise RuntimeError(f"{self.name}: Blender had to repair invalid geometry")
@@ -364,7 +386,7 @@ def col_cylinder(model: str, base: Vec, radius: float, height: float) -> None:
 WALL_BANDS = [
     # (bottom, top, how far it stands out from the wall, material)
     (0.0, 0.3, 0.05, "charcoal"),
-    (0.3, 1.3, 0.02, "blue"),
+    (0.3, 1.3, 0.02, "panel_blue"),
     (1.3, 1.42, 0.035, "teal"),
 ]
 UPPER_BANDS = [
@@ -374,8 +396,9 @@ UPPER_BANDS = [
 
 
 def wall(part: Part, lo: Vec, hi: Vec, inner: str, bands: list | None = None) -> None:
-    """A cream wall box with colored bands on its `inner` face ("+x", "-x", "+z" or "-z")."""
-    part.box(lo, hi, "cream")
+    """A plastered wall box with colored bands on its `inner` face ("+x", "-x",
+    "+z" or "-z")."""
+    part.box(lo, hi, "wall_cream")
     (x0, y0, z0), (x1, y1, z1) = lo, hi
     for bottom, top, proud, mat in (
         bands if bands is not None else WALL_BANDS + UPPER_BANDS
@@ -451,15 +474,21 @@ def memphis_cluster(part: Part, flip: bool = False) -> None:
 
 
 def tiles(part: Part, x0: float, z0: float, columns: int, rows: int, choose) -> None:
-    """Floor tiles, one quad each. `choose(ix, iz, cx, cz)` returns a material
-    name, or None to leave the tile out."""
+    """Floor tiles, one quad each. `choose(ix, iz, cx, cz)` returns a color
+    name, or None to leave the tile out. Texture coordinates count from the
+    first tile, so the grout in the tile texture lands on the tile edges."""
     for iz in range(rows):
         for ix in range(columns):
             ax, az = x0 + ix * L.TILE, z0 + iz * L.TILE
-            mat = choose(ix, iz, ax + L.TILE / 2, az + L.TILE / 2)
-            if mat:
+            color = choose(ix, iz, ax + L.TILE / 2, az + L.TILE / 2)
+            if color:
                 bx, bz = ax + L.TILE, az + L.TILE
-                part.poly([(ax, 0, bz), (bx, 0, bz), (bx, 0, az), (ax, 0, az)], mat)
+                u0, v0, u1, v1 = (k * L.TILE for k in (ix, iz, ix + 1, iz + 1))
+                part.poly(
+                    [(ax, 0, bz), (bx, 0, bz), (bx, 0, az), (ax, 0, az)],
+                    f"tile_{color}",
+                    uvs=[(u0, v1), (u1, v1), (u1, v0), (u0, v0)],
+                )
 
 
 def text(part: Part, body: str, size: float, depth: float, mat: str) -> None:
@@ -575,7 +604,8 @@ def build_stall() -> list[Part]:
 
     # Carpet with a threshold strip at the opening.
     structure.poly(
-        [(-hw, 0, front0), (hw, 0, front0), (hw, 0, -depth), (-hw, 0, -depth)], "blue"
+        [(-hw, 0, front0), (hw, 0, front0), (hw, 0, -depth), (-hw, 0, -depth)],
+        "carpet_blue",
     )
     structure.box((-hw + 0.2, 0.0, front0), (hw - 0.2, 0.012, front1), "teal", "-y")
     border = 0.25
@@ -584,11 +614,11 @@ def build_stall() -> list[Part]:
         ((-hw, 0.0, -depth + border), (-hw + border, 0.006, front0)),
         ((hw - border, 0.0, -depth + border), (hw, 0.006, front0)),
     ):
-        structure.box(lo, hi, "blue_dark", "-y")
+        structure.box(lo, hi, "carpet_blue_dark", "-y")
 
     stall_bands = [
         (0.0, 0.15, 0.03, "charcoal"),
-        (0.15, 1.0, 0.012, "blue"),
+        (0.15, 1.0, 0.012, "panel_blue"),
         (1.0, 1.08, 0.02, "coral"),
     ]
     wall(
@@ -605,7 +635,7 @@ def build_stall() -> list[Part]:
     col_box("stall", (hw, 0.0, -depth), (hw + t, top, front0))
 
     # Ceiling slab with a light panel.
-    structure.box((-hw - t, height, -depth - t), (hw + t, top, front0), "charcoal")
+    structure.box((-hw - t, height, -depth - t), (hw + t, top, front0), "ceiling")
     structure.box((-1.3, height - 0.05, -4.5), (1.3, height, -2.1), "light_panel", "+y")
     structure.box(
         (-1.38, height - 0.07, -4.58), (1.38, height - 0.045, -4.5), "charcoal_soft"
@@ -970,7 +1000,7 @@ def build_shell() -> list[Part]:
             (half, ceiling, front),
             (-half, ceiling, front),
         ],
-        "charcoal",
+        "ceiling",
     )
     # A round skylight over the fountain, and a grid of light panels.
     fx, _, fz = L.FOUNTAIN
@@ -1056,7 +1086,7 @@ def build_shell() -> list[Part]:
                 (half_c, ceiling, near),
                 (-half_c, ceiling, near),
             ],
-            "charcoal",
+            "ceiling",
         )
         # Skylight strip with mullions, and neon tubes along the ceiling edges.
         s0, s1 = far + 0.7, near - 0.7
@@ -1176,7 +1206,7 @@ def main() -> None:
             use_selection=True,
             export_apply=True,
             export_yup=True,
-            export_texcoords=False,
+            export_texcoords=True,
             export_normals=True,
             export_materials="EXPORT",
             export_cameras=False,

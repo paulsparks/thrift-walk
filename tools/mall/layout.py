@@ -21,6 +21,101 @@ PALETTE = {
     "muted": "#457B9D",  # steel blue: wainscot, carpet, benches
 }
 
+Color = tuple[float, float, float]
+
+
+def rgb(hex_color: str) -> Color:
+    value = hex_color.lstrip("#")
+    return tuple(int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def mix(a: str, b: str, amount: float) -> Color:
+    """Palette color `a` blended towards `b` by `amount` (0..1), in sRGB."""
+    ca, cb = rgb(PALETTE[a]), rgb(PALETTE[b])
+    return tuple(x + (y - x) * amount for x, y in zip(ca, cb, strict=True))
+
+
+# --- Surface detail -----------------------------------------------------------
+# Each detail is a set of tiling grayscale/normal textures drawn by
+# build_textures.py. They only add wear, grout, pile and so on: a material's
+# color still comes from the palette, and the albedo texture darkens it.
+
+
+@dataclass(frozen=True)
+class Detail:
+    extent: float  # meters one repeat of the texture covers
+    size: int  # pixels along each edge
+    roughness_map: bool = False
+    sharp: bool = False  # seen at grazing angles: filter anisotropically
+
+
+DETAILS = {
+    # Two by two floor tiles. Floor UVs count tiles, so the grout always lands
+    # on the tile edges; see `tiles` in build_models.py.
+    "tile": Detail(1.2, 512, roughness_map=True, sharp=True),
+    "plaster": Detail(2.4, 512),
+    "carpet": Detail(1.2, 512, sharp=True),
+    "ceiling": Detail(1.2, 512, sharp=True),
+    "panel": Detail(1.2, 512),
+    "grain": Detail(0.6, 256),
+}
+WATER_EXTENT = 1.5  # meters one repeat of the ripple texture covers
+
+
+@dataclass(frozen=True)
+class Surface:
+    color: Color  # sRGB
+    roughness: float
+    emission: float = 0.0
+    two_sided: bool = False
+    detail: str | None = None
+
+
+def _tile(color: Color) -> Surface:
+    return Surface(color, 1.0, detail="tile")
+
+
+_CHARCOAL, _CREAM = rgb(PALETTE["primary"]), rgb(PALETTE["neutral"])
+_TEAL, _CORAL, _BLUE = (rgb(PALETTE[k]) for k in ("secondary", "accent", "muted"))
+_CHARCOAL_SOFT = mix("primary", "neutral", 0.14)
+_CREAM_SHADE = mix("neutral", "primary", 0.12)
+_TEAL_DARK = mix("secondary", "primary", 0.45)
+_BLUE_DARK = mix("muted", "primary", 0.45)
+
+MATERIALS: dict[str, Surface] = {
+    # Painted and laminated surfaces.
+    "charcoal": Surface(_CHARCOAL, 0.7, detail="grain"),
+    "charcoal_soft": Surface(_CHARCOAL_SOFT, 0.8, detail="grain"),
+    "cream": Surface(_CREAM, 0.6, detail="grain"),
+    "cream_shade": Surface(_CREAM_SHADE, 0.6, detail="grain"),
+    "teal": Surface(_TEAL, 0.5, detail="grain"),
+    "teal_dark": Surface(_TEAL_DARK, 0.6, detail="grain"),
+    "coral": Surface(_CORAL, 0.5, detail="grain"),
+    "blue": Surface(_BLUE, 0.7, detail="grain"),
+    "blue_dark": Surface(_BLUE_DARK, 0.8, detail="grain"),
+    # The building itself.
+    "wall_cream": Surface(_CREAM, 0.85, detail="plaster"),
+    "panel_blue": Surface(_BLUE, 0.55, detail="panel"),
+    "ceiling": Surface(_CHARCOAL_SOFT, 0.95, detail="ceiling"),
+    "carpet_blue": Surface(_BLUE, 1.0, detail="carpet"),
+    "carpet_blue_dark": Surface(_BLUE_DARK, 1.0, detail="carpet"),
+    "tile_cream": _tile(_CREAM),
+    "tile_cream_shade": _tile(_CREAM_SHADE),
+    "tile_blue": _tile(_BLUE),
+    "tile_teal": _tile(_TEAL),
+    "tile_teal_dark": _tile(_TEAL_DARK),
+    "tile_coral": _tile(_CORAL),
+    "tile_charcoal": _tile(_CHARCOAL),
+    # Things that glow.
+    "neon_teal": Surface(_TEAL, 0.4, 1.8),
+    "neon_coral": Surface(_CORAL, 0.4, 1.8),
+    "light_panel": Surface(_CREAM, 0.4, 1.2),
+    "screen": Surface(mix("muted", "neutral", 0.25), 0.2, 1.0),
+    "water": Surface(mix("secondary", "neutral", 0.15), 0.08, 0.35),
+    "glass_night": Surface(mix("muted", "primary", 0.55), 0.1, 0.25),
+    "leaf": Surface(_TEAL, 0.6, two_sided=True),
+}
+
 # --- Fixed display surface sizes --------------------------------------------
 # These mirror game/scripts/store/market.gd and web/src/lib/market/validation.ts.
 # Do not change them here without changing both of those files.

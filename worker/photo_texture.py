@@ -3,8 +3,9 @@
 Torch performs projection/scoring and bilinear sampling on the worker GPU.
 Batched CPU mesh rays establish visibility; standalone calls without a mesh
 use depth/confidence tests. One photo is resident at a time.
-The highest-scoring valid camera wins to avoid blurring labels across imperfect
-camera alignments. Unseen/uncertain texels keep the dense-color fallback.
+Detail comes from the highest-scoring valid camera alone, to avoid blurring
+labels across imperfect camera alignments; only exposure and white balance are
+averaged over cameras. Unseen/uncertain texels keep the dense-color fallback.
 """
 
 import logging
@@ -16,68 +17,6 @@ from PIL import Image, ImageOps
 from diagnostics import timed
 
 log = logging.getLogger("pipeline")
-
-
-@timed("surface_visibility", cuda=True)
-def free_space_mask(positions, views, device="cpu"):
-    """Reject inferred surfaces contradicted by at least two depth views.
-
-    A surface in front of the observed depth occupies photographed empty space.
-    Occluded and unobserved surfaces are retained. Any agreeing view vetoes a
-    removal; a 3x3 minimum-depth neighborhood protects thin silhouette details
-    against small alignment errors. This uses existing depth maps, not another
-    inference model, and runs on the same device as reconstruction.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    def tensor(value):
-        return torch.as_tensor(value, dtype=torch.float32, device=device)
-
-    points = tensor(positions)
-    empty = torch.zeros(len(points), dtype=torch.int32, device=device)
-    supported = torch.zeros(len(points), dtype=torch.bool, device=device)
-    for view in views:
-        depth = tensor(view["depth"])[None, None]
-        confidence = tensor(view["confidence"])[None, None]
-        # Invalid pixels must never become evidence for deleting geometry.
-        valid_depth = torch.isfinite(depth) & (depth > 0)
-        confidence = torch.where(valid_depth, confidence, 0)
-        depth = torch.where(valid_depth, depth, 0)
-        nearest = -F.max_pool2d(-depth, 3, stride=1, padding=1)
-        confidence = -F.max_pool2d(-confidence, 3, stride=1, padding=1)
-        K = tensor(view["K"])
-        pose = tensor(view["world_to_camera"])
-        height, width = depth.shape[-2:]
-        for start in range(0, len(points), 65536):
-            stop = start + 65536
-            camera = points[start:stop] @ pose[:3, :3].T + pose[:3, 3]
-            z = camera[:, 2]
-            uv = (camera @ K.T)[:, :2] / z.clamp_min(1e-8)[:, None]
-            grid = (uv + 0.5) * tensor([2 / width, 2 / height]) - 1
-
-            def sample(value, grid=grid):
-                return F.grid_sample(
-                    value, grid[None, None], mode="nearest", align_corners=False
-                )[0, 0, 0]
-
-            observed, closest = sample(depth), sample(nearest)
-            valid = (
-                (z > 0)
-                & (uv[:, 0] >= 1)
-                & (uv[:, 0] < width - 1)
-                & (uv[:, 1] >= 1)
-                & (uv[:, 1] < height - 1)
-                & (sample(confidence) > 1.5)
-                & (closest > 0)
-            )
-            empty[start:stop] += (valid & (z < closest * 0.97)).to(torch.int32)
-            supported[start:stop] |= valid & ((z - observed).abs() <= observed * 0.03)
-    rejected = ((empty >= 2) & ~supported).cpu().numpy()
-    log.info(
-        "Depth visibility rejected %d/%d surface samples", rejected.sum(), len(points)
-    )
-    return rejected
 
 
 def make_photo_views(
@@ -114,6 +53,91 @@ def make_photo_views(
     return views
 
 
+# Texels this close to a silhouette or the picture's edge (as a fraction of the
+# inference image's long side) give way to photos that show them head on.
+SEAM_FEATHER = 0.02
+# A silhouette texel still beats having no photo at all.
+SEAM_FLOOR = 0.02
+# Relative difference between the mesh and a photo's own depth map: full trust
+# up to the first, none from the second. Meshing moves surfaces by less.
+DEPTH_AGREE = 0.015
+DEPTH_REJECT = 0.03
+# Long side, in pixels, of the copy of each photo that carries exposure and
+# white balance. Those are blended across photos; finer detail is not.
+LOW_BAND_SIDE = 160
+# Photos land a pixel or two off (in inference pixels), so a sample this close
+# to where a photo measured the floor may well be showing the floor. That only
+# matters at the foot of the item, this share of its height: higher up the
+# margin would cost every outline seen against the floor its pixels, for
+# nothing.
+FLOOR_REACH = 2
+FLOOR_REACH_HEIGHT = 0.3
+CHUNK = 1 << 18
+
+
+def _upright_photo(path) -> np.ndarray:
+    """Full-resolution RGB pixels with the EXIF rotation applied.
+
+    prepare_images already registered pillow-heif if the upload needs it.
+    """
+    with Image.open(path) as source:
+        return np.asarray(ImageOps.exif_transpose(source).convert("RGB")).copy()
+
+
+def _upright_size(path) -> tuple[int, int]:
+    """(width, height) of _upright_photo(path), without decoding the pixels."""
+    with Image.open(path) as source:
+        width, height = source.size
+        orientation = source.getexif().get(0x0112, 1)
+    return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
+
+
+def _render_depth(scene, view) -> np.ndarray:
+    """Depth of the mesh as this camera sees it, on the inference pixel grid.
+
+    Pixels that miss the mesh are infinite.
+    """
+    import open3d as o3d
+
+    height, width = view["depth"].shape
+    pose = np.asarray(view["world_to_camera"], dtype=np.float64)
+    rotation, translation = pose[:3, :3], pose[:3, 3]
+    xs, ys = np.meshgrid(np.arange(width), np.arange(height))
+    pixels = np.stack([xs, ys, np.ones_like(xs)], axis=-1).reshape(-1, 3)
+    # Directions keep z = 1 in the camera frame, so the hit distance is depth.
+    directions = pixels @ np.linalg.inv(np.asarray(view["K"], dtype=np.float64)).T
+    rays = np.concatenate(
+        [
+            np.broadcast_to(-rotation.T @ translation, directions.shape),
+            directions @ rotation,
+        ],
+        axis=1,
+    ).astype(np.float32)
+    hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+    return hit.reshape(height, width)
+
+
+def _seam_feather(depth: np.ndarray) -> np.ndarray:
+    """0 at silhouettes, depth steps and the picture's edge, rising to 1 inside.
+
+    Cameras are never placed perfectly, so a photo's pixels land a little off
+    near its silhouettes: background colour on the item, or one part's colour
+    on another. Trusting each photo less there hands those texels to a photo
+    that sees them away from an edge.
+    """
+    from scipy import ndimage
+
+    background = ~np.isfinite(depth)
+    near = ndimage.minimum_filter(np.where(background, np.inf, depth), 3)
+    far = ndimage.maximum_filter(np.where(background, 0.0, depth), 3)
+    edge = background | (far - near > 0.03 * near)
+    edge[[0, -1], :] = True
+    edge[:, [0, -1]] = True
+    distance = ndimage.distance_transform_edt(~edge)
+    ramp = np.clip(distance / (SEAM_FEATHER * max(depth.shape)), 0.0, 1.0)
+    return (ramp * ramp * (3 - 2 * ramp)).astype(np.float32)
+
+
 @timed("photo_projection", cuda=True)
 def project_photos(
     positions,
@@ -124,7 +148,24 @@ def project_photos(
     report=lambda _p: None,
     *,
     mesh=None,
+    texel_size=None,
+    floor=None,
 ):
+    """Colour surface samples from the photos. Returns (colours, coverage).
+
+    Each sample takes its detail from the one photo that sees it best, so
+    labels stay sharp where the cameras do not line up exactly. Exposure and
+    white balance differ from photo to photo, so those (the low band of each
+    photo) are averaged over every photo that sees the sample; otherwise each
+    change of best photo would show as a patch of a different brightness.
+
+    `mesh` (vertices, triangles) gives exact visibility; without it the
+    reconstruction's depth and confidence maps decide. `texel_size` is the
+    width of one sample on the surface, used to pick a photo resolution that
+    does not alias. `floor` is (plane, cut) from the pipeline: the surface the
+    item stands on and how far above it still counts as that surface. Samples
+    no photo shows keep `fallback`.
+    """
     import torch
     import torch.nn.functional as F
 
@@ -144,9 +185,12 @@ def project_photos(
 
     points = tensor(positions)
     normal = F.normalize(tensor(normals), dim=1)
-    output = tensor(fallback).clone()
-    best_score = torch.zeros(len(points), device=device)
-    best_opacity = torch.zeros(len(points), device=device)
+    if floor is not None:
+        floor_normal, floor_offset = tensor(floor[0][:3]), float(floor[0][3])
+        cut = float(floor[1])
+        foot = FLOOR_REACH_HEIGHT * float((points @ floor_normal + floor_offset).max())
+    base = tensor(fallback)
+    count = len(points)
     visibility_scene = None
     if mesh is not None:
         import open3d as o3d
@@ -159,55 +203,86 @@ def project_photos(
         visibility_tolerance = max(
             float(np.linalg.norm(np.ptp(mesh[0], axis=0))) * 1e-4, 1e-7
         )
-    for view_index, view in enumerate(views):
-        # prepare_images already registers pillow-heif when needed. Apply the
-        # same EXIF orientation, but retain the uploaded photo's full resolution.
-        with Image.open(view["path"]) as source:
-            rgb = np.asarray(ImageOps.exif_transpose(source).convert("RGB")).copy()
-        height, width = rgb.shape[:2]
-        photo = tensor(rgb).permute(2, 0, 1)[None] / 255
-        depth = tensor(view["depth"])[None, None]
-        confidence = tensor(view["confidence"])[None, None]
-        K, world_to_camera = tensor(view["K"]), tensor(view["world_to_camera"])
-        rotation, translation = world_to_camera[:3, :3], world_to_camera[:3, 3]
-        camera_center = -rotation.T @ translation
-        visible = None
-        if visibility_scene is not None:
-            # A single batched CPU ray query per camera replaces coarse learned
-            # depth/confidence masks. Color sampling/scoring remains on CUDA.
-            pose = np.asarray(view["world_to_camera"])
-            center = -pose[:3, :3].T @ pose[:3, 3]
-            visible = torch.as_tensor(
-                mesh_visibility(
-                    visibility_scene, positions, center, visibility_tolerance
-                ),
-                device=device,
-            )
-        dh, dw = depth.shape[-2:]
+
+    def camera(view):
+        """This view's projection, shared by both passes."""
+        width, height = view["size"]
+        K, pose = tensor(view["K"]), tensor(view["world_to_camera"])
         # Original->prepared->inference resizes compose to this scale. The
         # prepared image and original have identical upright image content.
         scale = tensor([width, height]) / tensor(view["resized_size"])
-        offset = tensor(view["crop_offset"])
-        for start in range(0, len(points), 65536):
-            stop = min(start + 65536, len(points))
+        return K, pose[:3, :3], pose[:3, 3], scale, tensor(view["crop_offset"])
+
+    def to_photo(uv, scale, offset):
+        return (uv + offset + 0.5) * scale - 0.5
+
+    # ---- Pass 1: how well does each photo see each sample? ----------------
+    weights = torch.zeros((len(views), count), device=device)
+    best_weight = torch.zeros(count, device=device)
+    best_opacity = torch.zeros(count, device=device)
+    best_view = torch.zeros(count, dtype=torch.long, device=device)
+    prepared = []
+    for view_index, view in enumerate(views):
+        view = dict(view, size=_upright_size(view["path"]))
+        width, height = view["size"]
+        K, rotation, translation, scale, offset = camera(view)
+        depth = tensor(view["depth"])[None, None]
+        confidence = tensor(view["confidence"])[None, None]
+        dh, dw = depth.shape[-2:]
+        camera_center = -rotation.T @ translation
+        visible = feather = foreground = None
+        if visibility_scene is not None:
+            # A single batched CPU ray query per camera replaces coarse learned
+            # depth/confidence masks. Scoring and colour sampling stay on CUDA.
+            pose = np.asarray(view["world_to_camera"])
+            visible = torch.as_tensor(
+                mesh_visibility(
+                    visibility_scene,
+                    positions,
+                    -pose[:3, :3].T @ pose[:3, 3],
+                    visibility_tolerance,
+                ),
+                device=device,
+            )
+            rendered = _render_depth(visibility_scene, view)
+            feather = tensor(_seam_feather(rendered))[None, None]
+            foreground = tensor(np.isfinite(rendered))[None, None]
+        floor_seen = None
+        if floor is not None and visibility_scene is not None:
+            # A camera looking steeply down a side sees the floor just past
+            # its lower edge at nearly the same depth, and floor shows between
+            # thin parts. Where the photo itself measured floor, it does not
+            # show the item.
+            ys, xs = torch.meshgrid(
+                torch.arange(dh, device=device, dtype=torch.float32),
+                torch.arange(dw, device=device, dtype=torch.float32),
+                indexing="ij",
+            )
+            rays = torch.stack([xs, ys, torch.ones_like(xs)], dim=-1).reshape(-1, 3)
+            rays = rays @ torch.linalg.inv(K).T * depth.reshape(-1, 1)
+            height_seen = ((rays - translation) @ rotation) @ floor_normal
+            floor_seen = (
+                (
+                    (height_seen + floor_offset < cut)
+                    & (depth.reshape(-1) > 0)
+                    & (confidence.reshape(-1) > 1.5)
+                )
+                .float()
+                .reshape(1, 1, dh, dw)
+            )
+            floor_near = F.max_pool2d(floor_seen, 2 * FLOOR_REACH + 1, 1, FLOOR_REACH)
+        footprints = []
+        for start in range(0, count, CHUNK):
+            stop = min(start + CHUNK, count)
             xyz = points[start:stop]
-            camera = xyz @ rotation.T + translation
-            z = camera[:, 2]
-            projected = camera @ K.T
-            uv = projected[:, :2] / z.clamp_min(1e-8)[:, None]
-            # Interpolate the low-resolution maps instead of stamping their
-            # pixel grid into the full-resolution photo texture. Keep the
-            # nearest-depth check too: interpolation must not reveal an
-            # occluded surface at a foreground/background discontinuity.
-            observed_depth = sample(depth, uv)[:, 0]
-            nearest_depth = sample(depth, uv, "nearest")[:, 0]
-            observed_conf = sample(confidence, uv)[:, 0]
+            in_camera = xyz @ rotation.T + translation
+            z = in_camera[:, 2]
+            uv = (in_camera @ K.T)[:, :2] / z.clamp_min(1e-8)[:, None]
             direction = camera_center - xyz
             distance2 = direction.square().sum(dim=1).clamp_min(1e-8)
             cosine = (normal[start:stop] * F.normalize(direction, dim=1)).sum(dim=1)
-            # Reject background, hidden surfaces, grazing angles and uncertain
-            # geometry. Relative depth tolerance allows small meshing offsets;
-            # it is not an exact triangle-level visibility test at thin edges.
+            photo_uv = to_photo(uv, scale, offset)
+            # Reject background, hidden surfaces and grazing angles.
             valid = (
                 (z > 0)
                 & (uv[:, 0] >= 0)
@@ -215,63 +290,205 @@ def project_photos(
                 & (uv[:, 1] >= 0)
                 & (uv[:, 1] <= dh - 1)
                 & (cosine > 0.2)
+                & (photo_uv[:, 0] >= 0)
+                & (photo_uv[:, 0] <= width - 1)
+                & (photo_uv[:, 1] >= 0)
+                & (photo_uv[:, 1] <= height - 1)
             )
             if visible is None:
+                # Interpolate the low-resolution maps instead of stamping their
+                # pixel grid into the full-resolution photo texture. Keep the
+                # nearest-depth check too: interpolation must not reveal an
+                # occluded surface at a foreground/background discontinuity.
+                observed_depth = sample(depth, uv)[:, 0]
+                nearest_depth = sample(depth, uv, "nearest")[:, 0]
+                observed_conf = sample(confidence, uv)[:, 0]
                 valid &= (
                     (observed_depth > 0)
                     & (observed_conf > 1.5)
                     & ((z - observed_depth).abs() <= observed_depth * 0.02)
                     & ((z - nearest_depth).abs() <= nearest_depth * 0.02)
                 )
+                # Fade marginal projections into the fallback rather than
+                # switching abruptly at the confidence/depth thresholds.
+                depth_error = (z - observed_depth).abs() / observed_depth.clamp_min(
+                    1e-8
+                )
+                opacity = torch.minimum(
+                    ((0.02 - depth_error) / 0.01).clamp(0, 1),
+                    ((observed_conf - 1.5) / 1.0).clamp(0, 1),
+                )
+                opacity = opacity.square() * (3 - 2 * opacity)
+                trust = opacity
             else:
                 valid &= visible[start:stop]
-            original_uv = (uv + offset + 0.5) * scale - 0.5
-            valid &= (
-                (original_uv[:, 0] >= 0)
-                & (original_uv[:, 0] <= width - 1)
-                & (original_uv[:, 1] >= 0)
-                & (original_uv[:, 1] <= height - 1)
-            )
+                opacity = torch.ones_like(z)
+                trust = SEAM_FLOOR + (1 - SEAM_FLOOR) * sample(feather, uv)[:, 0]
+                # Where this photo's own depth is confident that the surface
+                # lies elsewhere, the mesh is misplaced for it and the pixel
+                # shows something else (often the floor behind a bulge).
+                observed_depth = sample(depth, uv)[:, 0]
+                nearest_depth = sample(depth, uv, "nearest")[:, 0]
+                error = torch.minimum(
+                    (z - observed_depth).abs() / observed_depth.clamp_min(1e-8),
+                    (z - nearest_depth).abs() / nearest_depth.clamp_min(1e-8),
+                )
+                known = (sample(confidence, uv)[:, 0] > 1.5) & (observed_depth > 0)
+                agrees = ((DEPTH_REJECT - error) / (DEPTH_REJECT - DEPTH_AGREE)).clamp(
+                    0, 1
+                )
+                trust = trust * torch.where(known, agrees, torch.ones_like(z))
+                if floor_seen is not None:
+                    rise = xyz @ floor_normal + floor_offset
+                    on_floor = sample(floor_seen, uv, "nearest")[:, 0] > 0
+                    by_floor = sample(floor_near, uv, "nearest")[:, 0] > 0
+                    on_floor |= by_floor & (rise < foot)
+                    above = rise > 1.5 * cut
+                    trust = torch.where(on_floor & above, torch.zeros_like(z), trust)
+            opacity = torch.where(valid & torch.isfinite(opacity), opacity, 0)
             # Prefer front-facing, well-resolved views. Compare projected pixel
             # density across cameras, rather than confidence's arbitrary scale.
-            score = (
-                cosine.clamp_min(0).square()
-                * (K[0, 0] * scale[0])
-                * (K[1, 1] * scale[1])
-                / distance2
-            )
-            # Fade marginal projections into the dense-color fallback rather
-            # than switching abruptly at the confidence/depth thresholds.
-            depth_error = (z - observed_depth).abs() / observed_depth.clamp_min(1e-8)
-            opacity = torch.minimum(
-                ((0.02 - depth_error) / 0.01).clamp(0, 1),
-                ((observed_conf - 1.5) / 1.0).clamp(0, 1),
-            )
-            if visible is not None:
-                opacity = torch.ones_like(z)
-            opacity = torch.where(valid & torch.isfinite(opacity), opacity, 0)
-            opacity = opacity.square() * (3 - 2 * opacity)
-            score *= opacity
-            score = torch.where(valid & torch.isfinite(score), score, 0)
-            better = score > best_score[start:stop]
-            color = sample(photo, original_uv)
-            output[start:stop] = torch.where(better[:, None], color, output[start:stop])
+            pixels_per_area = (K[0, 0] * scale[0]) * (K[1, 1] * scale[1]) / distance2
+            weight = cosine.clamp_min(0).square() * pixels_per_area * trust
+            weight = torch.where(valid & torch.isfinite(weight), weight, 0)
+            weights[view_index, start:stop] = weight
+            better = weight > best_weight[start:stop]
+            best_view[start:stop][better] = view_index
             best_opacity[start:stop] = torch.where(
                 better, opacity, best_opacity[start:stop]
             )
-            best_score[start:stop] = torch.maximum(best_score[start:stop], score)
-        del photo, depth, confidence
+            best_weight[start:stop] = torch.maximum(best_weight[start:stop], weight)
+            if texel_size is not None and bool(valid.any()):
+                footprints.append((texel_size * pixels_per_area.sqrt())[valid])
+        # Photo pixels under one texel, for the samples this photo colours.
+        step = 1
+        if footprints:
+            step = int(torch.cat(footprints).median().floor().clamp(1, 8).item())
+        prepared.append((view, step, foreground))
+    total = weights.sum(dim=0)
+    covered = best_weight > 0
+
+    # ---- Pass 2: read the colours, one photo in memory at a time ----------
+    kernel = torch.exp(-0.5 * (torch.arange(-4, 5, device=device) / 2.0) ** 2)
+    kernel = (kernel / kernel.sum())[None, None]
+
+    def blur(image):
+        channels = image.shape[1]
+        across = F.pad(image, (4, 4, 0, 0), mode="replicate")
+        across = F.conv2d(
+            across, kernel[:, :, None].repeat(channels, 1, 1, 1), groups=channels
+        )
+        down = F.pad(across, (0, 0, 4, 4), mode="replicate")
+        return F.conv2d(
+            down, kernel[:, :, :, None].repeat(channels, 1, 1, 1), groups=channels
+        )
+
+    sharp = base.clone()
+    low_best = torch.zeros_like(base)
+    low_mix = torch.zeros_like(base)
+    for view_index, (view, step, foreground) in enumerate(prepared):
+        chosen = torch.nonzero(weights[view_index] > 0)[:, 0]
+        if len(chosen):
+            photo = tensor(_upright_photo(view["path"])).permute(2, 0, 1)[None] / 255
+            height, width = photo.shape[-2:]
+            K, rotation, translation, scale, offset = camera(view)
+            shrink = min(1.0, LOW_BAND_SIDE / max(height, width))
+            small_size = (max(1, round(height * shrink)), max(1, round(width * shrink)))
+            small = F.adaptive_avg_pool2d(photo, small_size)
+            low = blur(small)
+            if foreground is not None:
+                # Average the item's own pixels only, so the floor around it
+                # does not tint its edges.
+                sy, sx = height / small_size[0], width / small_size[1]
+                ys, xs = torch.meshgrid(
+                    (torch.arange(small_size[0], device=device) + 0.5) * sy - 0.5,
+                    (torch.arange(small_size[1], device=device) + 0.5) * sx - 0.5,
+                    indexing="ij",
+                )
+                at = (torch.stack([xs, ys], dim=-1).reshape(-1, 2) + 0.5) / scale
+                inside = sample(foreground, at - 0.5 - offset).T.reshape(
+                    1, 1, *small_size
+                )
+                amount = blur(inside)
+                low = torch.where(
+                    amount > 0.05, blur(small * inside) / amount.clamp_min(1e-6), low
+                )
+            if step > 1:
+                # Average the photo pixels that fall inside one texel; reading
+                # single pixels from a much finer photo would alias.
+                photo = F.avg_pool2d(
+                    photo[..., : height // step * step, : width // step * step], step
+                )
+            for start in range(0, len(chosen), CHUNK):
+                index = chosen[start : start + CHUNK]
+                in_camera = points[index] @ rotation.T + translation
+                uv = (in_camera @ K.T)[:, :2] / in_camera[:, 2:].clamp_min(1e-8)
+                photo_uv = to_photo(uv, scale, offset)
+                colour = sample(photo, (photo_uv + 0.5) / step - 0.5)
+                smooth = sample(low, (photo_uv + 0.5) * shrink - 0.5)
+                share = weights[view_index, index] / total[index]
+                low_mix[index] += share[:, None] * smooth
+                mine = best_view[index] == view_index
+                sharp[index[mine]] = colour[mine]
+                low_best[index[mine]] = smooth[mine]
+            del photo, small, low
         report(93 + (view_index + 1) // len(views))
-    output = output * best_opacity[:, None] + tensor(fallback) * (
-        1 - best_opacity[:, None]
+    # Detail from the best photo, exposure shared by all that see the sample.
+    colour = (sharp + (low_mix - low_best)).clamp(0, 1)
+    output = torch.where(
+        covered[:, None],
+        colour * best_opacity[:, None] + base * (1 - best_opacity[:, None]),
+        base,
     )
-    coverage = float((best_score > 0).float().mean().item())
+    coverage = float(covered.float().mean().item())
     log.info(
         "Original-photo texture coverage: %.1f%% of surface texels (%s)",
         coverage * 100,
         device,
     )
     return output.cpu().numpy(), coverage
+
+
+def photographed_faces(vertices, triangles, views) -> np.ndarray:
+    """Boolean per triangle: does at least one photo show it?
+
+    Uses the same tests as project_photos, at each triangle's centre.
+    """
+    import open3d as o3d
+
+    vertices = np.asarray(vertices, dtype=np.float64)
+    corners = vertices[np.asarray(triangles)]
+    centres = corners.mean(axis=1)
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(vertices.astype(np.float32)),
+        o3d.core.Tensor(np.asarray(triangles, dtype=np.uint32)),
+    )
+    tolerance = max(float(np.linalg.norm(np.ptp(vertices, axis=0))) * 1e-4, 1e-7)
+    seen = np.zeros(len(centres), dtype=bool)
+    for view in views:
+        pose = np.asarray(view["world_to_camera"], dtype=np.float64)
+        rotation, translation = pose[:3, :3], pose[:3, 3]
+        centre = -rotation.T @ translation
+        in_camera = centres @ rotation.T + translation
+        z = in_camera[:, 2]
+        uv = (in_camera @ np.asarray(view["K"], dtype=np.float64).T)[:, :2]
+        uv /= np.maximum(z, 1e-8)[:, None]
+        towards = centre - centres
+        towards /= np.maximum(np.linalg.norm(towards, axis=1, keepdims=True), 1e-12)
+        height, width = view["depth"].shape
+        seen |= (
+            (z > 0)
+            & (uv[:, 0] >= 0)
+            & (uv[:, 0] <= width - 1)
+            & (uv[:, 1] >= 0)
+            & (uv[:, 1] <= height - 1)
+            & ((normals * towards).sum(axis=1) > 0.2)
+            & mesh_visibility(scene, centres, centre, tolerance)
+        )
+    return seen
 
 
 @timed("texture_mesh_visibility")

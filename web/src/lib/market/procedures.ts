@@ -12,8 +12,9 @@ import type { SchemaType } from "~/zenstack/schema";
 
 import {
     fail,
-    footprintHalf,
     listingUrl,
+    MarketError,
+    overlaps,
     placement,
     stallId,
     stallSurfaces,
@@ -180,23 +181,118 @@ async function placementWrite<T>(
     });
 }
 // Ends a player's stall claim and takes everything off the stall's tables and
-// walls, which returns those items to the owner's inventory. Returns the
+// walls, which returns those items to the owner's inventory. The arrangement
+// is remembered as the store's layout (replacing the one saved before), so
+// the next stall claimed for that store starts out the same. Returns the
 // stall that was released, or null if the player had none.
 async function releaseStall(tx: Tx, uid: string) {
     await lockWorld(tx);
     const claim = await tx.stallClaim.findUnique({
         where: { userId: uid },
-        select: { stallId: true },
+        select: { stallId: true, storeId: true },
     });
     if (!claim) return null;
-    await tx.itemPlacement.deleteMany({
-        where: {
-            worldId: WORLD_ID,
-            surfaceId: { in: stallSurfaces(claim.stallId) },
+    const inStall = {
+        worldId: WORLD_ID,
+        surfaceId: { in: stallSurfaces(claim.stallId) },
+    };
+    const shown = await tx.itemPlacement.findMany({
+        where: inStall,
+        select: {
+            itemId: true,
+            surfaceId: true,
+            x: true,
+            y: true,
+            z: true,
+            yaw: true,
         },
     });
+    await tx.stallLayoutItem.deleteMany({ where: { storeId: claim.storeId } });
+    if (shown.length)
+        await tx.stallLayoutItem.createMany({
+            data: shown.map(({ surfaceId, ...frame }) => ({
+                ...frame,
+                storeId: claim.storeId,
+                // "stall-4-table-left" is saved as "table-left".
+                surface: surfaceId.slice(claim.stallId.length + 1),
+            })),
+        });
+    await tx.itemPlacement.deleteMany({ where: inStall });
     await tx.stallClaim.delete({ where: { stallId: claim.stallId } });
     return claim.stallId;
+}
+// Puts a store's saved layout back on display in a stall just claimed for it,
+// and returns how many items that was. An item is left in the inventory if
+// it can no longer stand where it was: it was sold or removed (its row is
+// gone), is no longer ready to display, or changed between picture and model.
+async function restoreLayout(tx: Tx, stall: string, storeId: string) {
+    const saved = await tx.stallLayoutItem.findMany({
+        where: { storeId },
+        include: {
+            item: {
+                select: {
+                    storeId: true,
+                    imageAssetId: true,
+                    scanJobId: true,
+                    externalUrl: true,
+                    placement: { select: { id: true } },
+                },
+            },
+        },
+        orderBy: { itemId: "asc" },
+    });
+    const restored: {
+        id: string;
+        itemId: string;
+        worldId: string;
+        surfaceId: string;
+        model: boolean;
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+    }[] = [];
+    for (const { item, itemId, surface, x, y, z, yaw } of saved) {
+        const surfaceId = `${stall}-${surface}`;
+        const model = !!item.scanJobId;
+        if (
+            item.storeId !== storeId ||
+            item.placement ||
+            !item.externalUrl ||
+            (!item.imageAssetId && !item.scanJobId) ||
+            surfaceKind(surfaceId) !== (model ? "table" : "wall")
+        )
+            continue;
+        let frame: ReturnType<typeof placement>;
+        try {
+            frame = placement({ worldId: WORLD_ID, surfaceId, x, y, z, yaw });
+        } catch (error) {
+            // The saved spot is no longer inside the surface's bounds.
+            if (error instanceof MarketError) continue;
+            throw error;
+        }
+        if (
+            restored.some(
+                (other) =>
+                    other.surfaceId === surfaceId &&
+                    overlaps(model, frame, other),
+            )
+        )
+            continue;
+        restored.push({
+            id: randomUUID(),
+            itemId,
+            worldId: WORLD_ID,
+            surfaceId,
+            model,
+            ...frame,
+        });
+    }
+    if (restored.length)
+        await tx.itemPlacement.createMany({
+            data: restored.map(({ model: _model, ...row }) => row),
+        });
+    return restored.length;
 }
 // A snapshot of the world: every placement, and which stalls are claimed.
 // `viewer` is the player asking, who learns which stall is their own. The
@@ -493,7 +589,7 @@ export const marketProcedures = {
             // Claiming the stall you already hold, for the same store, changes
             // nothing: a retry after a lost reply must not look like a failure.
             if (own?.stallId === stall && own.storeId === store.id)
-                return claimed;
+                return { ...claimed, restored: 0 };
             if (own)
                 fail(
                     409,
@@ -511,7 +607,8 @@ export const marketProcedures = {
                     "STALL_TAKEN",
                     "Someone else has claimed this stall.",
                 );
-            // A newly claimed stall always starts empty.
+            // A newly claimed stall starts with nothing left over from before,
+            // then with the layout this store had the last time it was open.
             await tx.itemPlacement.deleteMany({
                 where: {
                     worldId: WORLD_ID,
@@ -521,7 +618,10 @@ export const marketProcedures = {
             await tx.stallClaim.create({
                 data: { stallId: stall, userId: uid, storeId: store.id },
             });
-            return claimed;
+            return {
+                ...claimed,
+                restored: await restoreLayout(tx, stall, store.id),
+            };
         });
     },
     marketReleaseStall: async ({ client, args }) => {
@@ -617,19 +717,7 @@ export const marketProcedures = {
                 where: { worldId: args.worldId, surfaceId: args.surfaceId },
                 select: { x: true, y: true, z: true, yaw: true },
             });
-            if (
-                neighbors.some((other) => {
-                    const separation = item.scanJobId
-                        ? footprintHalf(p.yaw) + footprintHalf(other.yaw) + 0.01
-                        : 0.61;
-                    return (
-                        Math.abs(other.x - p.x) < separation &&
-                        (item.scanJobId
-                            ? Math.abs(other.z - p.z) < separation
-                            : Math.abs(other.y - p.y) < 0.81)
-                    );
-                })
-            )
+            if (neighbors.some((other) => overlaps(!!item.scanJobId, p, other)))
                 fail(409, "OCCUPIED", "That space is occupied.");
             return json(
                 await tx.itemPlacement.create({

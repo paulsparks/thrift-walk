@@ -352,7 +352,7 @@ func _preview_model(id: String, target: MeshInstance3D) -> void:
 			loaded.free()
 		return
 	if loaded == null:
-		preview_changed.emit("Model unavailable. Esc to return to inventory")
+		preview_changed.emit("Model unavailable. %s to return to inventory" % _back_control())
 		return
 	for mesh: MeshInstance3D in loaded.get_children():
 		mesh.material_override = _preview_material
@@ -527,7 +527,9 @@ func _update_preview() -> void:
 	if _preview_material.albedo_color != color:
 		_preview_material.albedo_color = color
 	var message := "Click to aim"
-	if InputMode.pointer_captured():
+	if InputMode.touch:
+		message = ("Tap Place · Turn to rotate" if table else "Tap Place") if _valid else reason
+	elif InputMode.pointer_captured():
 		message = (
 			("Click to place · Scroll to rotate" if table else "Click to place")
 			if _valid
@@ -539,52 +541,73 @@ func _update_preview() -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if InputMode.mode != InputMode.Mode.PLACING or _pending:
+	if InputMode.mode != InputMode.Mode.PLACING or not event is InputEventMouseButton:
 		return
-	if event is InputEventMouseButton and _wanted_kind() == "table" and _preview_ready:
-		var mouse := event as InputEventMouseButton
-		if mouse.pressed and mouse.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
-			var direction := 1.0 if mouse.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0
-			_yaw = wrapf(_yaw + direction * ROTATION_STEP, -PI, PI)
-			_preview.global_transform = (
-				_surface_xf * Transform3D(Basis(Vector3.UP, _yaw), _position)
-			)
-			_failed_position = Vector3(INF, INF, INF)
-			_update_preview()
+	var mouse := event as InputEventMouseButton
+	if not mouse.pressed:
+		return
+	if mouse.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
+		if rotate_preview(1.0 if mouse.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0):
 			get_viewport().set_input_as_handled()
-			return
-	if (
-		event is InputEventMouseButton
-		and (event as InputEventMouseButton).pressed
-		and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT
-	):
-		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+	elif mouse.button_index == MOUSE_BUTTON_LEFT:
+		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not InputMode.touch:
 			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 			get_viewport().set_input_as_handled()
 			return
-		if not _valid or _surface_id.is_empty():
-			return
-		_pending = true
-		_request_id = Api.request_id()
-		_last_command = {
-			"op": "place",
-			"requestId": _request_id,
-			"itemId": _item.id,
-			"x": _position.x,
-			"y": _position.y,
-			"z": _position.z,
-			"surfaceId": _surface_id,
-			"yaw": _yaw
-		}
-		Server.submit_placement(_last_command)
-		preview_changed.emit("Saving…")
-		_retry_pending(_request_id)
+		confirm_placement()
+
+
+## What the player uses to leave placement: a key, or a touch button.
+func _back_control() -> String:
+	return "Cancel" if InputMode.touch else "Esc"
+
+
+## Whether the item being placed can be turned (models can, pictures cannot).
+func preview_rotates() -> bool:
+	return InputMode.mode == InputMode.Mode.PLACING and _wanted_kind() == "table"
+
+
+## Turns the model being placed by one step, clockwise for a positive
+## `direction`. Returns false if there is nothing to turn.
+func rotate_preview(direction: float) -> bool:
+	if not preview_rotates() or not _preview_ready or _pending:
+		return false
+	_yaw = wrapf(_yaw + signf(direction) * ROTATION_STEP, -PI, PI)
+	_preview.global_transform = _surface_xf * Transform3D(Basis(Vector3.UP, _yaw), _position)
+	_failed_position = Vector3(INF, INF, INF)
+	_update_preview()
+	return true
+
+
+## Puts the item where the preview shows it, if that spot is allowed.
+func confirm_placement() -> void:
+	if InputMode.mode != InputMode.Mode.PLACING or _pending:
+		return
+	if not _valid or _surface_id.is_empty():
+		return
+	_pending = true
+	_request_id = Api.request_id()
+	_last_command = {
+		"op": "place",
+		"requestId": _request_id,
+		"itemId": _item.id,
+		"x": _position.x,
+		"y": _position.y,
+		"z": _position.z,
+		"surfaceId": _surface_id,
+		"yaw": _yaw
+	}
+	Server.submit_placement(_last_command)
+	preview_changed.emit("Saving…")
+	_retry_pending(_request_id)
 
 
 func _retry_pending(id: String) -> void:
 	await get_tree().create_timer(15).timeout
 	if _pending and id == _request_id:
-		preview_changed.emit("Connection interrupted. Reconciling… Esc to return to inventory")
+		preview_changed.emit(
+			"Connection interrupted. Reconciling… %s to return to inventory" % _back_control()
+		)
 		poll_world()
 		Server.submit_placement(_last_command)
 		_retry_pending(id)
@@ -596,7 +619,9 @@ func _result(result: Dictionary) -> void:
 	if (result.status as int) == 0 or (result.status as int) >= 500:
 		# The commit may have succeeded. Keep the exact command pending; its
 		# existing retry timer reconciles and reuses the same idempotency key.
-		preview_changed.emit("Connection interrupted. Reconciling… Esc to return to inventory")
+		preview_changed.emit(
+			"Connection interrupted. Reconciling… %s to return to inventory" % _back_control()
+		)
 		poll_world()
 		return
 	_pending = false

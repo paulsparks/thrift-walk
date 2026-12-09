@@ -5,6 +5,8 @@ var _connection_failure := ""
 var _last_result: Dictionary = {}
 
 
+# The test's modes each end the run early.
+# gdlint: disable=max-returns
 func _ready() -> void:
 	await get_tree().process_frame
 	reparent(get_tree().root)
@@ -134,6 +136,11 @@ func _ready() -> void:
 			check(view.get_yaw() != yaw, "normal mouse look resumes")
 	print("CAPTURE_CAMERA_PASS")
 	print("INPUT_PREVIEW_NAMEPLATE_PASS")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	if OS.get_environment("TEST_CHAT_LISTEN") == "1":
+		await _chat_listen()
+		return
+	await _chat()
 	InputMode.set_mode(InputMode.Mode.STORE)
 	check(not InputMode.gameplay(), "overlay suppresses gameplay")
 	var inventory := await Api.request("/api/market/stores")
@@ -166,6 +173,7 @@ func _ready() -> void:
 		var store_id := await _store_of(item_id, inventory.data.stores as Array)
 		check(not store_id.is_empty(), "placement fixture belongs to one of the player's stores")
 		var stall := await _claim_stall(local_player, store_id, inventory.data.stores as Array)
+		await _clear_restored(item_id)
 		var command := {
 			"op": "place",
 			"itemId": item_id,
@@ -235,6 +243,7 @@ func _ready() -> void:
 			await get_tree().create_timer(0.1).timeout
 		check((_last_result.get("status", 0) as int) == 200, "authoritative removal")
 		await _release_stall(command, store_id)
+		await _reclaim_restores(local_player, stall, command, inventory.data.stores as Array)
 	result = await Api.request("/api/auth/sign-out", "POST")
 	check((result.status as int) == 200, "native sign-out")
 	Server.disconnect_game()
@@ -412,6 +421,154 @@ func _release_stall(command: Dictionary, store_id: String) -> void:
 	)
 	command.requestId = Api.request_id()
 	check(_status(await _reply(command)) != 200, "nothing can be placed without a stall")
+
+
+## Claiming a stall again for the same store puts its saved layout back.
+func _reclaim_restores(
+	player: PlayerController, stall: Stall, command: Dictionary, stores: Array
+) -> void:
+	var item_id := str(command.itemId)
+	var store_id := await _store_of(item_id, stores)
+	check(await _walk_to(player, stall.global_transform * Vector3(0, 0, 2.5)), "walk to the sign")
+	stall.sign_body.emit_signal("triggered")
+	for store: Dictionary in stores:
+		if str(store.id) == store_id:
+			(await _menu_button(str(store.name))).pressed.emit()
+	for i in 100:
+		if not Market.my_stall().is_empty() and not _placement_of(item_id).is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	_last_result = {}
+	var restored := _placement_of(item_id)
+	check(not restored.is_empty(), "saved layout is put back on claiming: " + _menu_status())
+	check(
+		(
+			str(restored.surfaceId) == str(command.surfaceId)
+			and is_equal_approx(restored.x as float, command.x as float)
+			and is_equal_approx(restored.y as float, command.y as float)
+		),
+		"restored item is where it was"
+	)
+	var said := false
+	for node: Node in (AppUI.get("_box") as Node).find_children("*", "Label", true, false):
+		said = said or (node as Label).text.begins_with("Your saved layout is back on display: 1 ")
+	check(said, "the stall panel says the layout was restored")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	check(
+		_inventory_item(await _items(store_id), item_id).get("placementId") != null,
+		"inventory shows the restored item as placed"
+	)
+	# Leave an empty layout behind, so the next run starts with a bare stall.
+	await _clear_restored(item_id)
+	check(_status(await _reply({"op": "release", "requestId": Api.request_id()})) == 200, "release")
+	for i in 100:
+		if Market.my_stall().is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	check(Market.my_stall().is_empty(), "stall released after the layout check")
+	print("LAYOUT_RESTORE_PASS")
+
+
+## The world's placement of an item, or {} if it is not on display.
+func _placement_of(item_id: String) -> Dictionary:
+	for placement: Dictionary in Market.placements.values():
+		if str(placement.get("itemId", "")) == item_id:
+			return placement
+	return {}
+
+
+## Takes the test item down if the store's saved layout put it on display
+## (after a run that left the stall without clearing it).
+func _clear_restored(item_id: String) -> void:
+	await Market.poll_world()
+	var restored := _placement_of(item_id)
+	if restored.is_empty():
+		return
+	var removal := {
+		"op": "remove",
+		"itemId": item_id,
+		"requestId": Api.request_id(),
+		"placementId": restored.id,
+		"revision": restored.revision
+	}
+	check(_status(await _reply(removal)) == 200, "restored item can be taken down")
+	await Market.poll_world()
+	print("LAYOUT_RESTORED_ITEM_CLEARED")
+
+
+## Lines of chat heard so far that match `text`, said by this player or not.
+func _heard(text: String, mine: bool) -> Array:
+	return Chat.messages.filter(
+		func(entry: Dictionary) -> bool:
+			return str(entry.text) == text and (entry.mine as bool) == mine
+	)
+
+
+func _wait_heard(text: String, mine: bool, seconds: float = 10.0) -> bool:
+	for i in int(seconds * 10.0):
+		if not _heard(text, mine).is_empty():
+			return true
+		await get_tree().create_timer(0.1).timeout
+	return false
+
+
+## Chat goes through the game server: it comes back cleaned and filtered, and
+## too many messages at once are refused.
+func _chat() -> void:
+	var greeting := "hello from %s" % str(Api.user.name)
+	Chat.open_input()
+	check(InputMode.mode == InputMode.Mode.CHAT, "chat opens while playing")
+	var field := (Chat.get("_hud") as ChatHud).get("_field") as LineEdit
+	field.text = "  " + greeting + "  "
+	field.text_submitted.emit(field.text)
+	check(InputMode.mode == InputMode.Mode.PLAYING, "sending a message returns to play")
+	check(await _wait_heard(greeting, true), "own message comes back from the server")
+	var line: Dictionary = _heard(greeting, true)[0]
+	check(str(line.name) == str(Api.user.name), "message carries the account's name")
+	check(str(line.chatId).length() == 16, "message carries a mute code")
+	Chat.send("well shit, [b]nice[/b] stall")
+	check(await _wait_heard("well ****, [b]nice[/b] stall", true), "server masks blocked words")
+	Chat.send("x".repeat(500))
+	check(await _wait_heard("x".repeat(Chat.MAX_LENGTH), true), "server cuts long messages")
+	if OS.get_environment("TEST_CHAT_PARTNER") == "1":
+		check(await _wait_heard("heard you", false, 60.0), "another player's reply arrives")
+		print("CHAT_PARTNER_PASS")
+	for index in Chat.BURST + 3:
+		Chat.send("flood %d" % index)
+	check(await _wait_heard(Chat.TOO_FAST, false), "flooding is refused with a notice")
+	check(_heard("flood %d" % (Chat.BURST + 2), true).is_empty(), "refused messages are not sent")
+	print("CHAT_PASS")
+
+
+## Run as a second player: waits for the first one to speak, then answers.
+func _chat_listen() -> void:
+	var heard: Dictionary = {}
+	for i in 600:
+		for entry in Chat.messages:
+			if not (entry.mine as bool) and str(entry.text).begins_with("hello from "):
+				heard = entry
+		if not heard.is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	check(not heard.is_empty(), "another player's message arrives")
+	var bubble := false
+	for node: Node in get_tree().current_scene.find_children("Player_*", "", false, false):
+		var speech := (node as PlayerController).get("_speech") as Label3D
+		bubble = bubble or (speech.visible and speech.text == str(heard.text))
+	check(bubble, "the speaker has a speech bubble")
+	Chat.send("heard you")
+	check(await _wait_heard("heard you", true), "reply is sent")
+	# Muting hides what they said and anything they say next.
+	Chat.set_muted(str(heard.chatId), str(heard.name), true)
+	check(_heard(str(heard.text), false).is_empty(), "muting hides earlier messages")
+	var before := Chat.messages.size()
+	await get_tree().create_timer(8).timeout
+	check(
+		Chat.messages.slice(before).all(func(entry: Dictionary) -> bool: return entry.mine as bool),
+		"a muted player is not heard"
+	)
+	print("CHAT_LISTEN_PASS")
+	get_tree().quit()
 
 
 func check(condition: bool, description: String) -> void:

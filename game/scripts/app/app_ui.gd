@@ -33,6 +33,8 @@ var _error := ""
 var _remove_command: Dictionary = {}
 var _remove_serial := 0
 var _stall := StallPanel.new()
+# The browser build's sign-in form (HTML, so passwords can be autofilled).
+var _web_login := WebLogin.new()
 
 
 func _ready() -> void:
@@ -49,6 +51,7 @@ func _ready() -> void:
 	Server.placement_result.connect(_placement_result)
 	Market.refreshed.connect(_world_refreshed)
 	Market.preview_changed.connect(func(message: String) -> void: _hint.text = message)
+	_web_login.submitted.connect(_attempt_sign_in)
 	_check_login.call_deferred()
 
 
@@ -113,6 +116,9 @@ func _centered_spinner(parent: Control) -> LoadingSpinner:
 
 func _reset(title: String, height: float = 360.0) -> void:
 	_clear_loading()
+	# Any menu replaces the browser sign-in form.
+	_web_login.hide()
+	_panel.visible = not _in_world()
 	for child in _box.get_children():
 		_box.remove_child(child)
 		child.queue_free()
@@ -128,7 +134,7 @@ func _reset(title: String, height: float = 360.0) -> void:
 		width = 520.0
 		_menu_height = 320.0
 	if InputMode.mode == InputMode.Mode.PAUSE:
-		_menu_height = 220.0
+		_menu_height = 350.0
 	_panel.custom_minimum_size.x = minf(width, get_viewport().get_visible_rect().size.x - 40)
 	_content_scroll.custom_minimum_size.y = minf(
 		_menu_height, get_viewport().get_visible_rect().size.y - 100
@@ -196,6 +202,7 @@ func field(placeholder: String, value: String = "") -> LineEdit:
 	node.text = value
 	node.max_length = 254
 	_box.add_child(node)
+	WebPrompt.attach(node, "Done")
 	return node
 
 
@@ -203,25 +210,13 @@ func _mode_changed() -> void:
 	_clear_loading()
 	_detail_generation += 1
 	var mode := InputMode.mode
-	_root.get_node("Dim").set(
-		"visible", mode not in [InputMode.Mode.PLAYING, InputMode.Mode.PLACING]
-	)
-	_panel.visible = mode not in [InputMode.Mode.PLAYING, InputMode.Mode.PLACING]
+	if mode != InputMode.Mode.LOGIN:
+		_web_login.hide()
+	_root.get_node("Dim").set("visible", not _in_world())
+	_panel.visible = not _in_world()
 	_hint.visible = mode == InputMode.Mode.PLACING
 	if mode == InputMode.Mode.PAUSE:
-		_reset("Paused")
-		label("The market is still live.")
-		(
-			button(
-				"Resume",
-				func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING),
-				null,
-				false,
-				true
-			)
-			. grab_focus()
-		)
-		button("Exit", sign_out)
+		_render_pause()
 	elif mode == InputMode.Mode.CONNECTING:
 		_reset("Connecting")
 		_start_loading()
@@ -231,6 +226,57 @@ func _mode_changed() -> void:
 		else:
 			_render_inventory()
 		_start_loading()
+
+
+## Whether the player is in the mall with no menu open.
+func _in_world() -> bool:
+	return InputMode.mode in [InputMode.Mode.PLAYING, InputMode.Mode.PLACING, InputMode.Mode.CHAT]
+
+
+func _render_pause() -> void:
+	_reset("Paused")
+	label("The market is still live.")
+	(
+		button(
+			"Resume", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING), null, false, true
+		)
+		. grab_focus()
+	)
+	button("Mute players", _render_mutes)
+	var high := Graphics.high()
+	button(
+		"Graphics: High" if high else "Graphics: Low",
+		func() -> void:
+			Graphics.set_quality(Graphics.Quality.LOW if high else Graphics.Quality.HIGH)
+			_render_pause()
+	)
+	button("Exit", sign_out)
+
+
+## The pause menu's list of players heard in chat, each with a mute switch.
+## Muting only affects this player's own screen.
+func _render_mutes() -> void:
+	if InputMode.mode != InputMode.Mode.PAUSE:
+		return
+	_reset("Mute players")
+	var speakers := Chat.speakers()
+	if speakers.is_empty():
+		label("Nobody has said anything in chat yet.")
+	else:
+		label("A muted player's messages are hidden on your screen only.")
+	for speaker: Dictionary in speakers:
+		var row := HBoxContainer.new()
+		_box.add_child(row)
+		label(str(speaker.name), row)
+		var is_muted := speaker.muted as bool
+		button(
+			"Unmute" if is_muted else "Mute",
+			func() -> void:
+				Chat.set_muted(str(speaker.chatId), str(speaker.name), not is_muted)
+				_render_mutes(),
+			row
+		)
+	button("Back", _render_pause)
 
 
 func _check_login() -> void:
@@ -260,6 +306,10 @@ func _check_login() -> void:
 func _login_form(message: String = "") -> void:
 	InputMode.set_mode(InputMode.Mode.LOGIN)
 	_reset("Sign in to ThriftWalk")
+	if WebLogin.available():
+		_panel.hide()
+		_web_login.show(message)
+		return
 	_status.text = message
 	label("Email")
 	_email = field("you@example.com")
@@ -275,36 +325,49 @@ func _login_form(message: String = "") -> void:
 
 
 func _sign_in() -> void:
+	_attempt_sign_in(_email.text, _password.text)
+
+
+## Signs in with what was typed, in the game's own form or the browser's.
+func _attempt_sign_in(email: String, password: String) -> void:
 	if _busy:
 		return
-	if not _email.text.contains("@") or _password.text.is_empty():
-		_status.text = "Enter a valid email and your password."
+	if not email.contains("@") or password.is_empty():
+		_login_status("Enter a valid email and your password.")
 		return
 	_busy = true
 	_set_buttons_disabled(true)
-	_status.text = ""
-	var loading := _start_loading()
+	_login_status("")
+	_web_login.set_busy(true)
+	var loading := -1 if _web_login.is_shown() else _start_loading()
 	var result := await Api.request(
-		"/api/auth/sign-in/email",
-		"POST",
-		{"email": _email.text.strip_edges(), "password": _password.text}
+		"/api/auth/sign-in/email", "POST", {"email": email.strip_edges(), "password": password}
 	)
 	if is_instance_valid(_password):
 		_password.text = ""
-	if (result.status as int) == 200:
-		var checked := await Api.validate()
-		if (checked.status as int) == 200:
-			_connect_world()
-		else:
-			_status.text = Api.message(checked)
-	elif (result.status as int) in [400, 401, 403]:
-		_status.text = "Invalid email or password."
-	else:
-		_status.text = "Connection failed. Please retry signing in."
-
 	_busy = false
 	_finish_loading(loading)
 	_set_buttons_disabled(false)
+	_web_login.set_busy(false)
+	if (result.status as int) == 200:
+		var checked := await Api.validate()
+		if (checked.status as int) == 200:
+			# Leaving the login screen removes the browser form, which is how
+			# the browser learns the password was accepted and offers to save it.
+			_connect_world()
+		else:
+			_login_status(Api.message(checked))
+	elif (result.status as int) in [400, 401, 403]:
+		_login_status("Invalid email or password.")
+	else:
+		_login_status("Connection failed. Please retry signing in.")
+
+
+func _login_status(message: String) -> void:
+	if _web_login.is_shown():
+		_web_login.set_error(message)
+	elif is_instance_valid(_status):
+		_status.text = message
 
 
 func _set_buttons_disabled(value: bool) -> void:
