@@ -42,7 +42,8 @@ export const WORLD_ID = "retro_mall";
 //   2: placements are stored in surface-local coordinates.
 //   3: the retro mall map; items are placed in stalls that players claim.
 //   4: in-game text chat (new messages between the game and its server).
-export const GAME_PROTOCOL = 4;
+//   5: player movement reaches clients as one packed snapshot per tick.
+export const GAME_PROTOCOL = 5;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))

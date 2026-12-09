@@ -48,6 +48,8 @@ var _ducking := false
 var _fullscreen := false
 var _can_fullscreen := false
 var _next_fullscreen_check := 0
+# What the last drawing depended on besides the buttons: [size, shown, upright].
+var _drawn: Array = []
 
 
 func _ready() -> void:
@@ -103,8 +105,12 @@ func _process(_delta: float) -> void:
 			)
 			as bool
 		)
-	_layout()
-	queue_redraw()
+	# Drawing every circle and label again costs a phone real time each frame,
+	# so only do it when something on screen has changed.
+	var look: Array = [size, active(), _portrait()]
+	if _layout() or look != _drawn:
+		_drawn = look
+		queue_redraw()
 
 
 func _stick_center() -> Vector2:
@@ -112,8 +118,9 @@ func _stick_center() -> Vector2:
 
 
 ## Works out which buttons are on screen and where. Buttons come and go with
-## what the player is doing, so this runs every frame.
-func _layout() -> void:
+## what the player is doing, so this runs every frame. Returns whether
+## anything about them changed.
+func _layout() -> bool:
 	var corner := Vector2(size.x - MARGIN, size.y - MARGIN)
 	var next: Dictionary = {}
 	if active():
@@ -137,11 +144,14 @@ func _layout() -> void:
 			next["run"] = _button(corner + Vector2(-44, -212), 40, "RUN", _running)
 			if is_instance_valid(Context.object):
 				next["use"] = _button(corner + Vector2(-176, -150), 50, "USE", true)
+	if next == _buttons:
+		return false
 	# A button that disappeared lets go of the finger on it.
 	for finger: int in _fingers.keys():
 		if not next.has(_fingers[finger]):
 			_fingers.erase(finger)
 	_buttons = next
+	return true
 
 
 func _button(at: Vector2, radius: float, text: String, lit: bool = false) -> Dictionary:
@@ -170,6 +180,7 @@ func _input(event: InputEvent) -> void:
 			_finger_down(touch.index, touch.position)
 		else:
 			_finger_up(touch.index, touch.position)
+		queue_redraw()
 		get_viewport().set_input_as_handled()
 	elif event is InputEventScreenDrag:
 		var drag := event as InputEventScreenDrag
@@ -281,6 +292,7 @@ func _hold(action: String, down: bool) -> void:
 ## past the slack is sent as half strength or more.
 func _move(offset: Vector2) -> void:
 	_stick = offset.limit_length(1.0)
+	queue_redraw()
 	var push := Vector2.ZERO
 	if _stick.length() > STICK_SLACK:
 		push = _stick.normalized() * (0.5 + 0.5 * _stick.length())

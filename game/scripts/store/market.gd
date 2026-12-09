@@ -17,6 +17,11 @@ const TABLE_REACH := 2.0
 # Picture boards hang above and behind the tables, so frames need more reach.
 const WALL_REACH := 3.5
 const AIM_REACH := 4.0
+# How often the world is fetched from the backend. The game server asks every
+# SERVER_POLL_MS and passes any change straight on to its players, so a client
+# only asks for itself now and then, in case one of those messages went astray.
+const SERVER_POLL_MS := 2000
+const CLIENT_POLL_MS := 10000
 var placements: Dictionary = {}
 # Claimed stalls from the latest snapshot, keyed by stall id (see stall.gd).
 # Each is {stallId, storeName, mine, storeId}; a stall that is not listed is
@@ -89,7 +94,9 @@ func poll_world() -> void:
 	if _polling:
 		return
 	_polling = true
-	_next_poll = Time.get_ticks_msec() + 2000
+	_next_poll = (
+		Time.get_ticks_msec() + (SERVER_POLL_MS if Server.is_dedicated() else CLIENT_POLL_MS)
+	)
 	var epoch := Api.generation
 	var world := get_tree().current_scene
 	var result := await Api.request(
