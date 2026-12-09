@@ -291,14 +291,15 @@ model without rerunning reconstruction, run from `worker/`:
 
 Regression checks: the `test:market` script requires `DATABASE_URL` to point
 to a disposable PostgreSQL service on port 55432. The model/interaction and
-mall/stall, chat, touch-control, scenery-merging and movement-snapshot smoke
-tests run without a backend:
+mall/stall, chat, touch-control, scenery-merging, movement-snapshot and
+casino smoke tests run without a backend:
 `godot --headless --path game res://tests/scan_model_smoke.tscn`,
 `godot --headless --path game res://tests/stall_smoke.tscn`,
 `godot --headless --path game res://tests/chat_smoke.tscn`,
 `godot --headless --path game res://tests/touch_smoke.tscn`,
-`godot --headless --path game res://tests/batch_smoke.tscn` and
-`godot --headless --path game res://tests/snapshot_smoke.tscn`.
+`godot --headless --path game res://tests/batch_smoke.tscn`,
+`godot --headless --path game res://tests/snapshot_smoke.tscn` and
+`godot --headless --path game res://tests/casino_smoke.tscn`.
 The worker's own tests run from `worker/` with
 `python -m unittest discover -p "test_*.py"`.
 
@@ -316,7 +317,8 @@ Make sure to use Visual Studio Code as your editor:
 ##### The mall (`retro_mall.tscn`)
 
 The game world is `game/scenes/maps/retro_mall.tscn`: a lobby where players
-spawn, and a concourse with ten stalls, five on each side. The dedicated server
+spawn, a concourse with ten stalls, five on each side, and a casino through
+the lobby's entrance doors (see Casino below). The dedicated server
 loads this scene, and the backend knows it as world `retro_mall` (`WORLD_ID` in
 `game/scripts/server/server.gd` and `web/src/lib/market/validation.ts`).
 
@@ -474,7 +476,7 @@ merged scenery has the same triangles and colors in fewer draws.
 The Web preset in `game/export_presets.cfg` exports every resource except the
 ones listed in its `exclude_filter`: the tests, the old demo map and its sky,
 ground texture and test cube, and the three font styles nothing uses. That
-keeps `index.pck` at 3 MB instead of 9 MB. If the game starts using one of
+keeps `index.pck` at 3.4 MB instead of 9 MB. If the game starts using one of
 those files, take it off the list, or it will be missing in the browser only.
 
 Two limits of the Compatibility renderer shaped this:
@@ -513,8 +515,8 @@ get 10 free tokens, and the counter in the top corner of the game shows what
 they hold ("+10 tokens" appears when the day's tokens arrive). The day starts
 at midnight US Eastern time (`America/New_York`, so it follows daylight saving
 time). Unspent tokens carry over and there is no cap on the balance. Tokens
-can't be bought, sold, cashed out or given to another player; the casino will
-be the only other place they come from or go to.
+can't be bought, sold, cashed out or given to another player; the casino
+(below) is the only other place they come from or go to.
 
 - **Where they live:** `token_account` holds each player's balance and their
   lifetime total (everything they were given or won; spending never lowers
@@ -537,6 +539,17 @@ be the only other place they come from or go to.
   They use `/api/market/server/token-debit` and `token-credit`, which like
   every `/api/market/server/*` call need `GAME_SERVER_SECRET`. The allowed
   reasons are listed at the top of `procedures.ts`.
+- **Bets are remembered until they are settled.** A debit that names a round
+  (`Tokens.debit(..., round_id)`) also records an open bet in `casino_bet`, in
+  the same transaction that takes the tokens. The bet stays open until the
+  game server pays a win on that round (`Tokens.credit(..., round_id)`), closes
+  the round as lost (`Tokens.close_round`), calls off one bet
+  (`Tokens.void_bet`) or refunds the round (`Tokens.refund_round`). A refund
+  gives the stake back with the reason `casino_refund` and adds nothing to the
+  lifetime total. A win on a round with no open bet of that player's is
+  refused (`BET_NOT_OPEN`), so a round can't be both refunded and paid. The
+  calls are `/api/market/server/casino-void`, `casino-close` and
+  `casino-refund`.
 - **Winnings and the lifetime total:** casino winnings count towards a
   player's lifetime total up to 20 tokens per player per day (the same US
   Eastern day as the daily grant, so the allowance resets at midnight in New
@@ -558,6 +571,108 @@ cd web && DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?schema=pu
 # Game: the counter, the notice and the server calls during a backend outage.
 THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/tokens_smoke.tscn
 ```
+
+##### Casino
+
+Behind the lobby's entrance doors (under the EXIT sign, with CASINO in neon
+above it; a player spawns with their back to them) is a casino with eight
+slot machines along the side walls and one roulette table in the middle.
+Walk up to a machine or the table and use it (E, or the USE button on a
+phone) to open its panel. Everything is played for tokens, and the game
+server decides every result (`game/scripts/casino/casino.gd`); a client only
+asks to spin or to bet. Results come from the operating system's
+cryptographic random source (`casino_rng.gd`).
+
+**Slot machines** (`slots.gd`): one player at a time per machine, a bet of 1,
+2, 5 or 10 tokens a spin. Three reels of 20 symbols each; the three symbols
+on the line pay, as a multiple of the bet (what comes back in all, so 1 is the
+stake returned):
+
+| Line | Pays |
+| --- | --- |
+| Three Sevens | 50 |
+| Three Tokens | 25 |
+| Three Stars | 15 |
+| Three Diamonds | 10 |
+| Three Bars | 5 |
+| Three Cherries | 5 |
+| Two Cherries, anywhere | 3 |
+| One Cherry, on the first reel | 1 |
+
+Over the 8,000 possible spins that pays back 7,600 for every 8,000 bet: a
+return to the player of exactly 95% (a 5% house edge), with about one spin in
+three (33.5%) paying something. The reels and the pays are the constants at
+the top of `slots.gd`; the test below adds up every possible spin, so if you
+change either it tells you what the return has become.
+
+**Roulette** (`roulette.gd`): one table for everyone, European rules with a
+single zero. Bets: a single number (pays 35 to 1), red or black, odd or even,
+1-18 or 19-36 (1 to 1), a dozen or a column (2 to 1). Zero wins only for a bet
+on 0. Every bet returns 36/37 on average, a house edge of 2.7%. A bet is 1 to
+10 tokens on one spot, at most 50 tokens a player a round, and can't be taken
+back once placed. The round goes:
+
+1. **Place your bets.** The table waits; the wheel doesn't spin for nobody.
+   The first bet starts a 25-second countdown, shown on the board over the
+   table and in the panel.
+2. **No more bets** (3 seconds). Bets whose tokens are still being taken are
+   finished off; nothing new is accepted.
+3. **The wheel spins** (9 seconds). The result is already drawn on the
+   server; clients are sent it to land the ball on, and everyone near sees
+   the same spin.
+4. **Result** (7 seconds). Winners are paid, and each player who bet is told
+   what they staked and got back, in the panel and in the chat box. Then the
+   table clears for the next round.
+
+Everyone's chips show on the table (a player's own in cream, the others' in
+teal), and the last ten numbers are listed in the panel. The lengths are
+`bet_ms`, `closed_ms`, `spin_ms` and `result_ms` in `casino.gd`; the limits are
+`MIN_BET`, `MAX_BET` and `MAX_ROUND` in `roulette.gd`.
+
+**How the money is kept safe:**
+
+- A bet's tokens are taken before the bet counts. If the player can't afford
+  it, the bet is refused with a message and nothing is taken.
+- Winnings are paid when the result is in, to the player's account, so a
+  player who has left the mall or lost their connection is paid all the same.
+- Every bet and every payment has its own ID, and the backend applies each ID
+  once per player. A request repeated after a lost reply can't take or pay
+  twice.
+- The backend remembers each bet as open until it is settled (see Tokens
+  above). **If the game server stops in the middle of a round** (a deploy, a
+  crash, the machine going down), the round is not played out: when the game
+  server next starts, it refunds every bet still open before it takes a new
+  one ("Casino: refunded N bet(s) left open by the last run" in its log). The
+  game server keeps nothing on disk, and nothing is lost if it is killed
+  without warning. This assumes one game server per database, which is how
+  the deployment runs.
+- If the backend can't be reached when a bet is placed, the bet is refused;
+  had the tokens been taken after all, they are returned 15 seconds later.
+  If it can't be reached when a win is due, the game server keeps trying
+  until the win is paid.
+- Every message from a client is checked on the server: whole numbers only,
+  the bet sizes above, a player standing at the machine or the table, bets
+  only while the table is taking them, and at most a burst of 12 requests,
+  then one every 0.4 seconds.
+- Only what a player wins on top of their stake counts towards their lifetime
+  total, and that up to the daily limit described under Tokens.
+
+**Changing the room.** The casino is part of `retro_mall.tscn` (the `Casino`
+node), built like the rest of the mall from `tools/mall/layout.py` by the
+Blender and scene scripts (see Mall models). Slot machines are instances of
+`scenes/objects/casino/slot_machine.tscn`, each with its own `number`; add
+another by adding an instance with the next number. There must be exactly one
+`roulette_table.tscn`. The symbols on the reels are
+`resources/textures/mall/slot_symbols.png`, drawn by `build_textures.py`.
+
+```sh
+# The rules, the payouts, a whole round, refunds and outages, with a stand-in
+# for the backend.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/casino_smoke.tscn
+```
+
+`tests/native_smoke.tscn` with `TEST_CASINO=play` plays a spin and a round
+against a real backend and game server, as a signed-in player.
 
 ##### Phones and tablets
 
@@ -611,7 +726,8 @@ Bump both numbers in the same change whenever a deploy changes what the game
 sends or how it reads responses (for example, version 2 moved placements to
 surface-local coordinates, version 3 added the mall's stalls and claims,
 version 4 added text chat, version 5 changed how the game server tells
-clients where players are, and version 6 added tokens).
+clients where players are, version 6 added tokens, and version 7 added the
+casino).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

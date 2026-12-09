@@ -62,6 +62,10 @@ func _ready() -> void:
 		print("TOKENS_PASS")
 		get_tree().quit()
 		return
+	if not OS.get_environment("TEST_CASINO").is_empty():
+		await _casino(OS.get_environment("TEST_CASINO"))
+		get_tree().quit()
+		return
 	if OS.get_environment("TEST_ACCOUNT_SWITCH") == "1":
 		var original_id := str(Api.user.id)
 		AppUI.set("_inventory", [{"id": "stale-inventory"}])
@@ -550,6 +554,213 @@ func _tokens(expect: String) -> void:
 			% [Tokens.balance, Tokens.lifetime_earned, _granted]
 		)
 	)
+
+
+## Plays in the casino as a player would: walks in through the lobby doors,
+## spins a slot machine and bets at the roulette table through their panels.
+## `mode` is "play" (a spin and a whole round of roulette, then back out to
+## the lobby) or "bet" (bets on red and on black, then leaves at once, with
+## the round still to be played: the test's script checks what became of it).
+func _casino(mode: String) -> void:
+	for i in 100:
+		if Tokens.balance != Tokens.UNKNOWN:
+			break
+		await get_tree().create_timer(0.1).timeout
+	check(Tokens.balance >= 5, "the player has tokens to play with: %d" % Tokens.balance)
+	var player := get_viewport().get_camera_3d().get_parent() as PlayerController
+	var slot_replies: Array[Dictionary] = []
+	var bet_replies: Array[Dictionary] = []
+	var outcomes: Array[Dictionary] = []
+	Casino.slot_answered.connect(func(reply: Dictionary) -> void: slot_replies.append(reply))
+	Casino.roulette_answered.connect(func(reply: Dictionary) -> void: bet_replies.append(reply))
+	Casino.roulette_settled.connect(func(outcome: Dictionary) -> void: outcomes.append(outcome))
+	var started := Tokens.balance
+	# From the lobby the casino's games are out of reach.
+	Casino.spin(1, 1)
+	Casino.bet(Roulette.Spot.RED, 1)
+	check(
+		await _answers(func() -> bool: return slot_replies.size() == 1 and bet_replies.size() == 1),
+		"requests from the lobby are answered"
+	)
+	check(
+		(
+			not (slot_replies[0].ok as bool)
+			and str(slot_replies[0].message).contains("Walk up")
+			and not (bet_replies[0].ok as bool)
+			and str(bet_replies[0].message).contains("Walk up")
+		),
+		"nobody plays from the lobby"
+	)
+	check(Tokens.balance == started, "and it costs nothing to try")
+	# In through the entrance doors.
+	check(await _walk_to(player, Vector3(0, 0, 9.0)), "the player walks to the entrance doors")
+	check(await _walk_to(player, Vector3(0, 0, 12.5)), "and through them into the casino")
+	if mode == "play":
+		await _casino_slots(player, slot_replies)
+	var table := get_tree().get_first_node_in_group("roulette_table") as RouletteTable
+	# Side by side at the table, so that two of these can play at once.
+	var place := Vector3(1.5 if mode == "bet" else -0.6, 0, 15.3)
+	check(await _walk_to(player, place), "the player walks up to the roulette table")
+	table.get_node("Body").emit_signal("triggered")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var panels := AppUI.find_children("*", "RoulettePanel", true, false)
+	check(panels.size() == 1, "using the table opens its panel")
+	var panel := panels[0] as RoulettePanel
+	var spots: Array = panel.get("_spots")
+	var chips: Dictionary = panel.get("_chips")
+	check(
+		Casino.phase == Casino.Phase.OPEN or Casino.phase == Casino.Phase.BETTING,
+		"the table is taking bets"
+	)
+	var before := Tokens.balance
+	var round_was := Casino.round_number
+	# Red and black, 2 tokens each, with the 2 chip: one of them wins unless
+	# the ball lands on zero.
+	bet_replies.clear()
+	(chips[2] as Button).pressed.emit()
+	(spots[Roulette.Spot.RED] as Button).pressed.emit()
+	(spots[Roulette.Spot.BLACK] as Button).pressed.emit()
+	check(await _answers(func() -> bool: return bet_replies.size() == 2), "both bets are answered")
+	check((bet_replies[0].ok as bool) and (bet_replies[1].ok as bool), "and taken")
+	check(
+		Casino.mine[Roulette.Spot.RED] == 2 and Casino.mine[Roulette.Spot.BLACK] == 2,
+		"the player's chips are on the table"
+	)
+	check(
+		Casino.table[Roulette.Spot.RED] >= 2 and Casino.table[Roulette.Spot.BLACK] >= 2,
+		"for everyone to see"
+	)
+	check(await _answers(func() -> bool: return Tokens.balance == before - 4), "4 tokens are taken")
+	check(Casino.phase == Casino.Phase.BETTING, "the countdown is running")
+	check(
+		Casino.phase_left() > 0 and Casino.phase_left() <= 25000,
+		"with at most 25 seconds to go: %d ms" % Casino.phase_left()
+	)
+	if mode == "bet":
+		# Leaves with the round still open.
+		print("CASINO_BET_PLACED balance=%d round=%d" % [Tokens.balance, Casino.round_number])
+		return
+	# What the server refuses. (Sent directly: the panel would not offer these.)
+	bet_replies.clear()
+	Casino.bet(Roulette.Spot.RED, 9)
+	Casino.bet(49, 1)
+	Casino.bet(17, 0)
+	Casino.bet(17, 11)
+	Casino._roulette_bet.rpc_id(1, "17", 2.5)
+	Casino._roulette_bet.rpc_id(1)
+	check(await _answers(func() -> bool: return bet_replies.size() == 6), "bad bets are answered")
+	check(
+		bet_replies.all(func(reply: Dictionary) -> bool: return not (reply.ok as bool)),
+		"and every one is refused"
+	)
+	check(
+		str(bet_replies[0].message).contains("At most 10"),
+		"10 tokens at most on a spot: %s" % str(bet_replies[0].message)
+	)
+	await get_tree().create_timer(1.0).timeout
+	check(Tokens.balance == before - 4, "refused bets take nothing")
+	# No more bets, the wheel, the result.
+	check(
+		await _answers(func() -> bool: return Casino.phase == Casino.Phase.CLOSED, 30.0),
+		"the betting window closes"
+	)
+	bet_replies.clear()
+	Casino.bet(Roulette.Spot.RED, 1)
+	check(await _answers(func() -> bool: return bet_replies.size() == 1), "a late bet is answered")
+	check(
+		not (bet_replies[0].ok as bool) and str(bet_replies[0].message).contains("No more bets"),
+		"no bets after the window closes"
+	)
+	check(
+		await _answers(func() -> bool: return Casino.phase == Casino.Phase.SPINNING, 10.0),
+		"the wheel spins"
+	)
+	check(Casino.number >= 0 and Casino.number <= 36, "the ball has somewhere to land")
+	check(outcomes.is_empty() and Tokens.balance == before - 4, "nothing is paid while it spins")
+	check(await _answers(func() -> bool: return outcomes.size() == 1, 15.0), "the result arrives")
+	check(Casino.phase == Casino.Phase.RESULT, "when the ball lands")
+	var result := outcomes[0].number as int
+	check(result == Casino.number, "it is the number on the board")
+	var due := 0 if result == 0 else 4
+	check(
+		(outcomes[0].staked as int) == 4 and (outcomes[0].payout as int) == due,
+		"red and black: %d back on %s" % [due, Roulette.describe(result)]
+	)
+	check(
+		await _answers(func() -> bool: return Tokens.balance == before - 4 + due),
+		"the winnings are paid: %d, was %d" % [Tokens.balance, before]
+	)
+	check(
+		await _answers(func() -> bool: return Casino.phase == Casino.Phase.OPEN, 10.0),
+		"the next round opens"
+	)
+	check(Casino.round_number == round_was + 1 and Casino.my_stake() == 0, "with a clear table")
+	check(Casino.history[Casino.history.size() - 1] == result, "the result is in the history")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	# And back out to the mall.
+	check(await _walk_to(player, Vector3(0, 0, 12.5)), "the player walks back to the doors")
+	check(await _walk_to(player, Vector3(0, 0, 7.5)), "and out into the lobby")
+	print("CASINO_PASS balance=%d started=%d result=%d" % [Tokens.balance, started, result])
+
+
+## One spin of slot machine 1, through its panel.
+func _casino_slots(player: PlayerController, replies: Array[Dictionary]) -> void:
+	var machine: SlotMachine = null
+	for node: Node in get_tree().get_nodes_in_group("slot_machine"):
+		if (node as SlotMachine).number == 1:
+			machine = node as SlotMachine
+	check(machine != null, "the casino has a slot machine 1")
+	var stand := machine.global_transform * Vector3(0, 0, 1.6)
+	check(await _walk_to(player, Vector3(stand.x, 0, stand.z)), "the player walks up to it")
+	machine.get_node("Body").emit_signal("triggered")
+	var spin := await _menu_button("Spin for 1 token")
+	check(spin != null, "using the machine opens its panel")
+	var before := Tokens.balance
+	replies.clear()
+	spin.pressed.emit()
+	check(await _answers(func() -> bool: return replies.size() == 1), "the spin is answered")
+	check(replies[0].ok as bool, "and taken: %s" % str(replies[0].get("message", "")))
+	var stops: PackedInt32Array = replies[0].stops
+	var payout := replies[0].payout as int
+	check(Slots.valid(stops), "the reels stop where reels can stop")
+	check(payout == Slots.payout(stops, 1), "and pay what the paytable says")
+	# A second spin while the reels turn is refused by the server.
+	Casino.spin(1, 1)
+	check(await _answers(func() -> bool: return replies.size() == 2), "a second spin is answered")
+	check(not (replies[1].ok as bool), "and refused while the reels turn")
+	check(
+		await _answers(func() -> bool: return Tokens.balance == before - 1 + payout, 10.0),
+		"the balance is the bet less, the win more: %d, was %d" % [Tokens.balance, before]
+	)
+	# What the server refuses. (Sent directly: the panel would not offer these.)
+	await get_tree().create_timer(3.0).timeout
+	replies.clear()
+	Casino.spin(1, 3)
+	Casino.spin(1, 0)
+	Casino.spin(1, -5)
+	Casino.spin(99, 1)
+	Casino._slot_spin.rpc_id(1, 1.5, "1")
+	Casino._slot_spin.rpc_id(1)
+	check(await _answers(func() -> bool: return replies.size() == 6), "bad spins are answered")
+	check(
+		replies.all(func(reply: Dictionary) -> bool: return not (reply.ok as bool)),
+		"and every one is refused"
+	)
+	await get_tree().create_timer(1.0).timeout
+	check(Tokens.balance == before - 1 + payout, "refused spins take nothing")
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	print("CASINO_SLOT stops=%s payout=%d" % [str(stops), payout])
+
+
+## Waits until `done` says so; false if it takes longer than `seconds`.
+func _answers(done: Callable, seconds: float = 8.0) -> bool:
+	var deadline := Time.get_ticks_msec() + int(seconds * 1000.0)
+	while not (done.call() as bool):
+		if Time.get_ticks_msec() > deadline:
+			return false
+		await get_tree().create_timer(0.05).timeout
+	return true
 
 
 func _chat() -> void:
