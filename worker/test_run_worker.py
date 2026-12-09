@@ -1,11 +1,15 @@
 """Queue-loop regressions; no database, Redis server or GPU required."""
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import redis
 
 import run_worker
+import scan_jobs
 
 
 class QueueLoopTests(unittest.TestCase):
@@ -50,6 +54,45 @@ class QueueLoopTests(unittest.TestCase):
         self.assertEqual(recover.call_count, 2)
         sleep.assert_called_once_with(3)
         process.assert_not_called()
+
+
+class StorageRootTests(unittest.TestCase):
+    def test_relative_setting_starts_at_the_repository_root(self):
+        # Not at the folder the worker was started from: the web app has to
+        # find the same folder, and it is started from somewhere else.
+        repository = Path(run_worker.__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as elsewhere:
+            previous = os.getcwd()
+            os.chdir(elsewhere)
+            try:
+                found = scan_jobs.storage_root("storage/scans")
+            finally:
+                os.chdir(previous)
+        self.assertEqual(found, repository / "storage" / "scans")
+
+    def test_absolute_setting_is_used_as_it_is(self):
+        self.assertEqual(scan_jobs.storage_root("/data/scans"), Path("/data/scans"))
+
+    def test_worker_uses_it(self):
+        queue = MagicMock()
+        queue.brpop.side_effect = [KeyboardInterrupt]
+        env = {
+            "SCAN_STORAGE_DIR": "storage/scans",
+            "DATABASE_URL": "postgresql://localhost/test",
+            "REDIS_URL": "redis://localhost:6379",
+        }
+        with (
+            patch.dict(run_worker.os.environ, env),
+            patch.object(run_worker.redis.Redis, "from_url", return_value=queue),
+            patch.object(run_worker.psycopg, "connect"),
+            patch.object(run_worker, "recover"),
+            patch.object(run_worker, "expire_stale") as expire_stale,
+        ):
+            run_worker.main()
+        self.assertEqual(
+            expire_stale.call_args.args[1],
+            scan_jobs.storage_root("storage/scans"),
+        )
 
 
 class SupervisionTests(unittest.TestCase):

@@ -1,13 +1,18 @@
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
-/** Absolute root folder for scan photos and finished models. */
+/**
+ * Absolute root folder for scan photos and finished models. A relative
+ * SCAN_STORAGE_DIR starts at the repository root (the folder above this
+ * app's), the same place the worker starts from (storage_root in
+ * worker/scan_jobs.py), so both always use the same folder.
+ */
 export function scanStorageRoot(): string {
     const dir = process.env.SCAN_STORAGE_DIR;
     if (!dir) {
         throw new Error("SCAN_STORAGE_DIR is not set");
     }
-    return path.resolve(dir);
+    return path.resolve(process.cwd(), "..", dir);
 }
 
 /**

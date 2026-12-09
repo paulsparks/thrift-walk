@@ -23,6 +23,7 @@ from scan_jobs import (
     delete_photos,
     fail,  # keeps photos for investigation; the user can delete the failed scan
     remove_job_folder,
+    storage_root,
 )
 
 log = logging.getLogger("runpod-dispatcher")
@@ -285,7 +286,7 @@ def main():
     endpoint = os.environ["RUNPOD_ENDPOINT_ID"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", endpoint):
         raise ValueError("Invalid endpoint id")
-    root = Path(os.environ["SCAN_STORAGE_DIR"]).resolve()
+    root = storage_root(os.environ["SCAN_STORAGE_DIR"])
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
         database_url = (
