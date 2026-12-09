@@ -987,6 +987,52 @@ export type TokenLedgerEntryGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "TokenLedgerEntry", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "TokenLedgerEntry", Args, Options>;
+export type CasinoBetFindManyArgs = $FindManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetFindUniqueArgs = $FindUniqueArgs<$Schema, "CasinoBet">;
+export type CasinoBetFindFirstArgs = $FindFirstArgs<$Schema, "CasinoBet">;
+export type CasinoBetExistsArgs = $ExistsArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateArgs = $CreateArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateManyArgs = $CreateManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUpdateArgs = $UpdateArgs<$Schema, "CasinoBet">;
+export type CasinoBetUpdateManyArgs = $UpdateManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUpsertArgs = $UpsertArgs<$Schema, "CasinoBet">;
+export type CasinoBetDeleteArgs = $DeleteArgs<$Schema, "CasinoBet">;
+export type CasinoBetDeleteManyArgs = $DeleteManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetCountArgs = $CountArgs<$Schema, "CasinoBet">;
+export type CasinoBetAggregateArgs = $AggregateArgs<$Schema, "CasinoBet">;
+export type CasinoBetGroupByArgs = $GroupByArgs<$Schema, "CasinoBet">;
+export type CasinoBetWhereInput = $WhereInput<$Schema, "CasinoBet">;
+export type CasinoBetSelect = $SelectInput<$Schema, "CasinoBet">;
+export type CasinoBetInclude = $IncludeInput<$Schema, "CasinoBet">;
+export type CasinoBetOmit = $OmitInput<$Schema, "CasinoBet">;
+export type CasinoBetUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "CasinoBet", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "CasinoBet", Args, Options>;
 export type ScanJobFindManyArgs = $FindManyArgs<$Schema, "ScanJob">;
 export type ScanJobFindUniqueArgs = $FindUniqueArgs<$Schema, "ScanJob">;
 export type ScanJobFindFirstArgs = $FindFirstArgs<$Schema, "ScanJob">;

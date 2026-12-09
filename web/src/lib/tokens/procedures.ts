@@ -15,6 +15,13 @@ import { randomUUID } from "node:crypto";
 // they have been given or have won, which spending never lowers). Every change
 // also adds a row to the ledger (TokenLedgerEntry), which is never edited.
 //
+// A casino bet is also remembered as open (CasinoBet) from the moment its
+// tokens are taken until the game server settles it: pays it as a win, closes
+// it as a loss or refunds it. The game server holds a round's bets in memory
+// only, so the open bets are what lets a round that never finished (the game
+// server stopped or was restarted) be refunded when it next starts. Those
+// rows are deleted as bets are settled; the ledger keeps the history.
+//
 // Like the market procedures, these run on the internal client after the HTTP
 // adapter (serverOperation in ../market/service.ts) has authenticated the game
 // server. Never expose them through the generic model API.
@@ -73,6 +80,22 @@ export function tokenAmount(value: unknown): number {
             `Token amounts are whole numbers from 1 to ${MAX_TOKEN_AMOUNT}.`,
         );
     return value;
+}
+
+// A refund's request key is its bet's with this on the end, so a bet is
+// refunded once however often it is asked for.
+const REFUND_SUFFIX = ":refund";
+/** The longest request key a bet may have: its refund's key must fit too. */
+export const MAX_BET_KEY = 100 - REFUND_SUFFIX.length;
+
+/** The game server's name for the spin a bet rides on. */
+export function casinoRound(value: unknown): string {
+    return text(value, "Round", 100);
+}
+
+/** A bet's request key, short enough that its refund can be recorded. */
+export function betKey(value: unknown): string {
+    return text(value, "Request ID", MAX_BET_KEY);
 }
 
 /** How much of `amount` counts towards the lifetime total: 0 to all of it. */
@@ -171,6 +194,12 @@ export async function grantDaily(tx: Tx, userId: string, now = new Date()) {
 
 // A spend (negative amount) or a win, applied once per requestKey: asking
 // again with the same key returns the balance without changing it.
+//
+// `bets.open` names the round a spend is a bet on: the bet is recorded as
+// open along with it. `bets.settle` names the round a win is for: the
+// player's open bets in that round are settled along with it, and there must
+// be some, so a round is never paid twice or paid after it was refunded.
+// Neither happens on a replay, which changes nothing at all.
 async function change(
     tx: Tx,
     userId: string,
@@ -180,6 +209,7 @@ async function change(
         reason: string;
         requestKey: string;
     },
+    bets: { open?: string; settle?: string } = {},
 ) {
     const requestKey = text(entry.requestKey, "Request ID", 100);
     const account = await lockAccount(tx, userId);
@@ -205,8 +235,52 @@ async function change(
         account.lifetimeEarned + entry.earned > MAX_BALANCE
     )
         fail(409, "TOKEN_LIMIT", "That is more tokens than can be held.");
+    if (bets.settle !== undefined) {
+        const settled = await tx.casinoBet.deleteMany({
+            where: { userId, round: bets.settle },
+        });
+        if (settled.count === 0)
+            fail(409, "BET_NOT_OPEN", "That bet has already been settled.");
+    }
     const after = await record(tx, userId, { ...entry, requestKey });
+    if (bets.open !== undefined)
+        await tx.casinoBet.create({
+            data: {
+                userId,
+                requestKey,
+                amount: -entry.amount,
+                round: bets.open,
+            },
+        });
     return { ...after, amount: entry.amount, replayed: false };
+}
+
+// Gives a player back the stake of each of these open bets and settles them.
+// The caller holds the account (lockAccount) and has just read the bets, so
+// they are still open. Returns the account as it now stands.
+async function refundBets(
+    tx: Tx,
+    userId: string,
+    bets: { requestKey: string; amount: number }[],
+) {
+    let account = await lockAccount(tx, userId);
+    for (const bet of bets) {
+        account = await change(tx, userId, {
+            amount: bet.amount,
+            earned: 0,
+            reason: "casino_refund",
+            requestKey: bet.requestKey + REFUND_SUFFIX,
+        });
+        await tx.casinoBet.delete({
+            where: {
+                userId_requestKey: { userId, requestKey: bet.requestKey },
+            },
+        });
+    }
+    return {
+        balance: account.balance,
+        lifetimeEarned: account.lifetimeEarned,
+    };
 }
 
 /** A player's tokens. Someone who has never had any has none. */
@@ -227,23 +301,35 @@ export const tokenProcedures = {
         ),
     tokenBalance: async ({ client, args }) => tokenBalance(client, args.userId),
     // Takes tokens from a player who is in the game (their session must be
-    // live), or fails with INSUFFICIENT_TOKENS and changes nothing.
+    // live), or fails with INSUFFICIENT_TOKENS and changes nothing. With a
+    // `round`, the tokens are a bet on that round, remembered as open until
+    // the game server settles it.
     tokenDebit: async ({ client, args }) => {
         const amount = tokenAmount(args.amount);
         if (!(DEBIT_REASONS as readonly string[]).includes(args.reason))
             fail(422, "INVALID_REASON", "Unknown reason for taking tokens.");
+        const open = args.round == null ? undefined : casinoRound(args.round);
+        // An open bet's refund is recorded under a longer key, which must fit.
+        if (open !== undefined) betKey(args.requestKey);
         return client.$transaction(async (tx) =>
-            change(tx, await identity(tx, args.sessionId), {
-                amount: -amount,
-                earned: 0,
-                reason: args.reason,
-                requestKey: args.requestKey,
-            }),
+            change(
+                tx,
+                await identity(tx, args.sessionId),
+                {
+                    amount: -amount,
+                    earned: 0,
+                    reason: args.reason,
+                    requestKey: args.requestKey,
+                },
+                { open },
+            ),
         );
     },
     // Adds tokens to a player, who may have left the game since (a win is
     // still theirs). `earned` is how much of it counts towards their lifetime
-    // total: all of it for a win unless the caller says otherwise.
+    // total: all of it for a win unless the caller says otherwise. With a
+    // `round`, this is what the player's bets on that round came to: it
+    // settles them, and fails with BET_NOT_OPEN if they have none open there.
     tokenCredit: async ({ client, args }) => {
         const amount = tokenAmount(args.amount);
         const reason = Object.hasOwn(CREDIT_REASONS, args.reason)
@@ -254,18 +340,107 @@ export const tokenProcedures = {
             amount,
         );
         const userId = text(args.userId, "Player ID");
+        const settle = args.round == null ? undefined : casinoRound(args.round);
         return client.$transaction(async (tx) => {
             const player = await tx.user.findUnique({
                 where: { id: userId },
                 select: { id: true },
             });
             if (!player) fail(404, "NOT_FOUND", "Player not found.");
-            return change(tx, userId, {
-                amount,
-                earned,
-                reason: args.reason,
-                requestKey: args.requestKey,
-            });
+            return change(
+                tx,
+                userId,
+                {
+                    amount,
+                    earned,
+                    reason: args.reason,
+                    requestKey: args.requestKey,
+                },
+                { settle },
+            );
         });
+    },
+    // Calls one bet off: if it is open, the player gets its tokens back.
+    // `refunded` is how many that was, 0 when there is no such open bet
+    // (it was never taken, or has been settled). The game server asks this
+    // when it could not learn whether a bet's tokens were taken.
+    casinoVoid: async ({ client, args }) => {
+        const userId = text(args.userId, "Player ID");
+        const requestKey = betKey(args.requestKey);
+        const where = { userId_requestKey: { userId, requestKey } };
+        // Looked up before taking the account, so that asking about a bet
+        // which was never made creates nothing.
+        if (!(await client.casinoBet.findUnique({ where }))) {
+            const player = await client.user.findUnique({
+                where: { id: userId },
+                select: { id: true },
+            });
+            if (!player) fail(404, "NOT_FOUND", "Player not found.");
+            return { refunded: 0, ...(await tokenBalance(client, userId)) };
+        }
+        return client.$transaction(async (tx) => {
+            const account = await lockAccount(tx, userId);
+            // Again now that nothing else can settle it.
+            const bet = await tx.casinoBet.findUnique({ where });
+            if (!bet)
+                return {
+                    refunded: 0,
+                    balance: account.balance,
+                    lifetimeEarned: account.lifetimeEarned,
+                };
+            return {
+                refunded: bet.amount,
+                ...(await refundBets(tx, userId, [bet])),
+            };
+        });
+    },
+    // Settles every bet still open in a round as lost: the tokens stay
+    // taken. The game server calls this once the round's winners are paid.
+    casinoClose: async ({ client, args }) => {
+        const closed = await client.casinoBet.deleteMany({
+            where: { round: casinoRound(args.round) },
+        });
+        return { closed: closed.count };
+    },
+    // Gives back every open bet in a round that will not be played out, or,
+    // with no round, every open bet there is. The game server asks for them
+    // all when it starts: it has no rounds under way yet, so any bet still
+    // open was left by a game server that stopped in the middle of a round.
+    //
+    // Players are taken one at a time, in a fixed order, each in a transaction
+    // of their own that holds their account. Two calls at once therefore take
+    // turns on each player, and the second finds nothing left to refund.
+    casinoRefund: async ({ client, args }) => {
+        const round = args?.round == null ? undefined : casinoRound(args.round);
+        const players = await client.casinoBet.findMany({
+            where: { round },
+            select: { userId: true },
+            distinct: ["userId"],
+            orderBy: { userId: "asc" },
+        });
+        const refunded = [];
+        let count = 0;
+        for (const { userId } of players) {
+            const result = await client.$transaction(async (tx) => {
+                await lockAccount(tx, userId);
+                const bets = await tx.casinoBet.findMany({
+                    where: { userId, round },
+                    select: { requestKey: true, amount: true },
+                    orderBy: { createdAt: "asc" },
+                });
+                if (bets.length === 0) return null;
+                return {
+                    playerId: userId,
+                    amount: bets.reduce((sum, bet) => sum + bet.amount, 0),
+                    bets: bets.length,
+                    ...(await refundBets(tx, userId, bets)),
+                };
+            });
+            if (!result) continue;
+            const { bets, ...player } = result;
+            count += bets;
+            refunded.push(player);
+        }
+        return { bets: count, refunded };
     },
 } satisfies Partial<ProceduresOptions<SchemaType>>;

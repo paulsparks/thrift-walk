@@ -1,7 +1,12 @@
 import { currentSession } from "@/lib/approval";
 import { authContext, db } from "@/lib/db";
 
-import { tokenAmount, tokenEarned } from "../tokens/procedures";
+import {
+    betKey,
+    casinoRound,
+    tokenAmount,
+    tokenEarned,
+} from "../tokens/procedures";
 import { digest, rate as enforceRate } from "./procedures";
 import {
     fail,
@@ -220,6 +225,8 @@ export async function serverOperation(
         // token-join when a player enters the mall, and the others when a
         // player spends or wins tokens. As above, a player is named by their
         // live session, or as playerId where they may have left the game.
+        // A bet names its `round`, which records it as open until the game
+        // server settles it; a win names the round it settles.
         case "token-join":
             return procs.tokenJoin({
                 args: { sessionId: text(b.sessionId, "Session ID") },
@@ -234,7 +241,11 @@ export async function serverOperation(
                     sessionId: text(b.sessionId, "Session ID"),
                     amount: tokenAmount(b.amount),
                     reason: text(b.reason, "Reason", 40),
-                    requestKey: text(b.requestId, "Request ID", 100),
+                    requestKey:
+                        b.round == null
+                            ? text(b.requestId, "Request ID", 100)
+                            : betKey(b.requestId),
+                    ...(b.round == null ? {} : { round: casinoRound(b.round) }),
                 },
             });
         case "token-credit": {
@@ -249,9 +260,30 @@ export async function serverOperation(
                         : { earned: tokenEarned(b.earned, amount) }),
                     reason: text(b.reason, "Reason", 40),
                     requestKey: text(b.requestId, "Request ID", 100),
+                    ...(b.round == null ? {} : { round: casinoRound(b.round) }),
                 },
             });
         }
+        // Open casino bets (CasinoBet), settled without a win: one bet
+        // called off, a round's losing bets closed, and the bets of a round
+        // that will not be played out given back. casino-refund with no
+        // round gives back every open bet: the game server asks that when it
+        // starts, for the rounds it was in the middle of when it stopped.
+        case "casino-void":
+            return procs.casinoVoid({
+                args: {
+                    userId: text(b.playerId, "Player ID"),
+                    requestKey: betKey(b.requestId),
+                },
+            });
+        case "casino-close":
+            return procs.casinoClose({
+                args: { round: casinoRound(b.round) },
+            });
+        case "casino-refund":
+            return procs.casinoRefund({
+                args: b.round == null ? {} : { round: casinoRound(b.round) },
+            });
         default:
             return fail(404, "NOT_FOUND", "Operation not found.");
     }

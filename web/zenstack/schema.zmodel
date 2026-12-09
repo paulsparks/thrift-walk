@@ -33,6 +33,7 @@ model User {
     stallClaim    StallClaim?
     tokenAccount  TokenAccount?
     tokenLedger   TokenLedgerEntry[]
+    casinoBets    CasinoBet[]
 
     @@map('user')
     @@allow('read', auth().id == id)
@@ -286,6 +287,29 @@ model TokenLedgerEntry {
     @@map('token_ledger')
 }
 
+// A casino bet the game server has taken tokens for and not yet settled.
+// The game server keeps a round's bets in memory, so if it stops in the middle
+// of a round it forgets them; these rows are how the tokens find their way
+// back. A row is written in the same transaction as the bet's debit (its
+// `requestKey` is that debit's) and deleted when the bet is settled: paid as
+// a win, closed as a loss, or refunded. Whatever is still here when the game
+// server next starts belongs to a round that never finished, and is refunded.
+// `round` is the game server's name for the spin the bet rides on: every bet
+// on one roulette spin shares it, and a slot machine spin has one of its own.
+// Internal service state: no access policies permit client reads or writes.
+model CasinoBet {
+    userId String
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    requestKey String
+    amount Int
+    round String
+    createdAt DateTime @default(now())
+    @@id([userId, requestKey])
+    @@index([round])
+    @@index([userId, round])
+    @@map('casino_bet')
+}
+
 // Internal application procedures, exposed only by authenticated /api/market adapters.
 // /api/model deliberately does not expose $procs. Receipts preserve existing HTTP fingerprints.
 type MarketReceipt {
@@ -382,8 +406,34 @@ type TokenChange {
 }
 mutation procedure tokenJoin(sessionId: String): TokenJoin
 procedure tokenBalance(userId: String): TokenBalance
-mutation procedure tokenDebit(sessionId: String, amount: Int, reason: String, requestKey: String): TokenChange
-mutation procedure tokenCredit(userId: String, amount: Int, earned: Int?, reason: String, requestKey: String): TokenChange
+// `round` on a debit records the bet as open (CasinoBet) until it is settled;
+// on a credit it settles the player's open bets in that round.
+mutation procedure tokenDebit(sessionId: String, amount: Int, reason: String, requestKey: String, round: String?): TokenChange
+mutation procedure tokenCredit(userId: String, amount: Int, earned: Int?, reason: String, requestKey: String, round: String?): TokenChange
+
+// Settling open casino bets without a win, exposed only to the game server
+// (/api/market/server/casino-*). `refunded` is how many tokens went back.
+type CasinoVoid {
+    refunded Int
+    balance Int
+    lifetimeEarned Int
+}
+type CasinoClosed {
+    closed Int
+}
+type CasinoPlayerRefund {
+    playerId String
+    amount Int
+    balance Int
+    lifetimeEarned Int
+}
+type CasinoRefunds {
+    bets Int
+    refunded CasinoPlayerRefund[]
+}
+mutation procedure casinoVoid(userId: String, requestKey: String): CasinoVoid
+mutation procedure casinoClose(round: String): CasinoClosed
+mutation procedure casinoRefund(round: String?): CasinoRefunds
 
 type MarketFrame {
     id String

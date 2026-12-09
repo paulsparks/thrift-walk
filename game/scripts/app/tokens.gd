@@ -11,6 +11,12 @@ extends Node
 ## On a client, read `balance` and `lifetime_earned`, and listen for `changed`
 ## and `granted`. On the game server, games take and pay tokens with `debit`
 ## and `credit`.
+##
+## A bet names the round (the spin) it rides on. The backend then remembers it
+## as open until it is settled: paid with `credit`, lost with `close_round`,
+## or given back with `void_bet` or `refund_round`. The game server only holds
+## a round in memory, so the open bets are what lets a round that never
+## finished be refunded: `refund_round()` at start-up returns them all.
 
 ## This player's tokens changed (or became known, or were forgotten).
 signal changed
@@ -71,27 +77,32 @@ func clear() -> void:
 ## with the same ID never takes the tokens twice, so that is how to retry
 ## after a failure that leaves it unclear whether they were taken.
 ##
+## `round_id` makes the spend a bet on that round, which stays open on the
+## backend until it is settled (see the top of this file).
+##
 ## Returns {"ok": bool, "status": int, "code": String, "message": String}
 ## and, when ok, {"balance": int, "lifetimeEarned": int, "replayed": bool}.
 ## Not ok with code "INSUFFICIENT_TOKENS" means the player cannot afford it.
-## A status that Api.is_outage() accepts means the backend could not be asked.
+## A status that Api.is_outage() accepts means the backend could not be asked,
+## and it is not known whether the tokens were taken.
 ## The player's client is told its new balance.
-func debit(id: int, amount: int, reason: String, request_id: String) -> Dictionary:
+func debit(
+	id: int, amount: int, reason: String, request_id: String, round_id: String = ""
+) -> Dictionary:
 	if amount < 1:
 		return _refusal("INVALID_AMOUNT", "Token amounts are whole numbers above zero.")
 	if not Server.in_world(id):
 		return _refusal("NOT_IN_GAME", "That player is not in the mall.")
 	var user_id := Server.user_of(id)
-	return await _change(
-		user_id,
-		"token-debit",
-		{
-			"sessionId": Server.session_of(id),
-			"amount": amount,
-			"reason": reason,
-			"requestId": request_id
-		}
-	)
+	var body := {
+		"sessionId": Server.session_of(id),
+		"amount": amount,
+		"reason": reason,
+		"requestId": request_id
+	}
+	if not round_id.is_empty():
+		body["round"] = round_id
+	return await _change(user_id, "token-debit", body)
 
 
 ## Server only. Adds `amount` tokens to the account `user_id`, which is what
@@ -102,11 +113,19 @@ func debit(id: int, amount: int, reason: String, request_id: String) -> Dictiona
 ## "casino_win"), and `request_id` works as it does for `debit`.
 ## `earned` is how much of the amount counts towards the player's lifetime
 ## total. Left out, a win counts in full and a refund not at all.
+## `round_id` says this is what the player's bets on that round came to. It
+## settles them, and fails with code "BET_NOT_OPEN" if they have none open
+## there, so a round is never paid twice, nor paid after it was refunded.
 ##
 ## Returns what `debit` returns. If the player is in the mall, their client is
 ## told its new balance.
 func credit(
-	user_id: String, amount: int, reason: String, request_id: String, earned: int = -1
+	user_id: String,
+	amount: int,
+	reason: String,
+	request_id: String,
+	earned: int = -1,
+	round_id: String = ""
 ) -> Dictionary:
 	if amount < 1:
 		return _refusal("INVALID_AMOUNT", "Token amounts are whole numbers above zero.")
@@ -115,7 +134,54 @@ func credit(
 	var body := {"playerId": user_id, "amount": amount, "reason": reason, "requestId": request_id}
 	if earned >= 0:
 		body["earned"] = earned
+	if not round_id.is_empty():
+		body["round"] = round_id
 	return await _change(user_id, "token-credit", body)
+
+
+## Server only. Calls off the bet made with `request_id`: if the backend has
+## it as open, the player gets its tokens back. For a bet whose `debit` could
+## not be confirmed. Returns what `debit` returns plus {"refunded": int},
+## which is 0 when no such bet was open (its tokens were never taken).
+func void_bet(user_id: String, request_id: String) -> Dictionary:
+	var result := await _backend(
+		user_id, "casino-void", {"playerId": user_id, "requestId": request_id}
+	)
+	var answer := _answer(result)
+	if answer.ok as bool:
+		answer["refunded"] = (result.data as Dictionary).get("refunded", 0) as int
+		_tell(user_id, result.data as Dictionary, 0)
+	return answer
+
+
+## Server only. Settles every bet still open on `round_id` as lost. Call it once
+## the round's winners have been paid: a win that arrives later is refused.
+## Returns {"ok": bool, ...} and, when ok, {"closed": int}.
+func close_round(round_id: String) -> Dictionary:
+	var result := await _backend("round:" + round_id, "casino-close", {"round": round_id})
+	var answer := _answer(result)
+	if answer.ok as bool:
+		answer["closed"] = (result.data as Dictionary).get("closed", 0) as int
+	return answer
+
+
+## Server only. Gives back every bet still open on `round_id`, or, with none,
+## every open bet there is: what a game server that stopped in the middle of a
+## round left behind. Players in the mall are told their new balance.
+## Returns {"ok": bool, ...} and, when ok, {"bets": int, "refunded": Array} with
+## one {"playerId", "amount", "balance", "lifetimeEarned"} per player.
+func refund_round(round_id: String = "") -> Dictionary:
+	var result := await _backend(
+		"round:" + round_id, "casino-refund", {} if round_id.is_empty() else {"round": round_id}
+	)
+	var answer := _answer(result)
+	if answer.ok as bool:
+		var data: Dictionary = result.data
+		answer["bets"] = data.get("bets", 0) as int
+		answer["refunded"] = data.get("refunded", [])
+		for player: Dictionary in answer.refunded:
+			_tell(str(player.get("playerId", "")), player, 0)
+	return answer
 
 
 func _refusal(code: String, message: String) -> Dictionary:
@@ -124,30 +190,32 @@ func _refusal(code: String, message: String) -> Dictionary:
 
 func _change(user_id: String, op: String, body: Dictionary) -> Dictionary:
 	var result := await _backend(user_id, op, body)
-	var data: Dictionary = result.data
-	if (result.status as int) != 200:
-		return {
-			"ok": false,
-			"status": result.status,
-			"code": str(data.get("code", "")),
-			"message": Api.message(result)
-		}
-	_tell(user_id, data, 0)
+	var answer := _answer(result)
+	if answer.ok as bool:
+		var data: Dictionary = result.data
+		_tell(user_id, data, 0)
+		answer["balance"] = data.get("balance", 0) as int
+		answer["lifetimeEarned"] = data.get("lifetimeEarned", 0) as int
+		answer["replayed"] = data.get("replayed", false)
+	return answer
+
+
+## What a backend call came to, without the data particular to it.
+func _answer(result: Dictionary) -> Dictionary:
+	if (result.status as int) == 200:
+		return {"ok": true, "status": 200, "code": "", "message": ""}
 	return {
-		"ok": true,
-		"status": 200,
-		"code": "",
-		"message": "",
-		"balance": data.get("balance", 0) as int,
-		"lifetimeEarned": data.get("lifetimeEarned", 0) as int,
-		"replayed": data.get("replayed", false)
+		"ok": false,
+		"status": result.status,
+		"code": str((result.data as Dictionary).get("code", "")),
+		"message": Api.message(result)
 	}
 
 
 ## Asks the backend to do something with one account's tokens, again if it
 ## cannot be reached. Calls for the same account go one at a time, so their
 ## answers come back in the order they happened and the last balance a client
-## is told is the latest one.
+## is told is the latest one. (Calls about a whole round go under the round's name.)
 func _backend(user_id: String, op: String, body: Dictionary) -> Dictionary:
 	while _calling.has(user_id):
 		await get_tree().process_frame

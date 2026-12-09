@@ -212,6 +212,12 @@ export class SchemaType implements SchemaDef {
                     array: true,
                     relation: { opposite: "user" },
                 },
+                casinoBets: {
+                    name: "casinoBets",
+                    type: "CasinoBet",
+                    array: true,
+                    relation: { opposite: "user" },
+                },
             },
             attributes: [
                 {
@@ -2334,6 +2340,132 @@ export class SchemaType implements SchemaDef {
                 },
             },
         },
+        CasinoBet: {
+            name: "CasinoBet",
+            fields: {
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    id: true,
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "casinoBets",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                requestKey: {
+                    name: "requestKey",
+                    type: "String",
+                    id: true,
+                },
+                amount: {
+                    name: "amount",
+                    type: "Int",
+                },
+                round: {
+                    name: "round",
+                    type: "String",
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+            },
+            attributes: [
+                {
+                    name: "@@id",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("requestKey"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("round"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("round"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("casino_bet"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["userId", "requestKey"],
+            uniqueFields: {
+                userId_requestKey: {
+                    userId: { type: "String" },
+                    requestKey: { type: "String" },
+                },
+            },
+        },
         ScanJob: {
             name: "ScanJob",
             fields: {
@@ -2869,6 +3001,67 @@ export class SchemaType implements SchemaDef {
                 },
             },
         },
+        CasinoVoid: {
+            name: "CasinoVoid",
+            fields: {
+                refunded: {
+                    name: "refunded",
+                    type: "Int",
+                },
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                },
+            },
+        },
+        CasinoClosed: {
+            name: "CasinoClosed",
+            fields: {
+                closed: {
+                    name: "closed",
+                    type: "Int",
+                },
+            },
+        },
+        CasinoPlayerRefund: {
+            name: "CasinoPlayerRefund",
+            fields: {
+                playerId: {
+                    name: "playerId",
+                    type: "String",
+                },
+                amount: {
+                    name: "amount",
+                    type: "Int",
+                },
+                balance: {
+                    name: "balance",
+                    type: "Int",
+                },
+                lifetimeEarned: {
+                    name: "lifetimeEarned",
+                    type: "Int",
+                },
+            },
+        },
+        CasinoRefunds: {
+            name: "CasinoRefunds",
+            fields: {
+                bets: {
+                    name: "bets",
+                    type: "Int",
+                },
+                refunded: {
+                    name: "refunded",
+                    type: "CasinoPlayerRefund",
+                    array: true,
+                },
+            },
+        },
         MarketFrame: {
             name: "MarketFrame",
             fields: {
@@ -3136,6 +3329,7 @@ export class SchemaType implements SchemaDef {
                 amount: { name: "amount", type: "Int" },
                 reason: { name: "reason", type: "String" },
                 requestKey: { name: "requestKey", type: "String" },
+                round: { name: "round", optional: true, type: "String" },
             },
             returnType: "TokenChange",
             mutation: true,
@@ -3147,8 +3341,31 @@ export class SchemaType implements SchemaDef {
                 earned: { name: "earned", optional: true, type: "Int" },
                 reason: { name: "reason", type: "String" },
                 requestKey: { name: "requestKey", type: "String" },
+                round: { name: "round", optional: true, type: "String" },
             },
             returnType: "TokenChange",
+            mutation: true,
+        },
+        casinoVoid: {
+            params: {
+                userId: { name: "userId", type: "String" },
+                requestKey: { name: "requestKey", type: "String" },
+            },
+            returnType: "CasinoVoid",
+            mutation: true,
+        },
+        casinoClose: {
+            params: {
+                round: { name: "round", type: "String" },
+            },
+            returnType: "CasinoClosed",
+            mutation: true,
+        },
+        casinoRefund: {
+            params: {
+                round: { name: "round", optional: true, type: "String" },
+            },
+            returnType: "CasinoRefunds",
             mutation: true,
         },
     } as const;

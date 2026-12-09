@@ -173,6 +173,44 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             ...extra,
         }) as Promise<Changed>;
 
+    // Casino bets the backend is holding open, oldest first.
+    type Voided = Held & { refunded: number };
+    type Refunds = {
+        bets: number;
+        refunded: (Held & { playerId: string; amount: number })[];
+    };
+    const openBets = async () =>
+        (
+            await pool.query(
+                `SELECT "userId", "requestKey", amount, round FROM casino_bet
+                 ORDER BY "createdAt", "requestKey"`,
+            )
+        ).rows;
+    const voidBet = (playerId: string, requestId: unknown) =>
+        serverOperation(serverRequest(), "casino-void", {
+            playerId,
+            requestId,
+        }) as Promise<Voided>;
+    const closeRound = (round: unknown) =>
+        serverOperation(serverRequest(), "casino-close", {
+            round,
+        }) as Promise<{ closed: number }>;
+    const refundBets = (body: Record<string, unknown> = {}) =>
+        serverOperation(
+            serverRequest(),
+            "casino-refund",
+            body,
+        ) as Promise<Refunds>;
+    // The ledger's refunds of one bet: there must never be two.
+    const refundsOf = async (userId: string, requestId: string) =>
+        (
+            await pool.query(
+                `SELECT amount, earned, reason FROM token_ledger
+                 WHERE "userId"=$1 AND "requestKey"=$2`,
+                [userId, `${requestId}:refund`],
+            )
+        ).rows;
+
     await t.test("a player who has never joined has no tokens", async () => {
         assert.deepEqual(await getTokenSummary(a.id), {
             balance: 0,
@@ -338,6 +376,9 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 "token-balance",
                 "token-debit",
                 "token-credit",
+                "casino-void",
+                "casino-close",
+                "casino-refund",
             ]) {
                 const body = {
                     sessionId: a.sessionId,
@@ -345,6 +386,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                     amount: 1,
                     reason: "casino_win",
                     requestId: randomUUID(),
+                    round: "round-1",
                 };
                 await rejects(() => serverOperation(cookieOnly, op, body), 403);
                 await rejects(() => serverOperation(outdated, op, body), 426);
@@ -419,8 +461,10 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             for (const path of [
                 ["$procs", "tokenCredit"],
                 ["$procs", "tokenJoin"],
+                ["$procs", "casinoRefund"],
                 ["tokenAccount", "findMany"],
                 ["tokenLedgerEntry", "findMany"],
+                ["casinoBet", "findMany"],
             ]) {
                 const response = await model.POST(
                     new NextRequest(`${origin}/api/model/${path.join("/")}`, {
@@ -441,6 +485,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             const asAlice = dbWithAuth.$setAuth({ id: a.id });
             assert.deepEqual(await asAlice.tokenAccount.findMany(), []);
             assert.deepEqual(await asAlice.tokenLedgerEntry.findMany(), []);
+            assert.deepEqual(await asAlice.casinoBet.findMany(), []);
             // A session that has ended, an account awaiting approval, no session.
             await rejects(() => join(c.sessionId), 401);
             await rejects(() => join("no-such-session"), 401);
@@ -644,4 +689,445 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.ok(rows.every((row) => row.balanceAfter >= 0));
         await consistent(b.id);
     });
+
+    // --- Open casino bets ---
+    // One roulette spin that Alice and Bob both bet on, and a later one.
+    const spin = `rt-${randomUUID()}`;
+    const nextSpin = `rt-${randomUUID()}`;
+    const keys = {
+        first: randomUUID(),
+        second: randomUUID(),
+        later: randomUUID(),
+        bob: randomUUID(),
+    };
+
+    await t.test("a bet is held open from the moment it is paid", async () => {
+        // Enough for everything below.
+        await credit(a.id, 100);
+        await credit(b.id, 100);
+        const before = await getTokenSummary(a.id);
+        const bet = () =>
+            debit(a.sessionId, 5, { requestId: keys.first, round: spin });
+        assert.deepEqual(await bet(), {
+            balance: before.balance - 5,
+            lifetimeEarned: before.lifetimeEarned,
+            amount: -5,
+            replayed: false,
+        });
+        const open = [
+            { userId: a.id, requestKey: keys.first, amount: 5, round: spin },
+        ];
+        assert.deepEqual(await openBets(), open);
+        // The reply was lost and the game server asks again: still one bet.
+        assert.equal((await bet()).replayed, true);
+        assert.deepEqual(await openBets(), open);
+        // A bet the player cannot afford is not taken and not held.
+        await rejects(
+            () => debit(a.sessionId, before.balance, { round: spin }),
+            409,
+            "INSUFFICIENT_TOKENS",
+        );
+        // Tokens taken without naming a round are not a held bet.
+        await debit(a.sessionId, 1);
+        await debit(a.sessionId, 1, { requestId: "k".repeat(100) });
+        assert.deepEqual(await openBets(), open);
+        // A round needs a name, and a bet's key must leave room for its
+        // refund's (":refund" on the end, 100 characters at most).
+        for (const round of ["", " ", "r".repeat(101), 7])
+            await rejects(() => debit(a.sessionId, 1, { round }), 422);
+        await rejects(
+            () =>
+                debit(a.sessionId, 1, {
+                    requestId: "k".repeat(94),
+                    round: spin,
+                }),
+            422,
+        );
+        assert.equal(
+            (
+                await debit(a.sessionId, 1, {
+                    requestId: "q".repeat(93),
+                    round: `long-${randomUUID()}`,
+                })
+            ).replayed,
+            false,
+        );
+        assert.equal(
+            (await voidBet(a.id, "q".repeat(93))).refunded,
+            1,
+            "the longest key allowed can still be refunded",
+        );
+        assert.deepEqual(await openBets(), open);
+        assert.equal(
+            (await getTokenSummary(a.id)).balance,
+            before.balance - 5 - 2,
+        );
+        // The tokens and the open bet go together or not at all: if the bet
+        // cannot be recorded, nothing is taken.
+        const clash = randomUUID();
+        await pool.query(
+            `INSERT INTO casino_bet("userId", "requestKey", amount, round)
+             VALUES($1, $2, 1, 'elsewhere')`,
+            [a.id, clash],
+        );
+        await assert.rejects(() =>
+            debit(a.sessionId, 4, { requestId: clash, round: spin }),
+        );
+        assert.equal(
+            (await getTokenSummary(a.id)).balance,
+            before.balance - 5 - 2,
+        );
+        assert.equal(
+            (
+                await pool.query(
+                    `SELECT 1 FROM token_ledger WHERE "requestKey"=$1`,
+                    [clash],
+                )
+            ).rowCount,
+            0,
+        );
+        await pool.query(`DELETE FROM casino_bet WHERE "requestKey"=$1`, [
+            clash,
+        ]);
+        // The table itself refuses a bet of nothing.
+        await assert.rejects(
+            pool.query(
+                `INSERT INTO casino_bet("userId", "requestKey", amount, round)
+                 VALUES($1, 'forged', 0, 'elsewhere')`,
+                [a.id],
+            ),
+            /casino_bet_amount_check/,
+        );
+        assert.deepEqual(await openBets(), open);
+        await consistent(a.id);
+    });
+
+    await t.test(
+        "a win settles the player's bets on that round, once",
+        async () => {
+            await debit(a.sessionId, 3, {
+                requestId: keys.second,
+                round: spin,
+            });
+            await debit(a.sessionId, 2, {
+                requestId: keys.later,
+                round: nextSpin,
+            });
+            await debit(b.sessionId, 4, { requestId: keys.bob, round: spin });
+            assert.equal((await openBets()).length, 4);
+            const before = await getTokenSummary(a.id);
+            const bobBefore = await getTokenSummary(b.id);
+            // Alice staked 8 on the spin and it came to 16: 8 of it is earned.
+            const winId = randomUUID();
+            const win = () =>
+                credit(a.id, 16, {
+                    earned: 8,
+                    round: spin,
+                    requestId: winId,
+                });
+            assert.deepEqual(await win(), {
+                balance: before.balance + 16,
+                lifetimeEarned: before.lifetimeEarned + 8,
+                amount: 16,
+                replayed: false,
+            });
+            // Her bet on the later spin and Bob's on this one are still open.
+            const left = [
+                {
+                    userId: a.id,
+                    requestKey: keys.later,
+                    amount: 2,
+                    round: nextSpin,
+                },
+                { userId: b.id, requestKey: keys.bob, amount: 4, round: spin },
+            ];
+            assert.deepEqual(await openBets(), left);
+            // The reply was lost: asking again is answered, not refused.
+            assert.equal((await win()).replayed, true);
+            // But the spin cannot be paid a second time.
+            await rejects(
+                () => credit(a.id, 16, { earned: 8, round: spin }),
+                409,
+                "BET_NOT_OPEN",
+            );
+            // Nor can someone who did not bet on it be paid for it.
+            const deeBefore = await getTokenSummary(d.id);
+            await rejects(
+                () => credit(d.id, 36, { round: spin }),
+                409,
+                "BET_NOT_OPEN",
+            );
+            assert.deepEqual(await getTokenSummary(d.id), deeBefore);
+            for (const round of ["", "r".repeat(101), 7])
+                await rejects(() => credit(a.id, 1, { round }), 422);
+            assert.deepEqual(await getTokenSummary(a.id), {
+                balance: before.balance + 16,
+                lifetimeEarned: before.lifetimeEarned + 8,
+            });
+            assert.deepEqual(await openBets(), left);
+            // Bob lost: the round is closed and his tokens stay taken.
+            assert.deepEqual(await closeRound(spin), { closed: 1 });
+            assert.deepEqual(await closeRound(spin), { closed: 0 });
+            assert.deepEqual(await openBets(), [left[0]]);
+            assert.deepEqual(await getTokenSummary(b.id), bobBefore);
+            await rejects(
+                () => credit(b.id, 8, { round: spin }),
+                409,
+                "BET_NOT_OPEN",
+            );
+            for (const round of ["", null, undefined, 7])
+                await rejects(() => closeRound(round), 422);
+            await consistent(a.id);
+            await consistent(b.id);
+        },
+    );
+
+    await t.test("a bet can be called off, once", async () => {
+        const before = await getTokenSummary(a.id);
+        const round = `sl-${randomUUID()}`;
+        const requestId = randomUUID();
+        await debit(a.sessionId, 6, { requestId, round });
+        assert.deepEqual(await voidBet(a.id, requestId), {
+            refunded: 6,
+            ...before,
+        });
+        assert.deepEqual(await refundsOf(a.id, requestId), [
+            { amount: 6, earned: 0, reason: "casino_refund" },
+        ]);
+        assert.deepEqual(await voidBet(a.id, requestId), {
+            refunded: 0,
+            ...before,
+        });
+        // The debit arriving again (a late retry) does not reopen the bet,
+        // and a win for it is refused.
+        assert.equal(
+            (await debit(a.sessionId, 6, { requestId, round })).replayed,
+            true,
+        );
+        await rejects(() => credit(a.id, 12, { round }), 409, "BET_NOT_OPEN");
+        // A bet that was never taken: nothing to give back, nothing created.
+        assert.deepEqual(await voidBet(a.id, randomUUID()), {
+            refunded: 0,
+            ...before,
+        });
+        assert.deepEqual(await voidBet(c.id, randomUUID()), {
+            refunded: 0,
+            balance: 0,
+            lifetimeEarned: 0,
+        });
+        assert.equal(
+            (
+                await pool.query(
+                    `SELECT 1 FROM token_account WHERE "userId"=$1`,
+                    [c.id],
+                )
+            ).rowCount,
+            0,
+        );
+        await rejects(() => voidBet("no-such-player", randomUUID()), 404);
+        await rejects(() => voidBet(a.id, ""), 422);
+        await rejects(() => voidBet(a.id, "k".repeat(94)), 422);
+        // Asked four times at once, a bet is given back once.
+        const raced = randomUUID();
+        await debit(a.sessionId, 9, { requestId: raced, round });
+        const voids = await Promise.all(
+            Array.from({ length: 4 }, () => voidBet(a.id, raced)),
+        );
+        assert.deepEqual(voids.map((r) => r.refunded).sort(), [0, 0, 0, 9]);
+        assert.equal((await refundsOf(a.id, raced)).length, 1);
+        assert.deepEqual(await getTokenSummary(a.id), before);
+        // Alice's bet on the later spin was not touched by any of this.
+        assert.deepEqual(
+            (await openBets()).map((bet) => bet.requestKey),
+            [keys.later],
+        );
+        await consistent(a.id);
+    });
+
+    await t.test("a round that is not played out is refunded", async () => {
+        const before = await getTokenSummary(a.id);
+        const bobBefore = await getTokenSummary(b.id);
+        const round = `rt-${randomUUID()}`;
+        const aliceKeys = [randomUUID(), randomUUID()];
+        const bobKey = randomUUID();
+        await debit(a.sessionId, 2, { requestId: aliceKeys[0], round });
+        await debit(a.sessionId, 3, { requestId: aliceKeys[1], round });
+        await debit(b.sessionId, 4, { requestId: bobKey, round });
+        const expected = [
+            { playerId: a.id, amount: 5, ...before },
+            { playerId: b.id, amount: 4, ...bobBefore },
+        ].sort((x, y) => (x.playerId < y.playerId ? -1 : 1));
+        assert.deepEqual(await refundBets({ round }), {
+            bets: 3,
+            refunded: expected,
+        });
+        // Every bet has a refund of its own in the ledger, and a refund is
+        // the player's own tokens: nothing was earned.
+        for (const [userId, requestId, amount] of [
+            [a.id, aliceKeys[0], 2],
+            [a.id, aliceKeys[1], 3],
+            [b.id, bobKey, 4],
+        ] as const)
+            assert.deepEqual(await refundsOf(userId, requestId), [
+                { amount, earned: 0, reason: "casino_refund" },
+            ]);
+        assert.deepEqual(await getTokenSummary(a.id), before);
+        assert.deepEqual(await getTokenSummary(b.id), bobBefore);
+        assert.deepEqual(await refundBets({ round }), {
+            bets: 0,
+            refunded: [],
+        });
+        // A round that was refunded cannot be paid as well, or closed.
+        await rejects(() => credit(a.id, 10, { round }), 409, "BET_NOT_OPEN");
+        assert.deepEqual(await closeRound(round), { closed: 0 });
+        // Other rounds were left alone, and "" never means every round.
+        assert.deepEqual(
+            (await openBets()).map((bet) => bet.requestKey),
+            [keys.later],
+        );
+        for (const bad of ["", " ", "r".repeat(101), 7])
+            await rejects(() => refundBets({ round: bad }), 422);
+        assert.equal((await openBets()).length, 1);
+        await consistent(a.id);
+        await consistent(b.id);
+    });
+
+    await t.test(
+        "a game server that starts again gives every open bet back",
+        async () => {
+            // Alice's bet on the later spin (2) is still open. Since then
+            // she has bet on a slot machine and Bob on another roulette spin,
+            // and the game server stopped without settling any of them.
+            const before = await getTokenSummary(a.id);
+            const bobBefore = await getTokenSummary(b.id);
+            const slot = randomUUID();
+            const bobKey = randomUUID();
+            await debit(a.sessionId, 1, {
+                requestId: slot,
+                round: `sl-${slot}`,
+            });
+            await debit(b.sessionId, 7, {
+                requestId: bobKey,
+                round: `rt-${randomUUID()}`,
+            });
+            assert.equal((await openBets()).length, 3);
+            // Two game servers starting at the same moment.
+            const results = await Promise.all([refundBets(), refundBets()]);
+            assert.equal(results[0].bets + results[1].bets, 3);
+            const refunded = results
+                .flatMap((r) => r.refunded)
+                .sort((x, y) => (x.playerId < y.playerId ? -1 : 1));
+            assert.deepEqual(
+                refunded,
+                [
+                    {
+                        playerId: a.id,
+                        amount: 3,
+                        balance: before.balance + 2,
+                        lifetimeEarned: before.lifetimeEarned,
+                    },
+                    { playerId: b.id, amount: 7, ...bobBefore },
+                ].sort((x, y) => (x.playerId < y.playerId ? -1 : 1)),
+            );
+            assert.deepEqual(await openBets(), []);
+            for (const [userId, requestId] of [
+                [a.id, keys.later],
+                [a.id, slot],
+                [b.id, bobKey],
+            ])
+                assert.equal((await refundsOf(userId, requestId)).length, 1);
+            assert.deepEqual(await refundBets(), { bets: 0, refunded: [] });
+            assert.deepEqual(await getTokenSummary(a.id), {
+                balance: before.balance + 2,
+                lifetimeEarned: before.lifetimeEarned,
+            });
+            assert.deepEqual(await getTokenSummary(b.id), bobBefore);
+            // The results the old game server would have sent are refused.
+            await rejects(
+                () => credit(a.id, 10, { round: `sl-${slot}` }),
+                409,
+                "BET_NOT_OPEN",
+            );
+            // The same calls as the game server makes them, over HTTP.
+            const { POST } = await import("@/app/api/market/[...path]/route");
+            const post = async (op: string, body: unknown) => {
+                const response = await POST(
+                    new NextRequest(`${origin}/api/market/server/${op}`, {
+                        method: "POST",
+                        headers: {
+                            "content-type": "application/json",
+                            authorization: `Bearer ${secret}`,
+                            "x-thrift-protocol": String(GAME_PROTOCOL),
+                        },
+                        body: JSON.stringify(body),
+                    }),
+                    { params: Promise.resolve({ path: ["server", op] }) },
+                );
+                return { status: response.status, data: await response.json() };
+            };
+            const viaHttp = randomUUID();
+            const round = `sl-${viaHttp}`;
+            const bet = {
+                sessionId: a.sessionId,
+                amount: 2,
+                reason: "casino_bet",
+                requestId: viaHttp,
+                round,
+            };
+            assert.equal((await post("token-debit", bet)).status, 200);
+            assert.equal((await openBets()).length, 1);
+            const paid = await post("token-credit", {
+                playerId: a.id,
+                amount: 6,
+                earned: 4,
+                reason: "casino_win",
+                requestId: `${viaHttp}:win`,
+                round,
+            });
+            assert.equal(paid.status, 200);
+            assert.equal(paid.data.balance, before.balance + 2 - 2 + 6);
+            const again = await post("token-credit", {
+                playerId: a.id,
+                amount: 6,
+                earned: 4,
+                reason: "casino_win",
+                requestId: randomUUID(),
+                round,
+            });
+            assert.equal(again.status, 409);
+            assert.equal(again.data.code, "BET_NOT_OPEN");
+            assert.deepEqual(await post("casino-close", { round }), {
+                status: 200,
+                data: { closed: 0 },
+            });
+            assert.deepEqual(
+                await post("casino-void", {
+                    playerId: a.id,
+                    requestId: viaHttp,
+                }),
+                {
+                    status: 200,
+                    data: {
+                        refunded: 0,
+                        balance: before.balance + 6,
+                        lifetimeEarned: before.lifetimeEarned + 4,
+                    },
+                },
+            );
+            assert.deepEqual(await post("casino-refund", {}), {
+                status: 200,
+                data: { bets: 0, refunded: [] },
+            });
+            // A player who is deleted takes their open bets with them.
+            await debit(b.sessionId, 1, { round: spin });
+            await pool.query(
+                `UPDATE casino_bet SET "userId"=$1 WHERE "userId"=$2`,
+                [c.id, b.id],
+            );
+            await pool.query(`DELETE FROM "user" WHERE id=$1`, [c.id]);
+            assert.deepEqual(await openBets(), []);
+            await consistent(a.id);
+            await consistent(b.id);
+        },
+    );
 });
