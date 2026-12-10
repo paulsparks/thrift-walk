@@ -31,6 +31,7 @@ export type TokenAccount = $ModelResult<$Schema, "TokenAccount">;
 export type TokenLedgerEntry = $ModelResult<$Schema, "TokenLedgerEntry">;
 export type CasinoBet = $ModelResult<$Schema, "CasinoBet">;
 export type ScanJob = $ModelResult<$Schema, "ScanJob">;
+export type ScanCompletion = $ModelResult<$Schema, "ScanCompletion">;
 export type ScanRunpodDispatch = $ModelResult<$Schema, "ScanRunpodDispatch">;
 export type MarketReceipt = $TypeDefResult<$Schema, "MarketReceipt">;
 export type MarketId = $TypeDefResult<$Schema, "MarketId">;

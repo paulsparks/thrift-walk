@@ -1073,6 +1073,73 @@ export type ScanJobGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "ScanJob", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "ScanJob", Args, Options>;
+export type ScanCompletionFindManyArgs = $FindManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionExistsArgs = $ExistsArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionCreateArgs = $CreateArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpdateArgs = $UpdateArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpsertArgs = $UpsertArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionDeleteArgs = $DeleteArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCountArgs = $CountArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionAggregateArgs = $AggregateArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionGroupByArgs = $GroupByArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionWhereInput = $WhereInput<$Schema, "ScanCompletion">;
+export type ScanCompletionSelect = $SelectInput<$Schema, "ScanCompletion">;
+export type ScanCompletionInclude = $IncludeInput<$Schema, "ScanCompletion">;
+export type ScanCompletionOmit = $OmitInput<$Schema, "ScanCompletion">;
+export type ScanCompletionUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "ScanCompletion", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "ScanCompletion", Args, Options>;
 export type ScanRunpodDispatchFindManyArgs = $FindManyArgs<
     $Schema,
     "ScanRunpodDispatch"

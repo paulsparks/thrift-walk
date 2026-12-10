@@ -8,6 +8,8 @@ import {
     SCANS_QUERY_KEY,
     type ScanStatus,
     type ScanSummary,
+    scanModelUrl,
+    scanPreviewUrl,
 } from "@/lib/scan-config";
 
 export async function fetchScans(): Promise<ScanSummary[]> {
@@ -117,7 +119,7 @@ export function ScanList() {
                                     {scan.status === "Completed" ? (
                                         <Image
                                             unoptimized
-                                            src={`/api/scan/${scan.id}/model?preview=1`}
+                                            src={scanPreviewUrl(scan.id)}
                                             alt={scan.name}
                                             width={64}
                                             height={64}
@@ -167,7 +169,7 @@ export function ScanList() {
                                 <div className="flex w-full items-center justify-end gap-2 sm:w-auto sm:shrink-0">
                                     {scan.status === "Completed" && (
                                         <a
-                                            href={`/api/scan/${scan.id}/model`}
+                                            href={scanModelUrl(scan.id)}
                                             download
                                             className="btn btn-ghost-outline btn-sm max-sm:h-11"
                                         >

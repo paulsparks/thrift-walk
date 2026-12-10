@@ -12,22 +12,18 @@ import { Fragment, type ReactNode } from "react";
 
 import { ApprovalCodes } from "@/components/approval-forms";
 import { ItemPrice } from "@/components/item-price";
+import { LocalDate } from "@/components/local-date";
 import { ShareButton } from "@/components/share-button";
 import { WishlistRemoveButton } from "@/components/wishlist-remove-button";
 import { listCodes } from "@/lib/approval";
 import { itemThumbnailUrl } from "@/lib/format";
 import { getProfileData, type ProfileData } from "@/lib/profile";
+import { scanModelUrl, scanPreviewUrl } from "@/lib/scan-config";
 import { getSessionDb } from "@/lib/session-db";
 
 export const metadata = {
     title: "Profile | ThriftWalk",
     description: "Your inventory, wishlist, scans, and stores on ThriftWalk.",
-};
-
-// These features do not have data-model fields yet.
-const profilePlaceholders = {
-    level: "Level 24 Explorer",
-    title: "Collector",
 };
 
 function ItemPhoto({
@@ -52,12 +48,6 @@ function ItemPhoto({
         <IconCube size={96} aria-label="No item photo" role="img" />
     );
 }
-
-const emptyState = (text: string) => (
-    <p className="rounded-box border-2 border-dashed border-base-content/40 p-12 text-center opacity-70">
-        {text}
-    </p>
-);
 
 type WishlistEntry = ProfileData["wishlist"][number];
 
@@ -121,9 +111,101 @@ function WishlistPanel({ entries }: { entries: WishlistEntry[] }) {
     );
 }
 
+/** The newest finished scans; `total` is how many the user has altogether. */
+function ScanHistoryPanel({
+    scans,
+    total,
+}: {
+    scans: ProfileData["scans"];
+    total: number;
+}) {
+    if (scans.length === 0) {
+        return (
+            <div className="rounded-box border-2 border-dashed border-base-content/40 p-12 text-center">
+                <p className="opacity-70">
+                    Your finished 3D scans will show up here, ready to download.
+                </p>
+                <Link href="/my-store/upload" className="btn btn-primary mt-6">
+                    Scan an item
+                </Link>
+            </div>
+        );
+    }
+
+    return (
+        <>
+            {total > scans.length && (
+                <p className="mb-4 text-sm opacity-70">
+                    Showing the {scans.length} most recent of your{" "}
+                    {total.toLocaleString("en-US")} scans.
+                </p>
+            )}
+            <ul className="grid gap-4 lg:grid-cols-2">
+                {scans.map((scan) => {
+                    const name = scan.name.trim() || "Untitled scan";
+
+                    return (
+                        <li
+                            key={scan.id}
+                            className="card card-border min-w-0 flex-row flex-wrap items-center gap-4 border-base-content bg-base-100 p-4 sm:flex-nowrap sm:gap-5 sm:p-5"
+                        >
+                            <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-lg border-2 border-base-content bg-base-200 sm:size-16">
+                                {scan.hasPreview ? (
+                                    <Image
+                                        unoptimized
+                                        src={scanPreviewUrl(scan.id)}
+                                        alt={`Preview of ${name}`}
+                                        width={64}
+                                        height={64}
+                                        className="object-contain"
+                                    />
+                                ) : (
+                                    <IconCube
+                                        size={32}
+                                        aria-label="No preview"
+                                        role="img"
+                                    />
+                                )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                                <h3
+                                    className="truncate font-display text-lg font-extrabold"
+                                    title={name}
+                                >
+                                    {name}
+                                </h3>
+                                <p className="text-sm opacity-70">
+                                    Completed{" "}
+                                    <LocalDate
+                                        iso={scan.completedAt.toISOString()}
+                                    />
+                                </p>
+                            </div>
+                            <a
+                                href={scanModelUrl(scan.id)}
+                                download
+                                className="btn btn-ghost-outline btn-sm max-sm:h-11 max-sm:w-full sm:shrink-0"
+                                aria-label={`Download ${name} as a .glb file`}
+                            >
+                                Download .glb
+                            </a>
+                        </li>
+                    );
+                })}
+            </ul>
+        </>
+    );
+}
+
 type Tab = { id: string; label: string; panel: ReactNode };
 
-function buildTabs({ wishlist, inventory, stores }: ProfileData): Tab[] {
+function buildTabs({
+    wishlist,
+    inventory,
+    stores,
+    scans,
+    scanCount,
+}: ProfileData): Tab[] {
     return [
         {
             id: "inventory",
@@ -197,13 +279,8 @@ function buildTabs({ wishlist, inventory, stores }: ProfileData): Tab[] {
         },
         {
             id: "scans",
-            label: "Scan History",
-            panel: emptyState("Your 3D scans will show up here."),
-        },
-        {
-            id: "transactions",
-            label: "Transactions",
-            panel: emptyState("Your purchases and sales will show up here."),
+            label: `Scan History (${scanCount.toLocaleString("en-US")})`,
+            panel: <ScanHistoryPanel scans={scans} total={scanCount} />,
         },
         {
             id: "stall",
@@ -260,9 +337,17 @@ export default async function Profile({
     const data = await getProfileData(session.db, session.user.id);
     const stats = [
         { value: data.inventory.length, label: "Items" },
-        { value: "42", label: "3D scans" },
-        { value: "12k", label: "Credits" },
+        {
+            value: data.scanCount.toLocaleString("en-US"),
+            label: data.scanCount === 1 ? "3D scan" : "3D scans",
+        },
+        {
+            value: data.tokenBalance.toLocaleString("en-US"),
+            label: data.tokenBalance === 1 ? "Token" : "Tokens",
+        },
     ];
+    const { level } = data;
+    const nextLevel = (level.level + 1).toLocaleString("en-US");
     const tabs = buildTabs(data);
     if (session.user.role === "Admin") {
         const codes = await listCodes(await headers());
@@ -314,11 +399,22 @@ export default async function Profile({
                                 {data.user.name}
                             </h1>
                             <span className="badge badge-soft badge-lg font-semibold tracking-wide uppercase">
-                                {profilePlaceholders.level}
+                                Level {level.level.toLocaleString("en-US")}{" "}
+                                {level.title}
                             </span>
-                            <span className="badge badge-primary badge-lg font-semibold tracking-wide uppercase">
-                                {profilePlaceholders.title}
-                            </span>
+                        </div>
+                        <div className="mt-3 max-w-xs">
+                            <progress
+                                className="progress progress-secondary block w-full"
+                                value={level.xpIntoLevel}
+                                max={level.xpForNextLevel}
+                                aria-label={`Progress to level ${nextLevel}`}
+                            />
+                            <p className="mt-1.5 text-xs font-semibold tracking-wide opacity-60">
+                                {level.xpIntoLevel.toLocaleString("en-US")} /{" "}
+                                {level.xpForNextLevel.toLocaleString("en-US")}{" "}
+                                XP to level {nextLevel}
+                            </p>
                         </div>
                         {data.user.bio && (
                             <p className="mt-4 max-w-xl whitespace-pre-wrap break-words opacity-80">

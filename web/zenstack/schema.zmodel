@@ -30,6 +30,7 @@ model User {
     images        ImageAsset[]
     marketRequests MarketRequest[]
     scanJobs      ScanJob[]
+    scanCompletions ScanCompletion[]
     stallClaim    StallClaim?
     tokenAccount  TokenAccount?
     tokenLedger   TokenLedgerEntry[]
@@ -482,6 +483,25 @@ model ScanJob {
 
     @@map('scan_job')
     @@allow('read', auth().id == ownerId)
+}
+
+// One row for each scan that has ever reached Completed, kept after the scan is
+// deleted: a player's level counts every scan they have finished, so deleting
+// one must not lower it. `scanJobId` has no relation to ScanJob for that
+// reason; as the primary key it makes a scan count once however many times it
+// is marked Completed. Rows are written only by the database, by a trigger on
+// scan_job (migration 20261213000000_scan_completions), because the worker and
+// the dispatcher mark scans Completed in plain SQL. Nothing deletes them.
+// There are no create/update/delete policies: a player can only read their own.
+model ScanCompletion {
+    scanJobId   String   @id
+    userId      String
+    user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+    completedAt DateTime @default(now())
+
+    @@index([userId])
+    @@map('scan_completion')
+    @@allow('read', auth().id == userId)
 }
 
 // Internal dispatcher journal. No client read/write policies.

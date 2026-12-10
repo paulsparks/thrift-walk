@@ -1,4 +1,4 @@
-import { readFile, rm } from "node:fs/promises";
+import { access, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -59,5 +59,18 @@ export async function readScanAsset(
         };
     } catch {
         return null;
+    }
+}
+
+/**
+ * Whether a finished scan has a preview image on disk. Never throws: a missing
+ * file or unset storage root just means there is no preview to show.
+ */
+export async function scanPreviewExists(jobId: string): Promise<boolean> {
+    try {
+        await access(resolveScanPath(`${jobId}/preview.png`));
+        return true;
+    } catch {
+        return false;
     }
 }
