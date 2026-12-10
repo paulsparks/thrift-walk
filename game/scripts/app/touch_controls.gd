@@ -9,6 +9,13 @@ extends Control
 ## same input actions as the keys ("left", "jump", ...), so the player code
 ## does not know the difference.
 ##
+## Only a finger's position is trusted, never a drag's `relative`. In a browser
+## the engine measures `relative` from the last position of whichever finger
+## had the same place in the browser's list of changed touches
+## (DisplayServerWeb::_touch_callback in Godot 4.7). That is the same finger
+## only while one finger is down: with a thumb on the stick and a finger on
+## the view, it is the distance between the two.
+##
 ## Sizes are in the game's own units: the screen is always 648 units tall
 ## (see the stretch settings in project.godot), whatever the phone's resolution.
 
@@ -34,7 +41,8 @@ const NO_FULLSCREEN := (
 var _buttons: Dictionary = {}
 # finger index -> the button it went down on.
 var _fingers: Dictionary = {}
-# finger indexes that are dragging the view.
+# finger index -> where that finger was last seen, for the fingers that are
+# dragging the view.
 var _lookers: Dictionary = {}
 var _stick_finger := -1
 var _stick := Vector2.ZERO
@@ -48,6 +56,8 @@ var _ducking := false
 var _fullscreen := false
 var _can_fullscreen := false
 var _next_fullscreen_check := 0
+# Whether the controls were taking touches on the last frame.
+var _was_active := false
 # What the last drawing depended on besides the buttons: [size, shown, upright].
 var _drawn: Array = []
 
@@ -105,9 +115,15 @@ func _process(_delta: float) -> void:
 			)
 			as bool
 		)
+	# Fingers that lift while the controls are away (the phone was turned
+	# upright) are never heard of, so nothing is kept for them to let go of.
+	var now_active := active()
+	if _was_active and not now_active:
+		_reset()
+	_was_active = now_active
 	# Drawing every circle and label again costs a phone real time each frame,
 	# so only do it when something on screen has changed.
-	var look: Array = [size, active(), _portrait()]
+	var look: Array = [size, now_active, _portrait()]
 	if _layout() or look != _drawn:
 		_drawn = look
 		queue_redraw()
@@ -187,11 +203,21 @@ func _input(event: InputEvent) -> void:
 		if drag.index == _stick_finger:
 			_move((drag.position - _stick_center()) / STICK_RADIUS)
 		elif _lookers.has(drag.index):
-			InputMode.look.emit(drag.relative * LOOK_SPEED)
+			# Not drag.relative: see the note at the top.
+			var last: Vector2 = _lookers[drag.index]
+			_lookers[drag.index] = drag.position
+			InputMode.look.emit((drag.position - last) * LOOK_SPEED)
 		get_viewport().set_input_as_handled()
 
 
 func _finger_down(finger: int, point: Vector2) -> void:
+	# A browser may give a new finger the index of one whose lifting was never
+	# reported. What that one held is let go, without counting as a tap.
+	if _fingers.has(finger):
+		_released(str(_fingers[finger]), false)
+		_fingers.erase(finger)
+	elif finger == _stick_finger or _lookers.has(finger):
+		_finger_up(finger, point)
 	var button := _button_at(point)
 	if not button.is_empty():
 		_fingers[finger] = button
@@ -204,7 +230,7 @@ func _finger_down(finger: int, point: Vector2) -> void:
 		_stick_finger = finger
 		_move((point - _stick_center()) / STICK_RADIUS)
 	else:
-		_lookers[finger] = true
+		_lookers[finger] = point
 
 
 func _finger_up(finger: int, point: Vector2) -> void:

@@ -297,6 +297,7 @@ casino smoke tests run without a backend:
 `godot --headless --path game res://tests/stall_smoke.tscn`,
 `godot --headless --path game res://tests/chat_smoke.tscn`,
 `godot --headless --path game res://tests/touch_smoke.tscn`,
+`godot --headless --path game res://tests/touch_fingers_smoke.tscn`,
 `godot --headless --path game res://tests/batch_smoke.tscn`,
 `godot --headless --path game res://tests/snapshot_smoke.tscn` and
 `godot --headless --path game res://tests/casino_smoke.tscn`.
@@ -691,6 +692,12 @@ as Macs, from the main pointer being a finger.
   without the browser's bars (`web/public/game.webmanifest` and the tags in
   the export's `html/head_include`).
 - Holding the phone upright shows a "turn your phone sideways" message.
+- Looking around follows each finger's position, not the `relative` of its
+  drag events: in a browser Godot 4.7 measures `relative` against whichever
+  finger the browser listed in the same place last time, so with a thumb on
+  the stick it can be the distance between the two fingers.
+  `game/tests/touch_fingers_smoke.tscn` feeds the controls two fingers the way
+  a browser reports them.
 - Typing (chat, search boxes) opens a normal HTML text box over the game, so
   the phone's keyboard, autocorrect and paste work.
 
