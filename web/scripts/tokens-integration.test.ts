@@ -834,8 +834,32 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             });
             assert.deepEqual((await profile(b.id)).level, bobBefore);
 
-            // A win of 45 lands exactly on level 5's threshold.
-            assert.equal((await credit(a.id, 45)).lifetimeEarned, 125);
+            // 45 more earned lands exactly on level 5's threshold. Casino
+            // winnings count for at most CASINO_DAILY_EARN_CAP a day, so the
+            // wins are spread over three days long past, leaving today's
+            // cap for the casino tests further on.
+            let won = 0;
+            for (const [day, amount] of [
+                ["2025-01-06", 20],
+                ["2025-01-07", 20],
+                ["2025-01-08", 5],
+            ] as const)
+                won = (
+                    await db.$transaction((tx) =>
+                        creditTokens(
+                            tx,
+                            a.id,
+                            {
+                                amount,
+                                earned: amount,
+                                reason: "casino_win",
+                                requestKey: randomUUID(),
+                            },
+                            utc(`${day}T16:00:00`),
+                        ),
+                    )
+                ).lifetimeEarned;
+            assert.equal(won, 125);
             const levelFive = {
                 level: 5,
                 xp: 550,
