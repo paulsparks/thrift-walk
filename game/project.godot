@@ -26,6 +26,9 @@ AppUI="*res://scripts/app/app_ui.gd"
 Chat="*res://scripts/app/chat.gd"
 Tokens="*res://scripts/app/tokens.gd"
 Casino="*res://scripts/casino/casino.gd"
+BaccaratGame="*res://scripts/casino/baccarat_game.gd"
+BlackjackGame="*res://scripts/casino/blackjack_game.gd"
+PokerGame="*res://scripts/casino/poker_game.gd"
 Context="*res://scripts/interactive/context.gd"
 
 [debug]

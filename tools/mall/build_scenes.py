@@ -66,6 +66,12 @@ def quote(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# Everything below a node in this group that never moves is merged into one
+# mesh when the map loads (game/scripts/world/static_batcher.gd): every stall
+# together, say, rather than each on its own. Not for a part of the map with
+# anything that moves in it (the casino's roulette wheel turns).
+BATCH_REGION = "batch_region"
+
 class Scene:
     def __init__(self) -> None:
         self._ext: dict[tuple[str, str], str] = {}
@@ -533,9 +539,126 @@ def roulette_table() -> Scene:
     return scene
 
 
+def card_table(game: str) -> Scene:
+    """A card table: "baccarat", "blackjack" or "poker". Model is scenery,
+    merged into one mesh; the rail under Body lights up when a player looks
+    at the table. The table's script lays cards on the cloth round the Cards
+    marker. The baccarat table's stands chips on the Spots and writes how the
+    round stands under its name on the board; the poker table's stands each
+    player's chips at a Seats marker and the pot at Pot."""
+    title = game.capitalize()
+    cx, cz, across, deep, card = {
+        "baccarat": L.BACCARAT_CARDS,
+        "blackjack": L.BLACKJACK_CARDS,
+        "poker": L.POKER_CARDS,
+    }[game]
+    top = L.CARD_TABLE_TOP
+    scene = Scene()
+    measures = {"felt": f"Vector2({num(across)}, {num(deep)})", "card": num(card)}
+    if game == "baccarat":
+        # Every bet is painted the same size; the game makes each a button.
+        _name, _x, _z, wide, long = L.BACCARAT_SPOTS[0]
+        measures["spot"] = f"Vector2({num(wide)}, {num(long)})"
+        measures["chips"] = num(L.BACCARAT_CHIPS)
+    scene.node(
+        f"{title}Table",
+        "Node3D",
+        groups=[f"{game}_table"],
+        script=scene.ext("Script", f"res://scripts/casino/{game}_table.gd"),
+        **measures,
+    )
+    scene.node(
+        "Model",
+        parent=".",
+        instance=MODELS + f"{game}_table.glb",
+        groups=["batch_unit"],
+    )
+    body = scene.node("Body", "StaticBody3D", ".")
+    scene.colliders(f"{game}_table", body)
+    scene.node("Rail", parent=body, instance=MODELS + "card_table_rail.glb")
+    interact(scene, body, f"Play {game}")
+    scene.node("Cards", "Marker3D", ".", transform=transform(cx, top + 0.006, cz))
+    if game == "baccarat":
+        spots = scene.node("Spots", "Node3D", ".")
+        for index, (_name, sx, sz, _w, _d) in enumerate(L.BACCARAT_SPOTS):
+            # Towards the players, clear of the bet's name.
+            scene.node(
+                f"Spot{index}",
+                "Marker3D",
+                spots,
+                transform=transform(sx, top + 0.004, sz + L.BACCARAT_CHIPS),
+            )
+        words = ("BACCARAT", "Place your bets")
+    elif game == "poker":
+        # Where each player's chips stand, and the pot.
+        seats = scene.node("Seats", "Node3D", ".")
+        for index, degrees in enumerate(L.POKER_SEATS):
+            angle = math.radians(degrees)
+            scene.node(
+                f"Seat{index}",
+                "Marker3D",
+                seats,
+                transform=transform(
+                    L.POKER_SEAT_RADIUS * math.cos(angle),
+                    top + 0.004,
+                    L.POKER_SEAT_RADIUS * math.sin(angle),
+                ),
+            )
+        potx, potz = L.POKER_POT
+        scene.node("Pot", "Marker3D", ".", transform=transform(potx, top + 0.004, potz))
+        # No board hangs over it: its name is on a placard on the cloth.
+        (px, pz), (_pw, ph, pt) = L.POKER_PLACARD, L.POKER_PLACARD_SIZE
+        for name, text, size, pixel, up, tint in (
+            ("Sign", "POKER", 52, 0.0022, 0.62, "neutral"),
+            ("Note", "Texas hold'em, limit 2 and 4", 30, 0.0011, 0.24, "secondary"),
+        ):
+            label(
+                scene,
+                name,
+                ".",
+                text,
+                size,
+                pixel,
+                transform=transform(px, top + 0.02 + ph * up, pz + pt / 2 + 0.012),
+                modulate=color(L.PALETTE[tint]),
+            )
+        return scene
+    else:
+        words = ("BLACKJACK", "Pays 3 to 2")
+    sx, sy, sz = L.CARD_SIGN
+    face = L.CARD_SIGN_SIZE[2] / 2 + 0.012
+    for name, side, yaw in (("Front", 1.0, 0.0), ("Back", -1.0, 180.0)):
+        label(
+            scene,
+            f"Sign{name}",
+            ".",
+            words[0],
+            52,
+            0.004,
+            transform=transform(sx, sy + 0.09, sz + side * face, yaw),
+            modulate=color(L.PALETTE["neutral"]),
+        )
+        label(
+            scene,
+            f"Note{name}",
+            ".",
+            words[1],
+            30,
+            0.004,
+            transform=transform(sx, sy - 0.17, sz + side * face, yaw),
+            modulate=color(L.PALETTE["secondary"]),
+        )
+    return scene
+
+
 def casino(scene: Scene, lights: str) -> None:
     """Adds the casino beyond the lobby's front wall to the map."""
-    scene.node("CasinoShell", parent=".", instance=MODELS + "casino_shell.glb")
+    scene.node(
+        "CasinoShell",
+        parent=".",
+        instance=MODELS + "casino_shell.glb",
+        groups=[BATCH_REGION],
+    )
     body = scene.node("CasinoBody", "StaticBody3D", ".")
     scene.colliders("casino_shell", body)
 
@@ -603,6 +726,29 @@ def casino(scene: Scene, lights: str) -> None:
         instance=CASINO + "roulette_table.tscn",
         transform=transform(tx, ty, tz, tyaw),
     )
+    for name, place in (
+        ("Baccarat", L.BACCARAT_TABLE),
+        ("Blackjack", L.BLACKJACK_TABLE),
+        ("Poker", L.POKER_TABLE),
+    ):
+        x, y, z, yaw = place
+        scene.node(
+            name,
+            parent=room,
+            instance=CASINO + f"{name.lower()}_table.tscn",
+            transform=transform(x, y, z, yaw),
+        )
+        # A lamp over the cloth. No shadows: the room's one shadow light is
+        # over the roulette table.
+        scene.node(
+            f"Casino{name}",
+            "OmniLight3D",
+            lights,
+            transform=transform(x, 3.2, z - 0.4),
+            light_color=warm,
+            light_energy="0.7",
+            omni_range="4.5",
+        )
     for index, (x, z) in enumerate(L.CASINO_PALMS, start=1):
         scene.node(
             f"Palm{index}",
@@ -655,7 +801,9 @@ def mall() -> Scene:
         light_color=color(L.PALETTE["neutral"]),
         light_energy="0.3",
     )
-    scene.node("Shell", parent=".", instance=MODELS + "mall_shell.glb")
+    scene.node(
+        "Shell", parent=".", instance=MODELS + "mall_shell.glb", groups=[BATCH_REGION]
+    )
     body = scene.node("ShellBody", "StaticBody3D", ".")
     scene.colliders("mall_shell", body)
 
@@ -729,7 +877,7 @@ def mall() -> Scene:
             **SHADOW,
         )
 
-    lobby = scene.node("Lobby", "Node3D", ".")
+    lobby = scene.node("Lobby", "Node3D", ".", groups=[BATCH_REGION])
     scene.node(
         "Fountain",
         parent=lobby,
@@ -764,7 +912,7 @@ def mall() -> Scene:
             transform=transform(x, 0, z, yaw),
         )
 
-    concourse = scene.node("Concourse", "Node3D", ".")
+    concourse = scene.node("Concourse", "Node3D", ".", groups=[BATCH_REGION])
     for row in range(1, L.STALL_ROWS):
         z = L.bay_z(row)[1]
         scene.node(
@@ -787,7 +935,7 @@ def mall() -> Scene:
             transform=transform(0.34, 0, bench_z, 90),
         )
 
-    stalls = scene.node("Stalls", "Node3D", ".")
+    stalls = scene.node("Stalls", "Node3D", ".", groups=[BATCH_REGION])
     for number in range(1, L.STALL_COUNT + 1):
         place = L.stall_world(number)
         scene.node(
@@ -832,6 +980,8 @@ def main() -> None:
         prop(model, root).write(GAME / f"scenes/objects/mall/{model}.tscn")
     slot_machine().write(GAME / "scenes/objects/casino/slot_machine.tscn")
     roulette_table().write(GAME / "scenes/objects/casino/roulette_table.tscn")
+    for game in ("baccarat", "blackjack", "poker"):
+        card_table(game).write(GAME / f"scenes/objects/casino/{game}_table.tscn")
     mall().write(GAME / "scenes/maps/retro_mall.tscn")
 
 

@@ -291,16 +291,22 @@ model without rerunning reconstruction, run from `worker/`:
 
 Regression checks: the `test:market` script requires `DATABASE_URL` to point
 to a disposable PostgreSQL service on port 55432. The model/interaction and
-mall/stall, chat, touch-control, scenery-merging, movement-snapshot and
-casino smoke tests run without a backend:
+mall/stall, chat, touch-control, scenery-merging, movement-snapshot, casino,
+roulette-wheel, card-table and poker smoke tests run without a backend:
 `godot --headless --path game res://tests/scan_model_smoke.tscn`,
 `godot --headless --path game res://tests/stall_smoke.tscn`,
 `godot --headless --path game res://tests/chat_smoke.tscn`,
 `godot --headless --path game res://tests/touch_smoke.tscn`,
 `godot --headless --path game res://tests/touch_fingers_smoke.tscn`,
 `godot --headless --path game res://tests/batch_smoke.tscn`,
-`godot --headless --path game res://tests/snapshot_smoke.tscn` and
-`godot --headless --path game res://tests/casino_smoke.tscn`.
+`godot --headless --path game res://tests/snapshot_smoke.tscn`,
+`godot --headless --path game res://tests/casino_smoke.tscn`,
+`godot --headless --path game res://tests/wheel_smoke.tscn`,
+`godot --headless --path game res://tests/cards_smoke.tscn`,
+`godot --headless --path game res://tests/takeback_smoke.tscn`,
+`godot --headless --path game res://tests/tables_smoke.tscn`,
+`godot --headless --path game res://tests/poker_smoke.tscn` and
+`godot --headless --path game res://tests/holdem_smoke.tscn`.
 The worker's own tests run from `worker/` with
 `python -m unittest discover -p "test_*.py"`.
 
@@ -467,10 +473,60 @@ scenery that never moves, which brings that to about 2,100:
 - Models under something the player can interact with are left alone, and so
   is anything scaled, see-through, or drawn with a shader. The scene files are
   not changed, so the editor shows the original models.
+- A node in the `batch_region` group merges the units below it with each
+  other as well: all the stalls, the mall's shell, the casino's shell, and the
+  lobby's and concourse's furniture are each merged across the whole area
+  (groups set in `build_scenes.py`). The renderer lights a model with at most
+  `limits/opengl/max_lights_per_object` (16) lights, so a region is split
+  along its length into as few stretches as keep every model within that;
+  otherwise some lights would be dropped and parts of the mall would go dark.
+  Don't put anything that moves in a region (the roulette wheel turns, so the
+  casino room is not one).
+- Neon tubes, light panels and screens are black and get all their colour
+  from their glow, yet on High every shadow-casting light that reached one
+  drew it again. They are drawn unlit instead, as bright as their glow
+  (`StaticBatcher.unlit_glow`), plus `GLOW_SHEEN`, the faint highlight the
+  lights gave them, so they look as they did.
 
-Merging takes about a tenth of a second at load in a browser.
+On the development machine's GPU (Chrome), the regions and the unlit glow
+together took the lobby view on High from 5.0 to 3.3 ms a frame and from 2,125
+to 1,207 draw calls, the back of the casino from 5.4 to 3.6 ms, and the lobby on
+Low from 1.8 to 1.5 ms. Merging takes about a tenth of a second at load in a browser.
 `godot --headless --path game res://tests/batch_smoke.tscn` checks that the
 merged scenery has the same triangles and colors in fewer draws.
+
+Something that moves all the time must not cast a shadow. A light redraws its
+whole shadow whenever a shadow caster within its range moves, so two things
+made the lights draw their shadows again every frame on High:
+
+- The turning roulette wheel, under the casino's ceiling light. The wheel and
+  the ball cast no shadow now (`roulette_table.gd`; the wheel's is turned off
+  after the merge, which leaves alone a model that casts no shadow).
+- A body breathing while it stands idle. A body standing still now holds
+  its pose wherever nobody can see it breathe (`PlayerAvatar._rest`): the
+  player's own, which is never drawn but casts their shadow, and other
+  players' off screen or more than `REST_DISTANCE` (10 m) away. It moves
+  again, from the pose it held, as soon as the player moves or comes into
+  sight. A body breathing in view nearby still makes the lights around it
+  redraw, since that can be seen.
+
+Standing still in the casino doorway on High, that is 164 draw calls a frame
+where there were 733, and 1.5 ms where there were 2.3 on the development
+machine's GPU (lobby: 2,125 from 3,036, 5.0 ms from 5.9). Walking still
+redraws the shadows around the player, as it must. A card table's picture of
+the cards and its chip stacks are not drawn while there is nothing on them,
+and the baccarat table works out what it shows only while a round is on.
+
+Posing a body (blending its animations and moving its bones) is most of what
+another player costs each frame, and each new pose makes the lights around
+it draw their shadows again. So a body that is further away, whose movement
+is small on screen, is posed less often (`PlayerAvatar._process`): every
+frame up to `NEAR_POSE` (6 m) from the camera, 30 times a second up to
+`FAR_POSE` (14 m), and 15 times a second beyond that or off screen, where
+only its shadow might show. Bodies are posed on different frames, and your
+own is posed every frame. With 16 other players walking between 3 and 15 m
+ahead, a frame takes about 1.3 ms less on Low in Chrome on the development
+machine (3.4 to 2.1 ms in a typical view) and 0.5 to 0.8 ms less on High.
 
 ##### Browser download size
 
@@ -516,8 +572,10 @@ get 10 free tokens, and the counter in the top corner of the game shows what
 they hold ("+10 tokens" appears when the day's tokens arrive). The day starts
 at midnight US Eastern time (`America/New_York`, so it follows daylight saving
 time). Unspent tokens carry over and there is no cap on the balance. Tokens
-can't be bought, sold, cashed out or given to another player; the casino
-(below) is the only other place they come from or go to.
+can't be bought, sold or cashed out, and a player can't hand them to another;
+the casino (below) is the only other place they come from or go to. At its
+poker table players do play each other, so there what one wins the others
+lost.
 
 - **Where they live:** `token_account` holds each player's balance and their
   lifetime total (everything they were given or won; spending never lowers
@@ -577,12 +635,29 @@ THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/token
 
 Behind the lobby's entrance doors (under the EXIT sign, with CASINO in neon
 above it; a player spawns with their back to them) is a casino with eight
-slot machines along the side walls and one roulette table in the middle.
-Walk up to a machine or the table and use it (E, or the USE button on a
-phone) to open its panel. Everything is played for tokens, and the game
-server decides every result (`game/scripts/casino/casino.gd`); a client only
-asks to spin or to bet. Results come from the operating system's
+slot machines along the side walls, one roulette table in the middle, and
+beyond it, by the back wall, three card tables: blackjack on the left, poker
+in the middle under the neon sign, and baccarat on the right. Walk up to a
+machine or a table and use it (E, or the USE button on a phone) to play.
+Everything is played for tokens, and the game server decides every
+result (`game/scripts/casino/casino.gd`, and `baccarat_game.gd`,
+`blackjack_game.gd` and `poker_game.gd` beside it); a client only asks to
+spin, to bet or for a card. Results come from the operating system's
 cryptographic random source (`casino_rng.gd`).
+
+A slot machine and the roulette table open a panel in the middle of the
+screen. **The card tables are played looking at the table**: using one moves
+the camera to a seat over the cloth (`table_view.gd`), where the cards and
+the chips are, and puts the game's prompt at the right-hand side of the
+screen, clear of the table. The prompt has what is chosen before a hand (the
+bet, the chips) and the rules; what is done during one is done on the table,
+with buttons that lie on the cloth (`table_button.gd`), pressed with the
+pointer or a finger: HIT, STAND, DOUBLE, SPLIT and DEAL at blackjack; the
+three bets painted on the baccarat table; FOLD, CHECK or CALL, and BET or
+RAISE on the rail of the poker table. A button that can't be pressed now is
+dark. Close the prompt (or press Escape) to get up, which gives the camera
+back. Only the player sees their own buttons; the cards and chips on the
+cloth are there for everyone in the room.
 
 **Slot machines** (`slots.gd`): one player at a time per machine, a bet of 1,
 2, 5 or 10 tokens a spin. Three reels of 20 symbols each; the three symbols
@@ -610,12 +685,14 @@ change either it tells you what the return has become.
 single zero. Bets: a single number (pays 35 to 1), red or black, odd or even,
 1-18 or 19-36 (1 to 1), a dozen or a column (2 to 1). Zero wins only for a bet
 on 0. Every bet returns 36/37 on average, a house edge of 2.7%. A bet is 1 to
-10 tokens on one spot, at most 50 tokens a player a round, and can't be taken
-back once placed. The round goes:
+10 tokens on one spot, at most 50 tokens a player a round. Chips can be taken
+off again while the table is taking bets (see Chips below). The round goes:
 
 1. **Place your bets.** The table waits; the wheel doesn't spin for nobody.
    The first bet starts a 25-second countdown, shown on the board over the
-   table and in the panel.
+   table and in the panel. (The board casts no shadow, so the cloth under it
+   is evenly lit: it is a part of its own in the model, `RouletteBoard`, and
+   `roulette_table.gd` turns its shadow off.)
 2. **No more bets** (3 seconds). Bets whose tokens are still being taken are
    finished off; nothing new is accepted.
 3. **The wheel spins** (9 seconds). The result is already drawn on the
@@ -625,10 +702,162 @@ back once placed. The round goes:
    what they staked and got back, in the panel and in the chat box. Then the
    table clears for the next round.
 
-Everyone's chips show on the table (a player's own in cream, the others' in
-teal), and the last ten numbers are listed in the panel. The lengths are
+Everyone's chips show on the table, and the last ten numbers are listed in
+the panel. The wheel's pockets are numbered and coloured as the layout on the
+cloth is: coral for red, charcoal for black, teal for zero
+(`tests/wheel_smoke.tscn` checks the model). The lengths are
 `bet_ms`, `closed_ms`, `spin_ms` and `result_ms` in `casino.gd`; the limits are
 `MIN_BET`, `MAX_BET` and `MAX_ROUND` in `roulette.gd`.
+
+**Chips.** A token on a table is a chip (`chip.glb`, built by
+`build_models.py`; its size is `CHIP_RADIUS` and `CHIP_HEIGHT` in
+`layout.py`): one chip for each token, ten to a pile, with the next pile
+started beside it, so a bet can be counted by looking at it
+(`chip_stacks.gd`). On the roulette and baccarat tables a player's own chips
+are cream and everyone else's are teal; other players' chips stop at three
+piles a bet, however much is there. At blackjack a player sees only their
+own. At poker everyone's chips are on the table: each player's in the ring at
+their place, their bet in front of it, and the pot, in coral, in the middle.
+
+At roulette and baccarat, chips can be taken off again for as long as the
+table is taking bets: choose **Remove** in the panel (roulette) or the prompt
+(baccarat) in place of a chip, then
+tap the bet. Each tap takes off the last chip put there (a 5 chip comes off as
+5), and its tokens come back at once. When a round's last chip comes off, the
+countdown stops and the table waits again. Once the bets close, what is on
+the table stays. At blackjack there is nothing to take back: the bet is made
+when the cards are dealt. At poker a bet stays in the pot, and a player takes
+the chips they have left when they get up.
+
+**Cards.** Baccarat and blackjack deal every card afresh from all 52
+(`cards.gd`), as if from a shoe that never runs down, so counting cards
+tells a player nothing and the returns below are exact. At poker no card can
+be dealt twice, so each hand there is dealt from a freshly shuffled pack of
+52.
+
+**Baccarat** (`baccarat.gd`, run by `baccarat_game.gd`): one table for
+everyone, played as punto banco. Two hands are dealt, the Player's and the
+Banker's, and players bet on which ends nearer to 9, or on a tie. Aces count
+1, tens and pictures nothing, and only the last digit of a hand's total
+counts. Nobody chooses anything after betting: whether each hand takes a
+third card is fixed by the usual drawing rules (at the top of `baccarat.gd`).
+
+| Bet | Pays | Returns on average |
+| --- | --- | --- |
+| Player | 1 to 1 | 98.77% |
+| Banker | 1 to 1, but only the bet back when the Banker wins with three cards making 7 | 98.98% |
+| Tie | 8 to 1 | 85.88% |
+
+When the hands tie, bets on Player and Banker are returned. There is no 5%
+commission on Banker wins (tokens are whole numbers); the three-card 7 that
+only returns the bet takes its place. A bet is 1 to 10 tokens on each of the
+three, and can be taken off again until the bets close. The round goes like
+roulette's:
+the table waits for a first bet, which starts a 20-second countdown; no more
+bets (3 seconds); the cards are turned over one at a time (7 seconds), on the
+cloth, already drawn on the server; then the result (7 seconds), when winners
+are paid and told in the prompt and the chat box. The board hanging over the
+table says BACCARAT, and under that how the round stands: "Place your bets",
+the countdown, "No more bets", then who won. Everyone's chips show on the
+three boxes on the cloth, which are pressed to bet on them, and the last
+twelve results are listed in the prompt. The lengths are `bet_ms`, `closed_ms`,
+`deal_ms` and `result_ms` in `baccarat_game.gd`; the limits and the tie's pay
+are `MIN_BET`, `MAX_BET` and `TIE_RETURNS` in `baccarat.gd`.
+
+**Blackjack** (`blackjack.gd`, run by `blackjack_game.gd`): each player plays
+their own hand against the dealer, at their own pace, so nobody waits for
+anybody else. A bet is 2, 4, 6 or 10 tokens (even, so that a blackjack pays a
+whole number). The rules:
+
+- A blackjack (an ace and a ten-card dealt) pays 3 to 2; a hand that beats
+  the dealer's pays 1 to 1; the same total returns the bet.
+- The dealer stands on every 17, and looks at the face-down card when showing
+  an ace or a ten-card: a dealer's blackjack ends the hand there.
+- Hit, stand, or double on the first two cards of a hand (as much again, one
+  card, and stand).
+- Two cards that count the same can be split once, for as much again. Split
+  aces get one card each; 21 on a split hand pays 1 to 1; a split hand can be
+  doubled.
+- No insurance and no surrender. A hand that reaches 21 stands by itself.
+
+Played as well as it can be, that returns 99.43% (a house edge of 0.57%). A
+player has 40 seconds for each move (`turn_ms` in `blackjack_game.gd`), shown
+in the prompt; one who does nothing, walks off or leaves the mall stands when
+the time is up, so every hand ends and is paid. (A double or a split that is
+refused, for want of tokens say, gives no time back.) A player sees their own cards
+on the cloth; other players' hands are not shown. The dealer's face-down card
+is not sent to the client until the hand is over.
+
+**Poker** (`poker.gd`; `poker_round.gd` plays a hand and `poker_game.gd`
+runs the table): limit Texas hold'em between the players sitting at the
+table, as in a casino's card room. The table seats five. This is the one game
+where players play each other and not the house, so the chips one player wins
+are chips the others lost.
+
+- **Sitting down.** Using the table seats a player to watch. To play, pick
+  10, 20 or 40 chips in the prompt and sit down: a chip costs a token. More
+  can be bought between hands, while a player has fewer than 40. A new player
+  is dealt in from the next hand.
+- **A hand.** The dealer button moves on one player each hand. The player
+  after it puts in the small blind (1) and the next the big blind (2); with
+  two players the button has the small blind. Everyone is dealt two cards of
+  their own, then five are turned up on the table: three (the flop), one (the
+  turn) and one (the river), with a round of betting before the flop and
+  after each. Whoever is left makes the best five cards from their own two
+  and the table's five, and the best hand takes the pot; equal hands share
+  it, and a chip that can't be shared goes to the first of them after the
+  button. A player who is the only one left takes the pot without showing.
+- **Betting.** On their turn a player folds, checks or calls, or bets or
+  raises. A bet or raise is a fixed amount: 2 before the flop and on it, 4 on
+  the turn and the river, and at most four of them in a betting round (the
+  big blind counts as the first). A bet nobody calls goes back to whoever
+  made it.
+- **All in.** A player without the chips to call puts in what they have and
+  plays for the part of the pot they matched; the rest is a side pot between
+  the players who put in more.
+- **The rake.** The house keeps 1 chip of every 20 in a pot that saw the
+  flop, 3 at most. A pot won before the flop is not raked.
+- **Time.** A player has 30 seconds for a move (`turn_ms`), shown in the
+  prompt. One who lets it run out checks if they can and folds if they can't,
+  so a hand always ends; twice running (`idle_limit`) and they are stood up
+  at the end of the hand. A finished hand stays on the table for 6 seconds
+  (`pause_ms`), with the cards that were shown and who won what, and then
+  the next is dealt.
+- **Getting up.** Pressing "Stand up", closing the prompt, walking away from
+  the table or leaving the mall gets a player up: a hand they are in is
+  folded, and they are paid a token for every chip they have left. A player
+  who is all in has nothing left to decide, so their hand is played out
+  instead, and they are up, with what it won, when it is over. A player out
+  of chips is stood up and can buy in again. The pause menu (Escape) closes the prompt but
+  keeps the seat, so a key press does not fold a hand: turns missed while
+  paused are checked or folded as for anyone who does not move, and walking
+  back up to the table opens the prompt with the seat as it was.
+- **The house's player.** One player alone at the table is joined by the
+  house's own player, "House" (`poker_house.gd`), so there is always a game;
+  it gets up when a second player sits down. It sees only what a player in
+  its seat would: its own two cards and the table. It plays with the house's
+  chips, so what it loses to a player is new tokens and what it wins is gone,
+  as at the other games. **It is not a strong player.** It judges its hand by
+  dealing out the rest of the cards a hundred times, bets and calls on that,
+  and bluffs now and then; a good player will beat it over time, rake and
+  all, so unlike the other games this one has no fixed house edge when
+  played against the house. Set `house_sits` to false in `poker_game.gd` to
+  have a player alone wait for a second one instead.
+
+Every player at the table sees their own seat in the middle of the curve,
+nearest to them, with their own cards face up; the other players keep their
+order round the table, and their cards are face down until a showdown. A
+card that is face down is never sent to a client it doesn't belong to, and
+the cards still to come are never sent to anyone. The stakes, the cap, the
+buy-ins and the rake are the constants at the top of `poker.gd`.
+
+On the backend a player's chips are one open bet, like any other bet in the
+casino. Nothing is asked of the backend during a hand. When a hand ends,
+each player whose chips changed is paid for the chips they now have and buys
+the same chips again, so the backend always holds exactly what each player
+at the table has as of the last finished hand; the next hand waits until that
+is done. What a player wins over what they had counts towards their lifetime
+total, hand by hand.
 
 **How the money is kept safe:**
 
@@ -643,18 +872,41 @@ teal), and the last ten numbers are listed in the panel. The lengths are
   above). **If the game server stops in the middle of a round** (a deploy, a
   crash, the machine going down), the round is not played out: when the game
   server next starts, it refunds every bet still open before it takes a new
-  one ("Casino: refunded N bet(s) left open by the last run" in its log). The
+  one ("Casino: refunded N bet(s) left open by the last run" in its log); for
+  a blackjack hand that is the first bet and any double or split on it. At
+  the poker table every player gets back the chips they had after the last
+  hand that finished: the hand that was being played doesn't count. The
   game server keeps nothing on disk, and nothing is lost if it is killed
   without warning. This assumes one game server per database, which is how
   the deployment runs.
 - If the backend can't be reached when a bet is placed, the bet is refused;
   had the tokens been taken after all, they are returned 15 seconds later.
   If it can't be reached when a win is due, the game server keeps trying
-  until the win is paid.
+  until the win is paid. At the poker table a player whose chips can't be put
+  back on the backend after a hand is paid for them and stood up, so nobody
+  plays with chips the backend doesn't hold.
+- Chips taken back leave the table at once, and the backend is asked to call
+  that one bet off; the round is not settled, and nobody on it is paid,
+  until it has, so a bet that was taken back is never played and never
+  lost. If the backend can't be reached it is asked again in the background
+  and the player is told the tokens are on their way; the wheel and the deal
+  go on without it, so one player's take-back never holds up the table. If
+  the backend refuses, it still holds the bet, so the chips go back on it
+  and the player is told they couldn't be taken back. That holds even when
+  the refusal only comes from the background retry, after the player was
+  told the tokens were on their way: the bet goes back in its round, which
+  is settled only after the retry has its answer, and a line in the chat box
+  tells the player it stays in the round. Until the backend has answered,
+  chips on their way back still count against the bet and round limits, so
+  a bet put down in their place can't take a spot past its limit if they
+  go back on.
 - Every message from a client is checked on the server: whole numbers only,
   the bet sizes above, a player standing at the machine or the table, bets
-  only while the table is taking them, and at most a burst of 12 requests,
-  then one every 0.4 seconds.
+  only while the table is taking them, at blackjack and poker only the moves
+  the hand allows and at poker only on the player's own turn, and at most a
+  burst of 12 requests, then one every 0.4 seconds. What the server tells a
+  client is checked too before it is shown (`checked_state` in
+  `poker_game.gd`).
 - Only what a player wins on top of their stake counts towards their lifetime
   total, and that up to the daily limit described under Tokens.
 
@@ -663,17 +915,52 @@ node), built like the rest of the mall from `tools/mall/layout.py` by the
 Blender and scene scripts (see Mall models). Slot machines are instances of
 `scenes/objects/casino/slot_machine.tscn`, each with its own `number`; add
 another by adding an instance with the next number. There must be exactly one
-`roulette_table.tscn`. The symbols on the reels are
-`resources/textures/mall/slot_symbols.png`, drawn by `build_textures.py`.
+`roulette_table.tscn`, one `baccarat_table.tscn`, one `blackjack_table.tscn`
+and one `poker_table.tscn`: each game is one table for the whole mall. Where
+the card tables stand, their size, and where the cards and the chips lie on
+the cloth are `BACCARAT_*`, `BLACKJACK_*`, `POKER_*` and `CARD_*` in
+`layout.py` (the poker table's five places are `POKER_SEATS`, angles round
+the curve, at `POKER_SEAT_RADIUS`, and its pot is `POKER_POT`). Where a
+seated player's camera is and where the buttons lie are constants at the top
+of each table's script (`EYE`, `LOOK` and the button positions in
+`blackjack_table.gd`, `baccarat_table.gd` and `poker_table.gd`). The symbols
+on the reels are `resources/textures/mall/slot_symbols.png`, drawn by
+`build_textures.py`; the playing cards are drawn in code (`card_art.gd`) and
+laid on the cloth (`card_felt.gd`).
 
 ```sh
 # The rules, the payouts, a whole round, refunds and outages, with a stand-in
 # for the backend.
 THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/casino_smoke.tscn
+# The same for baccarat and blackjack. It deals every possible baccarat round
+# and works out the best play at blackjack, so if you change a rule or a
+# payout it tells you what the return has become.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/cards_smoke.tscn
+# Taking chips back at roulette and baccarat: what comes off, when it can't,
+# and that a bet taken back is never played or lost, outages included.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/takeback_smoke.tscn
+# The card tables on screen: the camera goes to the table and comes back,
+# every button on the cloth is on screen, clear of the prompt and pressed by
+# a click on it, and the boards over the tables. Headless it presses by
+# touch; on a display it uses the pointer the game draws.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/tables_smoke.tscn
+# Poker's rules: the ranking of every five-card hand, hands played move by
+# move (blinds, the cap, all-ins and side pots, split pots), 1,500 hands
+# played at random with every chip accounted for, and the house's player.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/poker_smoke.tscn
+# Poker's table on the game server, with a stand-in for the backend: sitting
+# down and getting up, who is told what, the clock, the house's player,
+# outages, 200 hands with every token accounted for, and what a stopped
+# server refunds.
+THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/holdem_smoke.tscn
 ```
 
 `tests/native_smoke.tscn` with `TEST_CASINO=play` plays a spin and a round
-against a real backend and game server, as a signed-in player.
+of roulette against a real backend and game server, as a signed-in player,
+taking one bet back on the way; `TEST_CASINO=cards` plays three hands of
+blackjack, two of poker against the house's player and a round of baccarat
+the same way, with the buttons on the tables (those steps are in
+`tests/native_cards.gd`).
 
 ##### Phones and tablets
 
@@ -733,8 +1020,8 @@ Bump both numbers in the same change whenever a deploy changes what the game
 sends or how it reads responses (for example, version 2 moved placements to
 surface-local coordinates, version 3 added the mall's stalls and claims,
 version 4 added text chat, version 5 changed how the game server tells
-clients where players are, version 6 added tokens, and version 7 added the
-casino).
+clients where players are, version 6 added tokens, version 7 added the
+casino, and version 8 added its card tables and taking chips back).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

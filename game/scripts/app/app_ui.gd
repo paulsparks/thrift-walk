@@ -1,5 +1,9 @@
 extends CanvasLayer
 const WELCOME_HEIGHT := 160.0
+## Screen a docked game panel takes at the side, beyond its own width.
+const DOCK_MARGIN := 72.0
+## Room above a docked casino panel, which it leaves clear for the token bar.
+const DOCK_TOP := 56.0
 var _root: Control
 var _panel: PanelContainer
 var _content_scroll: ScrollContainer
@@ -35,8 +39,10 @@ var _error := ""
 var _remove_command: Dictionary = {}
 var _remove_serial := 0
 var _stall := StallPanel.new()
-# How big the menu panel is for the casino game that is open.
+# How big the menu panel is for the casino game that is open, and whether it
+# stands at the side of the screen, clear of the table being watched.
 var _casino_size := Vector2(500, 520)
+var _casino_docked := false
 # The browser build's sign-in form (HTML, so passwords can be autofilled).
 var _web_login := WebLogin.new()
 
@@ -142,10 +148,15 @@ func _reset(title: String, height: float = 360.0) -> void:
 		_menu_height = _casino_size.y
 	if InputMode.mode == InputMode.Mode.PAUSE:
 		_menu_height = 350.0
-	_panel.custom_minimum_size.x = minf(width, get_viewport().get_visible_rect().size.x - 40)
-	_content_scroll.custom_minimum_size.y = minf(
-		_menu_height, get_viewport().get_visible_rect().size.y - 100
-	)
+	var docked := InputMode.mode == InputMode.Mode.CASINO and _casino_docked
+	var center := _panel.get_parent() as Control
+	var screen := get_viewport().get_visible_rect().size
+	center.anchor_left = 1.0 if docked else 0.0
+	center.offset_left = -minf(width + DOCK_MARGIN, screen.x) if docked else 0.0
+	center.offset_top = DOCK_TOP if docked else 0.0
+	_panel.custom_minimum_size.x = minf(width, screen.x - 40)
+	var room := screen.y - 100 - (DOCK_TOP if docked else 0.0)
+	_content_scroll.custom_minimum_size.y = minf(_menu_height, room)
 	_content_scroll.scroll_vertical = 0
 	var header := HBoxContainer.new()
 	_box.add_child(header)
@@ -818,20 +829,17 @@ func show_stall(stall_id: String) -> void:
 	_stall.open(stall_id)
 
 
-## Opens a slot machine's panel: its reels, the bets and the paytable.
-func show_slots(machine: int) -> void:
-	_casino_size = Vector2(500, 520)
+## Opens a casino game's panel in the menu, which is made `size` big for it;
+## `docked`, at the right of the screen, clear of the table (TableView).
+func show_game(title: String, size: Vector2, panel: Control, docked: bool = false) -> void:
+	_casino_size = size
+	_casino_docked = docked
 	InputMode.set_mode(InputMode.Mode.CASINO)
-	_reset("Slot machine %d" % machine)
-	_box.add_child(SlotPanel.new(machine))
-
-
-## Opens the roulette table's panel: the round and the betting layout.
-func show_roulette() -> void:
-	_casino_size = Vector2(720, 440)
-	InputMode.set_mode(InputMode.Mode.CASINO)
-	_reset("Roulette")
-	_box.add_child(RoulettePanel.new())
+	_reset(title)
+	_box.add_child(panel)
+	# Closing the menu only hides it: the game's panel goes, so that it stops
+	# running and can tell its game the player has left.
+	InputMode.changed.connect(panel.queue_free, CONNECT_ONE_SHOT)
 
 
 ## Opens the inventory on one store (used by the stall panel).

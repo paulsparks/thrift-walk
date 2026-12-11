@@ -343,6 +343,59 @@ def roulette_spots() -> list[tuple[str, float, float, float, float]]:
 ROULETTE_SIGN = (0.4, 2.75, 0.0)
 ROULETTE_SIGN_SIZE = (2.6, 0.62, 0.08)
 
+# The card tables stand beyond the roulette table: baccarat on the right as
+# you come in from the lobby (x < 0), blackjack on the left and poker between
+# them. All three are the same half-round table. In its own space the origin
+# is the center of the curve; the players stand round the curve on the +Z
+# side and the dealer's straight edge is CARD_TABLE_BACK behind the origin.
+# The map turns them half way round, so the players' side faces the door.
+# (x, y, z, yaw).
+BACCARAT_TABLE = (-4.2, 0.0, 21.5, 180.0)
+BLACKJACK_TABLE = (4.2, 0.0, 21.5, 180.0)
+POKER_TABLE = (0.0, 0.0, 21.5, 180.0)  # between the two, under the neon sign
+CARD_TABLE_RADIUS = 1.3
+CARD_TABLE_BACK = 0.35
+CARD_TABLE_TOP = ROULETTE_TOP
+CARD_TABLE_RAIL = 0.12  # width of the padded rail round the curve
+# The board hanging over a card table: its center and size (width, height,
+# thickness), in the table's space.
+CARD_SIGN = (0.0, 2.75, 0.1)
+CARD_SIGN_SIZE = (2.3, 0.62, 0.08)
+# Where the game lays cards on each table, in the table's space: the center
+# (x, z) of the patch of cloth and its size across (x) and deep (z), then how
+# wide one card lies. game/scripts/casino draws the cards there.
+BACCARAT_CARDS = (0.0, 0.05, 1.5, 0.5, 0.2)
+BLACKJACK_CARDS = (0.0, 0.42, 1.4, 1.3, 0.18)
+POKER_CARDS = (0.0, 0.42, 2.1, 1.3, 0.12)
+# The places round the poker table's curve, in the order the play goes: the
+# direction of each from the table's origin, in degrees from +X round
+# towards the players' side, and how far out the ring is where that player's
+# chips stand. The game lays each player's cards and bets between their ring
+# and the middle (game/scripts/casino/poker_table.gd).
+POKER_SEATS = (18.0, 54.0, 90.0, 126.0, 162.0)
+POKER_SEAT_RADIUS = 1.04
+# The ring in the middle of the cloth where the pot stands: (x, z).
+POKER_POT = (0.0, 0.3)
+# The poker table stands under the neon sign on the back wall, so in place of
+# a hanging board it has a placard standing on the cloth at the dealer's
+# right: where its middle is (x, z), and its size (width, height, thickness).
+POKER_PLACARD = (-0.88, -0.2)
+POKER_PLACARD_SIZE = (0.62, 0.32, 0.03)
+# The three bets painted on the baccarat table, in the order the game numbers
+# them (game/scripts/casino/baccarat.gd): (name, center x, center z, size x,
+# size z). Each has its name in the half further from the players, and the
+# chips stand in the nearer half, BACCARAT_CHIPS towards them from its center.
+BACCARAT_SPOTS = [
+    ("player", -0.56, 0.66, 0.5, 0.34),
+    ("banker", 0.56, 0.66, 0.5, 0.34),
+    ("tie", 0.0, 0.92, 0.5, 0.34),
+]
+BACCARAT_CHIPS = 0.1
+# A betting chip: the game piles them on the tables, one for each token bet
+# (game/scripts/casino/chip_stacks.gd, whose RADIUS and HEIGHT must match).
+CHIP_RADIUS = 0.034
+CHIP_HEIGHT = 0.011
+
 # Furniture: (x, z) of the palms in the corners by the back wall.
 CASINO_PALMS = [(-7.5, 22.5), (7.5, 22.5)]
 CASINO_LIGHT = (0.0, 4.4, 17.3)  # the one light that casts shadows

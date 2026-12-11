@@ -2,10 +2,11 @@ class_name RoulettePanel
 extends VBoxContainer
 ## What the roulette table shows on screen: how the round stands, the chips
 ## to bet with, and the betting layout. AppUI puts it in the menu panel
-## (AppUI.show_roulette).
+## (RouletteTable opens it).
 ##
-## It only asks: Casino.bet sends the request and the game server decides
-## whether the bet counts. A bet cannot be taken back once it is placed.
+## It only asks: Casino.bet and Casino.take_back send the request and the
+## game server decides whether the bet counts. Chips can be taken off again
+## until the bets close.
 
 const INK := Color("1e222a")
 const NEUTRAL := Color("f4f1de")
@@ -13,10 +14,15 @@ const TEAL := Color("00a896")
 const CORAL := Color("ff4b4b")
 const BLUE := Color("457b9d")
 const WARNING := Color("96502f")
+## How big AppUI makes the panel for it.
+const SIZE := Vector2(720, 470)
+# Chosen in place of a chip: taps take this player's chips off the table.
+const REMOVE := 0
 # One number's box on the layout. Big enough for a fingertip.
 const CELL := Vector2(44, 42)
 const GAP := 2.0
 
+# The chip in hand, or REMOVE.
 var _chip := 1
 var _status: Label
 var _clock: Label
@@ -52,6 +58,9 @@ func _ready() -> void:
 		var choice := AppUI.button(str(amount), _choose.bind(amount), row)
 		choice.custom_minimum_size = Vector2(52, 40)
 		_chips[amount] = choice
+	# No chip in hand: a tap takes chips off the table instead.
+	_chips[REMOVE] = AppUI.button("Remove", _choose.bind(REMOVE), row)
+	_chips[REMOVE].custom_minimum_size = Vector2(84, 40)
 	_stake = AppUI.label("", row)
 	_stake.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	_add_layout()
@@ -60,8 +69,8 @@ func _ready() -> void:
 	_say(
 		(
 			(
-				"Tap a number or a bet to put the chip on it. Bets are %d to %d tokens "
-				+ "and cannot be taken back."
+				"Tap a number or a bet to put the chip on it. Bets are %d to %d tokens. "
+				+ "Choose Remove to take chips off again before the bets close."
 			)
 			% [Roulette.MIN_BET, Roulette.MAX_BET]
 		),
@@ -226,15 +235,7 @@ func _open() -> bool:
 func _refresh() -> void:
 	for amount: int in _chips:
 		var choice := _chips[amount]
-		choice.remove_theme_stylebox_override("normal")
-		choice.remove_theme_stylebox_override("hover")
-		choice.remove_theme_stylebox_override("pressed")
-		for state: String in [
-			"font_color", "font_hover_color", "font_pressed_color", "font_focus_color"
-		]:
-			choice.remove_theme_color_override(state)
-		if amount == _chip:
-			MarketTheme.primary(choice)
+		MarketTheme.chosen(choice, amount == _chip)
 	var staked := Casino.my_stake()
 	_stake.text = (
 		"You have %d on the table" % staked if staked > 0 else "You have nothing on the table"
@@ -247,29 +248,30 @@ func _refresh() -> void:
 
 
 ## The words and the clock at the top, which move on by themselves.
+## Runs every frame: the labels are only touched when what they say changes.
 func _tick() -> void:
 	var seconds := ceili(Casino.phase_left() / 1000.0)
-	_clock.text = ""
-	_clock.add_theme_color_override("font_color", MarketTheme.INK)
-	_status.add_theme_color_override("font_color", MarketTheme.INK)
+	var status := "Place your bets"
+	var status_color := MarketTheme.INK
+	var clock := ""
+	var clock_color := MarketTheme.INK
 	match Casino.phase:
-		Casino.Phase.OPEN:
-			_status.text = "Place your bets"
 		Casino.Phase.BETTING:
-			_status.text = "Place your bets"
-			_clock.text = "Bets close in %d" % seconds
+			clock = "Bets close in %d" % seconds
 			if seconds <= 5:
-				_clock.add_theme_color_override("font_color", WARNING)
+				clock_color = WARNING
 		Casino.Phase.CLOSED:
-			_status.text = "No more bets"
+			status = "No more bets"
 		Casino.Phase.SPINNING:
-			_status.text = "No more bets"
-			_clock.text = "The wheel is spinning"
+			status = "No more bets"
+			clock = "The wheel is spinning"
 		Casino.Phase.RESULT:
-			_status.text = "The ball lands on %s" % Roulette.describe(Casino.number)
-			_clock.text = "Next round in %d" % seconds
+			status = "The ball lands on %s" % Roulette.describe(Casino.number)
+			clock = "Next round in %d" % seconds
 			if Casino.number != 0 and Roulette.is_red(Casino.number):
-				_status.add_theme_color_override("font_color", Color("c23a3a"))
+				status_color = Color("c23a3a")
+	MarketTheme.write(_status, status, status_color)
+	MarketTheme.write(_clock, clock, clock_color)
 
 
 func _process(_delta: float) -> void:
@@ -288,17 +290,38 @@ func _say(text: String, color: Color = MarketTheme.INK) -> void:
 func _place(spot: int) -> void:
 	if not _open():
 		return
+	if _chip == REMOVE and Casino.mine[spot] <= 0:
+		_say("You have nothing on that bet to take back.", WARNING)
+		return
 	if Tokens.balance != Tokens.UNKNOWN and Tokens.balance < _chip:
 		_say("You do not have enough tokens for that chip.", WARNING)
 		return
 	_asking += 1
 	_asked = Time.get_ticks_msec()
-	Casino.bet(spot, _chip)
+	if _chip == REMOVE:
+		Casino.take_back(spot)
+	else:
+		Casino.bet(spot, _chip)
 
 
 func _answered(reply: Dictionary) -> void:
 	_asking = maxi(_asking - 1, 0)
-	if reply.get("ok", false) as bool:
+	if (reply.get("ok", false) as bool) and reply.has("back"):
+		_say(
+			(
+				(
+					"%d coming back from %s once the bank answers. %d left there."
+					if (reply.get("coming", false) as bool)
+					else "%d back from %s. %d left there."
+				)
+				% [
+					reply.back as int,
+					Roulette.spot_name(reply.get("spot", 0) as int),
+					reply.get("mine", 0) as int
+				]
+			)
+		)
+	elif reply.get("ok", false) as bool:
 		var spot := reply.get("spot", 0) as int
 		_say(
 			(

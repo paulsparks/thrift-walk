@@ -10,6 +10,8 @@ func _ready() -> void:
 	Market.set_process(false)
 	_check_unit()
 	_check_left_alone()
+	_check_region()
+	_check_glow()
 	_check_mall()
 	print("BATCH_SMOKE_PASS" if not _failed else "BATCH_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
@@ -99,13 +101,102 @@ func _check_mall() -> void:
 		after.x * 2 < before.x,
 		"the mall draws in under half the calls (%d, was %d)" % [after.x, before.x]
 	)
-	for node: Node in get_tree().get_nodes_in_group("stall"):
-		var merged := node.get_node_or_null("StaticBatch") as MeshInstance3D
-		check(merged != null, "%s is one model" % node.name)
-		if merged == null:
+	# The stalls are merged with each other, in as few models as their lights
+	# allow, each in a dozen draws at most and lit by every light it should
+	# be.
+	var stalls := mall.get_node("Stalls/StaticBatch") as MeshInstance3D
+	var limit: int = ProjectSettings.get_setting("rendering/limits/opengl/max_lights_per_object")
+	var lights: Array[Light3D] = []
+	for node: Node in mall.find_children("*", "Light3D", true, false):
+		lights.append(node as Light3D)
+	var merged := 0
+	for model: Node in mall.get_node("Stalls").get_children():
+		if not str(model.name).begins_with("StaticBatch"):
 			continue
-		check(merged.mesh.get_surface_count() <= 12, "%s needs a dozen draws at most" % node.name)
+		merged += 1
+		var mesh := (model as MeshInstance3D).mesh
+		var box := (model as MeshInstance3D).global_transform * mesh.get_aabb()
+		check(mesh.get_surface_count() <= 12, "%s: a dozen draws at most" % model.name)
+		var reaching := StaticBatcher._lights_reaching(box, lights)
+		check(reaching <= limit, "%s: %d lights reach it, of %d" % [model.name, reaching, limit])
+	check(merged >= 1 and merged <= 3, "the ten stalls are %d models" % merged)
+	for node: Node in get_tree().get_nodes_in_group("stall"):
+		check(not node.has_node("StaticBatch"), "%s has no model of its own" % node.name)
+	# Light panels and neon are drawn unlit.
+	var unlit := 0
+	for surface in stalls.mesh.get_surface_count() if stalls != null else 0:
+		var material := stalls.mesh.surface_get_material(surface) as BaseMaterial3D
+		if material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
+			unlit += 1
+			check(not material.vertex_color_use_as_albedo, "a glow keeps its own colour")
+	check(unlit >= 2, "the stalls' light panels and neon are unlit: %d" % unlit)
 	mall.queue_free()
+
+
+## Units in a region are merged with each other, into one model of the
+## region's.
+func _check_region() -> void:
+	var region := Node3D.new()
+	region.add_to_group(StaticBatcher.REGION_GROUP)
+	add_child(region)
+	var units: Array[Node3D] = []
+	for index in 3:
+		var unit := Node3D.new()
+		unit.add_to_group(StaticBatcher.UNIT_GROUP)
+		unit.position = Vector3(index * 4.0, 0, 0)
+		region.add_child(unit)
+		_box(unit, Vector3.ZERO, [_material(Color(0.5, 0.5, 0.5), 0.5)])
+		_box(unit, Vector3(1, 0, 0), [_material(Color(0.2, 0.3, 0.4), 0.5)])
+		units.append(unit)
+	StaticBatcher.batch(region)
+	var merged := region.get_node_or_null("StaticBatch") as MeshInstance3D
+	check(merged != null, "a region gets one merged model")
+	if merged != null:
+		check(merged.mesh.get_surface_count() == 1, "six models in one draw")
+		check(_triangles(merged.mesh) == 72, "with every triangle")
+		check(merged.mesh.get_aabb().end.x > 8.4, "each in its own place")
+	for unit in units:
+		check(not unit.has_node("StaticBatch"), "and no unit has one of its own")
+	region.queue_free()
+
+
+## A material that only glows is drawn unlit, as bright as its glow, and two
+## glows are never merged into one tinted material (a vertex cannot be
+## brighter than white).
+func _check_glow() -> void:
+	var root := Node3D.new()
+	add_child(root)
+	var coral := _glow(Color(1.0, 0.294, 0.294), 1.8)
+	var teal := _glow(Color(0.0, 0.857, 0.767), 1.0)
+	var lit := _material(Color(0.5, 0.5, 0.5), 0.5)
+	var first := _box(root, Vector3.ZERO, [coral, lit])
+	var second := _box(root, Vector3(2, 0, 0), [_glow(Color(1.0, 0.294, 0.294), 1.8), teal])
+	StaticBatcher.unlit_glow(root)
+	var a := first.mesh.surface_get_material(0) as BaseMaterial3D
+	var b := second.mesh.surface_get_material(0) as BaseMaterial3D
+	var c := second.mesh.surface_get_material(1) as BaseMaterial3D
+	check(a.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED, "a glow is drawn unlit")
+	check(a.albedo_color.r > 1.0, "as bright as its glow")
+	check(a == b, "the same glow from two models is one material")
+	check(a != c, "and another glow another")
+	check(first.mesh.surface_get_material(1) == lit, "a lit material is left as it is")
+	StaticBatcher.batch(root)
+	for node: Node in root.find_children("*", "MeshInstance3D", true, false):
+		var mesh := (node as MeshInstance3D).mesh
+		for surface in mesh.get_surface_count():
+			var material := mesh.surface_get_material(surface) as BaseMaterial3D
+			if material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
+				check(not material.vertex_color_use_as_albedo, "a glow is never tinted")
+	root.queue_free()
+
+
+func _glow(colour: Color, energy: float) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.albedo_color = Color.BLACK
+	material.emission_enabled = true
+	material.emission = colour
+	material.emission_energy_multiplier = energy
+	return material
 
 
 ## How many surfaces (x) and triangles (y) of scenery are drawn below `root`.
@@ -119,7 +210,7 @@ func _visible_surfaces(root: Node3D) -> Vector2i:
 		var model := node as MeshInstance3D
 		if model.mesh == null or not _shown(model, root):
 			continue
-		if model.owner == null and model.name != &"StaticBatch":
+		if model.owner == null and not str(model.name).begins_with("StaticBatch"):
 			continue
 		count += Vector2i(model.mesh.get_surface_count(), _triangles(model.mesh))
 	return count

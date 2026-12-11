@@ -1,4 +1,4 @@
-extends Node
+extends "res://tests/native_cards.gd"
 ## Run against the disposable integration backend; no real credentials are stored.
 var _entered := false
 var _connection_failure := ""
@@ -364,41 +364,6 @@ func _claim_stall(player: PlayerController, store_id: String, stores: Array) -> 
 	return stall
 
 
-## Drives the local player with the same input frames the keyboard produces.
-## The player ends up facing the way it walked.
-func _walk_to(player: PlayerController, target: Vector3) -> bool:
-	player.set_physics_process(false)
-	var reached := false
-	for tick in 1200:
-		await get_tree().physics_frame
-		var offset := target - player.global_position
-		offset.y = 0
-		if offset.length() < 0.15:
-			reached = true
-			break
-		var frame := PlayerInputFrame.new()
-		frame.move = Vector2(0, -1)
-		frame.sprint = offset.length() > 2.0
-		frame.yaw = atan2(-offset.x, -offset.z)
-		frame.delta = 1.0 / Engine.physics_ticks_per_second
-		player._submit_and_predict(frame)
-	player.set_physics_process(true)
-	# Let the server catch up before it is asked to judge the player's position.
-	await get_tree().create_timer(0.5).timeout
-	return reached
-
-
-## A button in the open menu panel, once it has been drawn.
-func _menu_button(text: String) -> Button:
-	for i in 100:
-		for node: Node in (AppUI.get("_box") as Node).find_children("*", "Button", true, false):
-			var button := node as Button
-			if button.text == text and not button.disabled and not button.is_queued_for_deletion():
-				return button
-		await get_tree().create_timer(0.1).timeout
-	return null
-
-
 func _menu_status() -> String:
 	return (AppUI.get("_status") as Label).text
 
@@ -595,6 +560,11 @@ func _casino(mode: String) -> void:
 	# In through the entrance doors.
 	check(await _walk_to(player, Vector3(0, 0, 9.0)), "the player walks to the entrance doors")
 	check(await _walk_to(player, Vector3(0, 0, 12.5)), "and through them into the casino")
+	if mode == "cards":
+		await _casino_blackjack(player)
+		await _casino_poker(player)
+		await _casino_baccarat(player)
+		return
 	if mode == "play":
 		await _casino_slots(player, slot_replies)
 	var table := get_tree().get_first_node_in_group("roulette_table") as RouletteTable
@@ -641,7 +611,39 @@ func _casino(mode: String) -> void:
 		# Leaves with the round still open.
 		print("CASINO_BET_PLACED balance=%d round=%d" % [Tokens.balance, Casino.round_number])
 		return
+	# Five on 17, and off again: the Remove choice, then the number.
+	bet_replies.clear()
+	(chips[5] as Button).pressed.emit()
+	(spots[17] as Button).pressed.emit()
+	check(await _answers(func() -> bool: return bet_replies.size() == 1), "a third bet is answered")
+	check(
+		await _answers(
+			func() -> bool: return Casino.mine[17] == 5 and Tokens.balance == before - 9
+		),
+		"and taken"
+	)
+	(chips[RoulettePanel.REMOVE] as Button).pressed.emit()
+	(spots[17] as Button).pressed.emit()
+	check(
+		await _answers(func() -> bool: return bet_replies.size() == 2), "taking it back is answered"
+	)
+	check(
+		(bet_replies[1].ok as bool) and (bet_replies[1].get("back", 0) as int) == 5,
+		"and the chips come off: %s" % str(bet_replies[1])
+	)
+	check(
+		await _answers(func() -> bool: return Casino.mine[17] == 0 and Casino.table[17] == 0),
+		"for everyone to see"
+	)
+	check(await _answers(func() -> bool: return Tokens.balance == before - 4), "and 5 come back")
 	# What the server refuses. (Sent directly: the panel would not offer these.)
+	bet_replies.clear()
+	Casino.take_back(17)
+	check(await _answers(func() -> bool: return bet_replies.size() == 1), "an empty spot answers")
+	check(
+		not (bet_replies[0].ok as bool) and str(bet_replies[0].message).contains("nothing on"),
+		"there is nothing there to take back"
+	)
 	bet_replies.clear()
 	Casino.bet(Roulette.Spot.RED, 9)
 	Casino.bet(49, 1)
@@ -667,11 +669,13 @@ func _casino(mode: String) -> void:
 	)
 	bet_replies.clear()
 	Casino.bet(Roulette.Spot.RED, 1)
-	check(await _answers(func() -> bool: return bet_replies.size() == 1), "a late bet is answered")
-	check(
-		not (bet_replies[0].ok as bool) and str(bet_replies[0].message).contains("No more bets"),
-		"no bets after the window closes"
-	)
+	Casino.take_back(Roulette.Spot.RED)
+	check(await _answers(func() -> bool: return bet_replies.size() == 2), "late asks are answered")
+	for reply in bet_replies:
+		check(
+			not (reply.ok as bool) and str(reply.message).contains("No more bets"),
+			"no bets after the window closes, and none taken back"
+		)
 	check(
 		await _answers(func() -> bool: return Casino.phase == Casino.Phase.SPINNING, 10.0),
 		"the wheel spins"
@@ -753,16 +757,6 @@ func _casino_slots(player: PlayerController, replies: Array[Dictionary]) -> void
 	print("CASINO_SLOT stops=%s payout=%d" % [str(stops), payout])
 
 
-## Waits until `done` says so; false if it takes longer than `seconds`.
-func _answers(done: Callable, seconds: float = 8.0) -> bool:
-	var deadline := Time.get_ticks_msec() + int(seconds * 1000.0)
-	while not (done.call() as bool):
-		if Time.get_ticks_msec() > deadline:
-			return false
-		await get_tree().create_timer(0.05).timeout
-	return true
-
-
 func _chat() -> void:
 	var greeting := "hello from %s" % str(Api.user.name)
 	Chat.open_input()
@@ -818,10 +812,3 @@ func _chat_listen() -> void:
 	)
 	print("CHAT_LISTEN_PASS")
 	get_tree().quit()
-
-
-func check(condition: bool, description: String) -> void:
-	if not condition:
-		push_error("NATIVE_SMOKE_FAIL: " + description)
-		get_tree().quit(1)
-		assert(condition, description)

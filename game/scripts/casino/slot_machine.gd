@@ -21,7 +21,7 @@ var _reels := SlotReels.new()
 
 
 func _ready() -> void:
-	_body.connect("triggered", func() -> void: AppUI.show_slots(number))
+	_body.connect("triggered", _open)
 	set_process(false)
 	if Server.is_dedicated():
 		return
@@ -64,3 +64,7 @@ func _process(_delta: float) -> void:
 func _show() -> void:
 	var at := _reels.positions()
 	_material.set_shader_parameter("stops", Vector3(at[0], at[1], at[2]))
+
+
+func _open() -> void:
+	AppUI.show_game("Slot machine %d" % number, SlotPanel.SIZE, SlotPanel.new(number))

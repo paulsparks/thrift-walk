@@ -17,6 +17,7 @@ extends RefCounted
 ## files are not changed, so the editor still shows the original models.
 
 const UNIT_GROUP := &"batch_unit"
+const REGION_GROUP := &"batch_region"
 # Material properties that members of one family may differ in.
 const FAMILY_IGNORES: Array[String] = [
 	"albedo_color",
@@ -38,6 +39,9 @@ const KNOWN_ARRAYS := (
 	| Mesh.ARRAY_FORMAT_INDEX
 )
 const ALL_ARRAYS := (1 << Mesh.ARRAY_MAX) - 1
+# Light added to a glowing material drawn unlit (see `unlit_glow`), in linear
+# units: what the mall's lights gave it, on average, as a highlight.
+const GLOW_SHEEN := 0.08
 
 
 ## Meshes that end up drawn as one: a "batch_unit" node and everything below
@@ -69,8 +73,10 @@ class Part:
 ## Batches every unmoving mesh below `root`. Returns how many draw calls (one
 ## per material slot) were saved, for tests and logging.
 static func batch(root: Node3D) -> int:
+	unlit_glow(root)
 	var units: Array[Unit] = []
 	_gather(root, null, units)
+	units = _split_regions(units)
 	var families := _families(units)
 	# Stalls and props are instanced many times over: identical units share
 	# one merged mesh.
@@ -82,13 +88,158 @@ static func batch(root: Node3D) -> int:
 	return saved
 
 
+## Splits each region into stretches that the renderer can light in full.
+## It lights each model with no more than `max_lights_per_object` lights, so
+## a model merged from a whole region (every stall, say) would lose some of
+## those it stands in. The region's models are taken in order along its
+## length, and each stretch takes as many as it can before more lights than
+## that reach it.
+static func _split_regions(units: Array[Unit]) -> Array[Unit]:
+	var split: Array[Unit] = []
+	for unit in units:
+		if not unit.root.is_in_group(REGION_GROUP) or unit.meshes.is_empty():
+			split.append(unit)
+			continue
+		var limit: int = ProjectSettings.get_setting(
+			"rendering/limits/opengl/max_lights_per_object", 8
+		)
+		var lights: Array[Light3D] = []
+		for node: Node in unit.root.get_tree().root.find_children("*", "Light3D", true, false):
+			if (node as Light3D).is_visible_in_tree() and not node is DirectionalLight3D:
+				lights.append(node as Light3D)
+		var whole := _box(unit.meshes[0])
+		for instance in unit.meshes:
+			whole = whole.merge(_box(instance))
+		var axis := whole.get_longest_axis_index()
+		var meshes := unit.meshes.duplicate()
+		meshes.sort_custom(
+			func(a: MeshInstance3D, b: MeshInstance3D) -> bool:
+				return _box(a).get_center()[axis] < _box(b).get_center()[axis]
+		)
+		var stretch: Unit = null
+		var box := AABB()
+		for instance: MeshInstance3D in meshes:
+			var grown := box.merge(_box(instance)) if stretch != null else _box(instance)
+			if stretch == null or _lights_reaching(grown, lights) > limit:
+				stretch = Unit.new()
+				stretch.root = unit.root
+				split.append(stretch)
+				grown = _box(instance)
+			stretch.meshes.append(instance)
+			box = grown
+	return split
+
+
+## A model's bounds in the world.
+static func _box(instance: MeshInstance3D) -> AABB:
+	return instance.global_transform * instance.get_aabb()
+
+
+static func _lights_reaching(box: AABB, lights: Array[Light3D]) -> int:
+	var count := 0
+	for light in lights:
+		var reach := 0.0
+		if light is OmniLight3D:
+			reach = (light as OmniLight3D).omni_range
+		elif light is SpotLight3D:
+			reach = (light as SpotLight3D).spot_range
+		else:
+			continue
+		var nearest := light.global_position.clamp(box.position, box.end)
+		if nearest.distance_to(light.global_position) < reach:
+			count += 1
+	return count
+
+
+## Draws the materials below `root` that only glow unlit, in the colour
+## their glow gives: neon tubes, light panels, screens. They are black, so a
+## light hardly changes how one looks, yet on HIGH every shadow-casting light
+## that reaches one draws it again. (All that is lost is a faint highlight.)
+## The models' own materials are swapped, so every copy of a model gets the
+## unlit one, interactive or not.
+static func unlit_glow(root: Node) -> void:
+	var unlit: Dictionary[Material, Material] = {}
+	# One unlit material for each glow, whichever model it comes from, so
+	# that they can still be merged.
+	var by_glow: Dictionary[String, Material] = {}
+	for node: Node in root.find_children("*", "MeshInstance3D", true, false):
+		var mesh := (node as MeshInstance3D).mesh as ArrayMesh
+		if mesh == null:
+			continue
+		for surface in mesh.get_surface_count():
+			var material := mesh.surface_get_material(surface)
+			if material == null:
+				continue
+			if not unlit.has(material):
+				unlit[material] = _unlit(material)
+				if unlit[material] != material:
+					var key := _glow_key(unlit[material] as BaseMaterial3D)
+					unlit[material] = by_glow.get_or_add(key, unlit[material])
+			if unlit[material] != material:
+				mesh.surface_set_material(surface, unlit[material])
+
+
+## What tells unlit glow materials apart: their colour, and the settings an
+## unlit copy keeps that change how it is drawn. Two with the same key look
+## the same and can be one material.
+static func _glow_key(material: BaseMaterial3D) -> String:
+	return (
+		"%s|%d|%d|%d|%d|%s|%s|%d"
+		% [
+			material.albedo_color,
+			material.cull_mode,
+			material.depth_draw_mode,
+			material.render_priority,
+			material.billboard_mode,
+			material.no_depth_test,
+			material.vertex_color_use_as_albedo,
+			material.depth_test,
+		]
+	)
+
+
+## An unlit copy of a material that only glows, or the material itself.
+static func _unlit(material: Material) -> Material:
+	var glowing := material as StandardMaterial3D
+	if (
+		glowing == null
+		or glowing.shading_mode != BaseMaterial3D.SHADING_MODE_PER_PIXEL
+		or not glowing.emission_enabled
+		or maxf(maxf(glowing.albedo_color.r, glowing.albedo_color.g), glowing.albedo_color.b) > 0.01
+		or glowing.albedo_texture != null
+		or glowing.emission_texture != null
+		or glowing.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
+		or glowing.normal_enabled
+		or glowing.next_pass != null
+	):
+		return material
+	var copy := glowing.duplicate() as StandardMaterial3D
+	copy.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	# The colours are sRGB and the glow is worked out in linear light. The
+	# lights used to add a faint whitish sheen to the tubes as well, which
+	# made them look hot: GLOW_SHEEN puts back about as much as they gave.
+	var glow := glowing.emission.srgb_to_linear()
+	var energy := glowing.emission_energy_multiplier
+	copy.albedo_color = (
+		Color(
+			glow.r * energy + GLOW_SHEEN, glow.g * energy + GLOW_SHEEN, glow.b * energy + GLOW_SHEEN
+		)
+		. linear_to_srgb()
+	)
+	copy.albedo_color.a = glowing.albedo_color.a
+	return copy
+
+
 static func _gather(node: Node, unit: Unit, units: Array[Unit]) -> void:
 	if _interactive(node):
 		return
-	if node is Node3D and node.is_in_group(UNIT_GROUP):
-		unit = Unit.new()
-		unit.root = node as Node3D
-		units.append(unit)
+	# A unit inside a region is part of the region's.
+	var region := unit != null and unit.root.is_in_group(REGION_GROUP)
+	if node is Node3D and (node.is_in_group(REGION_GROUP) or node.is_in_group(UNIT_GROUP)):
+		if not region:
+			unit = Unit.new()
+			unit.root = node as Node3D
+			units.append(unit)
 	if node is MeshInstance3D and _plain(node as MeshInstance3D):
 		if unit == null:
 			var alone := Unit.new()
@@ -175,13 +326,17 @@ static func _families(units: Array[Unit]) -> Dictionary[Material, Family]:
 
 ## What a material has in common with the rest of its family: everything but
 ## its colour. A material that cannot share (a shader, anything see-through,
-## one that already reads vertex colours) gets a signature of its own.
+## one that already reads vertex colours, an unlit one) gets a signature of
+## its own.
 static func _signature(material: Material) -> String:
 	var base := material as BaseMaterial3D
+	# (Nor an unlit one: its colour may be brighter than white, which a
+	# vertex cannot carry.)
 	if (
 		base == null
 		or base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
 		or base.vertex_color_use_as_albedo
+		or base.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED
 	):
 		return "only:%d" % material.get_instance_id()
 	var parts := PackedStringArray([base.get_class()])
@@ -282,7 +437,8 @@ static func _batch_unit(
 		var batch_instance := MeshInstance3D.new()
 		batch_instance.name = "StaticBatch"
 		batch_instance.mesh = merged[signature]
-		unit.root.add_child(batch_instance)
+		# (A region split in stretches has StaticBatch2 and so on as well.)
+		unit.root.add_child(batch_instance, true)
 		for instance in used:
 			instance.visible = false
 	return parts.size() - groups.size()

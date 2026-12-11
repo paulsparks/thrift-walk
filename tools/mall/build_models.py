@@ -1323,7 +1323,13 @@ def build_casino_shell() -> list[Part]:
         with walls.at(0.0, 0.14, 0.06):
             text(walls, "CASINO", 0.9, 0.06, "neon_coral")
         with walls.at(0.0, -0.5, 0.06):
-            text(walls, "S L O T S     R O U L E T T E", 0.2, 0.04, "neon_teal")
+            text(
+                walls,
+                "S L O T S    R O U L E T T E    C A R D S",
+                0.2,
+                0.04,
+                "neon_teal",
+            )
         for sx in (-1, 1):
             with walls.at(sx * 2.6, 0.12, 0.06):
                 walls.extrude(diamond(0.34), 0.04, "cream")
@@ -1447,6 +1453,38 @@ def _felt_text(part: Part, x: float, z: float, body: str, size: float, y: float)
         text(part, body, size, 0.002, "cream", flat=True)
 
 
+def _hanging_board(part: Part, center: Vec, size: Vec) -> None:
+    """A board hung from the casino's ceiling over a table, with a strip of
+    neon along the top and bottom of each face. The game writes on it."""
+    sx, sy, sz = center
+    bw, bh, bt = size
+    part.box(
+        (sx - bw / 2, sy - bh / 2, sz - bt / 2),
+        (sx + bw / 2, sy + bh / 2, sz + bt / 2),
+        "charcoal",
+    )
+    for z in (sz - bt / 2 - 0.01, sz + bt / 2):
+        part.box(
+            (sx - bw / 2, sy + bh / 2 - 0.04, z),
+            (sx + bw / 2, sy + bh / 2, z + 0.01),
+            "neon_teal",
+        )
+        part.box(
+            (sx - bw / 2, sy - bh / 2, z),
+            (sx + bw / 2, sy - bh / 2 + 0.04, z + 0.01),
+            "neon_coral",
+        )
+    for x in (sx - bw / 2 + 0.2, sx + bw / 2 - 0.2):
+        part.cylinder(
+            (x, sy + bh / 2, sz),
+            0.015,
+            L.CASINO_CEILING - sy - bh / 2,
+            "charcoal",
+            6,
+            caps="",
+        )
+
+
 def build_roulette_table() -> list[Part]:
     """The roulette table: legs, the cloth with the betting layout painted on
     it, the bowl the wheel turns in, and the board hanging over it. The wheel
@@ -1508,30 +1546,12 @@ def build_roulette_table() -> list[Part]:
         (wx, top, wz), L.ROULETTE_WHEEL_RADIUS, 0.72, 0.03, "charcoal_soft", 32
     )
 
-    # The board that says how the round stands, hung from the ceiling.
-    sx, sy, sz = L.ROULETTE_SIGN
-    bw, bh, bt = L.ROULETTE_SIGN_SIZE
-    part.box(
-        (sx - bw / 2, sy - bh / 2, sz - bt / 2),
-        (sx + bw / 2, sy + bh / 2, sz + bt / 2),
-        "charcoal",
-    )
-    for z in (sz - bt / 2 - 0.01, sz + bt / 2):
-        part.box(
-            (sx - bw / 2, sy + bh / 2 - 0.04, z),
-            (sx + bw / 2, sy + bh / 2, z + 0.01),
-            "neon_teal",
-        )
-        part.box(
-            (sx - bw / 2, sy - bh / 2, z),
-            (sx + bw / 2, sy - bh / 2 + 0.04, z + 0.01),
-            "neon_coral",
-        )
-    for x in (sx - bw / 2 + 0.2, sx + bw / 2 - 0.2):
-        part.cylinder(
-            (x, sy + bh / 2, sz), 0.015, L.CASINO_CEILING - sy - bh / 2, "charcoal", 6, caps=""
-        )
-    return [part]
+    # The board that says how the round stands. A mesh of its own: it hangs
+    # under the room's shadow light, and the game stops it casting a shadow
+    # across the cloth (roulette_table.gd).
+    board = Part("RouletteBoard")
+    _hanging_board(board, L.ROULETTE_SIGN, L.ROULETTE_SIGN_SIZE)
+    return [part, board]
 
 
 def build_roulette_rail() -> list[Part]:
@@ -1551,33 +1571,62 @@ def build_roulette_rail() -> list[Part]:
 def build_roulette_wheel() -> list[Part]:
     """The part of the wheel that turns. Origin on its axis at the height of
     the cloth. Pocket i of layout.ROULETTE_POCKETS is centered TAU * i / 37
-    round from +X towards +Z, which is clockwise seen from above."""
+    round from +X towards +Z, which is clockwise seen from above.
+
+    Each pocket is red, black or green (the layout's coral, charcoal and
+    teal) from the cone out to the rim. The ball lies in the inner part,
+    between the fins; the outer part carries the pocket's number, its top
+    towards the rim as on a real wheel."""
     radius = L.ROULETTE_WHEEL_RADIUS
     part = Part("RouletteWheel")
     part.cylinder((0, 0.0, 0), radius, 0.035, "charcoal", 37, caps="t")
     count = len(L.ROULETTE_POCKETS)
     inner, outer, y = 0.36, radius - 0.03, 0.037
+    # Where the pockets end and the ring of numbers begins: clear of the ball.
+    band = L.ROULETTE_BALL_RADIUS + 0.035
+    line, ink = y + 0.002, y + 0.003
     step = math.tau / count
+
+    def arc(r: float, a: float, height: float) -> Vec:
+        return (r * math.cos(a), height, r * math.sin(a))
+
     for index, number in enumerate(L.ROULETTE_POCKETS):
         a0, a1 = (index - 0.5) * step, (index + 0.5) * step
         if number == 0:
             mat = "teal"
         else:
-            mat = "coral" if number in L.ROULETTE_REDS else "charcoal_soft"
-        # Clockwise from above, so this order faces up.
+            mat = "coral" if number in L.ROULETTE_REDS else "charcoal"
+        # Anticlockwise from above, so the face looks up.
         part.poly(
             [
-                (inner * math.cos(a0), y, inner * math.sin(a0)),
-                (outer * math.cos(a0), y, outer * math.sin(a0)),
-                (outer * math.cos(a1), y, outer * math.sin(a1)),
-                (inner * math.cos(a1), y, inner * math.sin(a1)),
+                arc(inner, a0, y),
+                arc(inner, a1, y),
+                arc(outer, a1, y),
+                arc(outer, a0, y),
             ],
             mat,
         )
-        # A fin between this pocket and the next.
         with part.at(yaw=-math.degrees(a1)):
-            part.box((inner, y, -0.004), (outer, y + 0.022, 0.004), "cream", "-y")
-    part.ring((0, 0.035, 0), outer, radius, 0.03, "cream", 37)
+            # A fin between this pocket and the next, and a painted line
+            # between their numbers: a fin there would hide them from the side.
+            part.box((inner, y, -0.004), (band, y + 0.022, 0.004), "cream", "-y")
+            part.box((band, y, -0.003), (outer, line, 0.003), "cream", "-y")
+        # The line between the pocket and its number.
+        part.poly(
+            [
+                arc(band - 0.004, a0, line),
+                arc(band - 0.004, a1, line),
+                arc(band + 0.004, a1, line),
+                arc(band + 0.004, a0, line),
+            ],
+            "cream",
+        )
+        middle = index * step
+        at = arc((band + outer) / 2 + 0.002, middle, ink)
+        with part.at(*at, yaw=-math.degrees(middle) - 90.0, pitch=-90.0):
+            text(part, str(number), 0.058, 0.002, "cream", flat=True)
+    # A low lip round the rim: a high one hides the numbers nearest a player.
+    part.ring((0, 0.035, 0), outer, radius, 0.012, "cream", 37)
     part.cylinder((0, 0.035, 0), inner, 0.07, "blue", 24, top_radius=0.12, caps="")
     part.cylinder((0, 0.105, 0), 0.12, 0.05, "cream", 12)
     part.cylinder((0, 0.155, 0), 0.035, 0.09, "teal", 8)
@@ -1586,6 +1635,221 @@ def build_roulette_wheel() -> list[Part]:
         with part.at(0, 0.2, 0, yaw=90.0 * i):
             part.box((0.02, -0.012, -0.012), (0.2, 0.012, 0.012), "cream")
             part.sphere((0.21, 0.0, 0.0), 0.028, "teal", 8, 6)
+    return [part]
+
+
+def card_table_outline(inset: float = 0.0, segments: int = 20) -> list[UV]:
+    """The edge of a card table's top as (x, z), `inset` in from it all
+    round: anticlockwise seen from above, from the corner on the dealer's
+    right round the players' curve, then along the dealer's straight edge."""
+    radius = L.CARD_TABLE_RADIUS - inset
+    back = L.CARD_TABLE_BACK - inset
+    curve = [
+        (
+            -radius * math.cos(math.pi * i / segments),
+            radius * math.sin(math.pi * i / segments),
+        )
+        for i in range(segments + 1)
+    ]
+    return curve + [(radius, -back), (-radius, -back)]
+
+
+def _slab(
+    part: Part, outline: list[UV], y0: float, y1: float, mat: str, top: str | None
+) -> None:
+    """A flat piece with `outline` as its edge, from y0 up to y1: its sides
+    and underside in `mat`, and its top in `top` if it has one to show."""
+    count = len(outline)
+    for i in range(count):
+        (ax, az), (bx, bz) = outline[i], outline[(i + 1) % count]
+        part.poly([(ax, y0, az), (bx, y0, bz), (bx, y1, bz), (ax, y1, az)], mat)
+    part.poly([(x, y0, z) for x, z in reversed(outline)], mat)
+    if top:
+        part.poly([(x, y1, z) for x, z in outline], top)
+
+
+def _card_table(name: str, model: str, board: bool = True) -> Part:
+    """What the card tables share: the pedestal, the half-round top with
+    its cloth, the dealer's chip tray and shoe, and the board hanging over
+    it if it has one. See layout.py for which way round a table is."""
+    radius, back, top = L.CARD_TABLE_RADIUS, L.CARD_TABLE_BACK, L.CARD_TABLE_TOP
+    part = Part(name)
+    part.cylinder((0, 0.0, 0.3), 0.55, 0.08, "charcoal", 16)
+    part.cylinder((0, 0.08, 0.3), 0.28, 0.52, "charcoal", 12, caps="")
+    part.cylinder((0, 0.3, 0.3), 0.3, 0.06, "coral", 12)
+    _slab(part, card_table_outline(0.12), 0.6, top - 0.08, "blue_dark", None)
+    _slab(part, card_table_outline(0.1), 0.68, 0.72, "teal", "teal")
+    _slab(part, card_table_outline(), top - 0.08, top, "charcoal", "felt")
+    # Boxes that follow the half-round well enough to walk up to.
+    for half, z0, z1 in ((radius, -back, 0.5), (1.15, 0.5, 0.85), (0.8, 0.85, 1.2)):
+        col_box(model, (-half, 0.0, z0), (half, top + 0.07, z1))
+
+    # The dealer's side: a tray of chips and the shoe the cards come from.
+    z0 = -back + 0.02
+    part.box((-0.34, top, z0), (0.34, top + 0.025, z0 + 0.13), "cream_shade", "-y")
+    for i, mat in enumerate(("coral", "teal", "cream", "blue", "coral", "teal")):
+        part.cylinder(
+            (-0.275 + i * 0.11, top + 0.025, z0 + 0.065),
+            0.04,
+            0.02 + 0.012 * (i % 3),
+            mat,
+            10,
+        )
+    part.box((0.88, top, z0), (1.08, top + 0.1, z0 + 0.3), "charcoal", "-y")
+    part.box(
+        (0.9, top + 0.02, z0 + 0.3), (1.06, top + 0.075, z0 + 0.305), "cream", "-z"
+    )
+
+    if board:
+        _hanging_board(part, L.CARD_SIGN, L.CARD_SIGN_SIZE)
+    return part
+
+
+def build_baccarat_table() -> list[Part]:
+    """The baccarat table: the three bets painted on its cloth, where the
+    chips stand. The cards lie between them and the dealer."""
+    part = _card_table("BaccaratTable", "baccarat_table")
+    top = L.CARD_TABLE_TOP
+    paint, ink = top + 0.002, top + 0.004
+    colors = {"player": "blue", "banker": "coral", "tie": "teal"}
+    for name, cx, cz, sx, sz in L.BACCARAT_SPOTS:
+        part.box(
+            (cx - sx / 2, top, cz - sz / 2),
+            (cx + sx / 2, paint, cz + sz / 2),
+            colors[name],
+            "-y",
+        )
+        _felt_text(part, cx, cz - L.BACCARAT_CHIPS, name.upper(), 0.095, ink)
+    return [part]
+
+
+def build_blackjack_table() -> list[Part]:
+    """The blackjack table: what it pays written across the cloth, and three
+    rings round the curve where bets stand. The dealer's cards lie beyond the
+    writing and the player's on the near side of it."""
+    part = _card_table("BlackjackTable", "blackjack_table")
+    top = L.CARD_TABLE_TOP
+    ink = top + 0.004
+    _felt_text(part, 0.0, 0.31, "BLACKJACK PAYS 3 TO 2", 0.1, ink)
+    _felt_text(part, 0.0, 0.44, "DEALER STANDS ON 17", 0.06, ink)
+    # (The game lays the buttons for a player's moves either side of these.)
+    for degrees in (54, 90, 126):
+        angle = math.radians(degrees)
+        part.ring(
+            (1.02 * math.cos(angle), top, 1.02 * math.sin(angle)),
+            0.075,
+            0.09,
+            0.003,
+            "cream",
+            14,
+        )
+    return [part]
+
+
+def build_poker_table() -> list[Part]:
+    """The poker table: a ring for each player's chips round the curve, a
+    ring in the middle for the pot, and a placard with the game's name,
+    which the scene writes on. The game lays the cards and stands the chips."""
+    part = _card_table("PokerTable", "poker_table", board=False)
+    top = L.CARD_TABLE_TOP
+    (px, pz), (pw, ph, pt) = L.POKER_PLACARD, L.POKER_PLACARD_SIZE
+    foot = top + 0.02
+    part.box(
+        (px - pw / 2, top, pz - 0.06), (px + pw / 2, foot, pz + 0.06), "charcoal", "-y"
+    )
+    part.box(
+        (px - pw / 2, foot, pz - pt / 2),
+        (px + pw / 2, foot + ph, pz + pt / 2),
+        "charcoal",
+        "-y",
+    )
+    face = pz + pt / 2
+    part.box(
+        (px - pw / 2, foot + ph - 0.025, face),
+        (px + pw / 2, foot + ph, face + 0.008),
+        "neon_teal",
+        "-z",
+    )
+    part.box(
+        (px - pw / 2, foot, face),
+        (px + pw / 2, foot + 0.025, face + 0.008),
+        "neon_coral",
+        "-z",
+    )
+    for degrees in L.POKER_SEATS:
+        angle = math.radians(degrees)
+        part.ring(
+            (
+                L.POKER_SEAT_RADIUS * math.cos(angle),
+                top,
+                L.POKER_SEAT_RADIUS * math.sin(angle),
+            ),
+            0.075,
+            0.09,
+            0.003,
+            "cream",
+            14,
+        )
+    potx, potz = L.POKER_POT
+    part.ring((potx, top, potz), 0.15, 0.162, 0.003, "cream", 20)
+    return [part]
+
+
+def build_card_table_rail() -> list[Part]:
+    """The padded rail round a card table's curve: the part that lights up
+    when a player looks at the table. One material, one draw call."""
+    top, rail = L.CARD_TABLE_TOP, L.CARD_TABLE_RAIL
+    y0, y1 = top, top + 0.07
+    part = Part("CardTableRail")
+    # The curve only: the last two points of an outline are the dealer's edge.
+    outer, inner = card_table_outline()[:-2], card_table_outline(rail)[:-2]
+    for i in range(len(outer) - 1):
+        (ax, az), (bx, bz) = outer[i], outer[i + 1]
+        (cx, cz), (dx, dz) = inner[i], inner[i + 1]
+        part.poly([(ax, y0, az), (bx, y0, bz), (bx, y1, bz), (ax, y1, az)], "blue")
+        part.poly([(dx, y0, dz), (cx, y0, cz), (cx, y1, cz), (dx, y1, dz)], "blue")
+        part.poly([(ax, y1, az), (bx, y1, bz), (dx, y1, dz), (cx, y1, cz)], "blue")
+    # Straight on to the dealer's corners.
+    radius, back = L.CARD_TABLE_RADIUS, L.CARD_TABLE_BACK
+    part.box((-radius, y0, -back), (-radius + rail, y1, 0.0), "blue", "-y +z")
+    part.box((radius - rail, y0, -back), (radius, y1, 0.0), "blue", "-y +z")
+    return [part]
+
+
+def build_chip() -> list[Part]:
+    """One betting chip lying flat, its underside on y = 0: what the game
+    piles up on the tables, a chip for each token (chip_stacks.gd). The cream
+    body is given the color of whoever's bet it is; the dark stripes round
+    its edge and the ring on its face stay as they are, and with the bevel
+    they are what lets the chips in a pile be told apart and counted."""
+    radius, height = L.CHIP_RADIUS, L.CHIP_HEIGHT
+    bevel = 0.0022
+    inlay, face = 0.74 * radius, 0.64 * radius
+    segments = 18
+    part = Part("Chip")
+
+    def at(r: float, turn: int, y: float) -> Vec:
+        angle = math.tau * turn / segments
+        return (r * math.cos(angle), y, -r * math.sin(angle))
+
+    def band(
+        r0: float, y0: float, r1: float, y1: float, i: int, mat: str, smooth=False
+    ):
+        part.poly(
+            [at(r0, i, y0), at(r0, i + 1, y0), at(r1, i + 1, y1), at(r1, i, y1)],
+            mat,
+            smooth,
+        )
+
+    for i in range(segments):
+        # Six stripes round the edge, each a third as wide as the gap after it.
+        mat = "charcoal" if i % 3 == 0 else "cream"
+        band(radius - bevel, 0.0, radius, bevel, i, mat)
+        band(radius, bevel, radius, height - bevel, i, mat, True)
+        band(radius, height - bevel, radius - bevel, height, i, mat)
+        band(radius - bevel, height, inlay, height, i, mat)
+        band(inlay, height, face, height, i, "charcoal")
+    part.poly([at(face, i, height) for i in range(segments)], "cream")
     return [part]
 
 
@@ -1606,6 +1870,11 @@ MODELS = {
     "roulette_table": build_roulette_table,
     "roulette_rail": build_roulette_rail,
     "roulette_wheel": build_roulette_wheel,
+    "baccarat_table": build_baccarat_table,
+    "blackjack_table": build_blackjack_table,
+    "poker_table": build_poker_table,
+    "card_table_rail": build_card_table_rail,
+    "chip": build_chip,
 }
 
 

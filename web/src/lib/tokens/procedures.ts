@@ -8,8 +8,10 @@ import { randomUUID } from "node:crypto";
 
 // Tokens are play money. A player is given DAILY_GRANT of them the first time
 // they join the game each day, and can win or lose them in the casino. They
-// cannot be bought, sold, cashed out or passed to another player: the only
-// ways a balance changes are the functions in this file.
+// cannot be bought, sold or cashed out, and one player cannot hand them to
+// another (though at the casino's poker table what one player wins the
+// others lost): the only ways a balance changes are the functions in this
+// file.
 //
 // Each player has a balance (what they can spend) and a lifetime total (what
 // they have been given or have won, which spending never lowers). Every change

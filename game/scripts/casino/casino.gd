@@ -1,5 +1,8 @@
 extends Node
 ## The casino: slot machines and one shared roulette table, played for tokens.
+## The card tables are in baccarat_game.gd, blackjack_game.gd and
+## poker_game.gd; they take and pay tokens through the functions here, by
+## the same rules.
 ##
 ## Everything that matters happens on the game server. A client only asks to
 ## spin or to bet (`spin`, `bet`); the server checks the request, takes the
@@ -38,6 +41,8 @@ signal roulette_answered(reply: Dictionary)
 ## {"number", "staked", "payout"}, or {"cancelled": true, "staked"}.
 signal roulette_settled(outcome: Dictionary)
 
+## How a bet taken off a table went (`give_back`).
+enum Back { BACK, KEPT, COMING }
 ## How the roulette table's round stands.
 enum Phase {
 	## Waiting for the first bet. No clock is running.
@@ -57,6 +62,10 @@ const BURST := 12
 const REFILL_SECONDS := 0.4
 const TOO_FAST := "Slow down a little."
 const NOT_OPEN := "The casino is just opening. Try again in a moment."
+const BETS_STAY := "No more bets this round: what is on the table stays there."
+const NOTHING_THERE := "You have nothing on that bet to take back."
+const NOT_BACK := "Those chips could not be taken back just now: they stay on the bet."
+const NOT_BACK_AFTER_ALL := "The bank would not give back the %d you took off %s after all: that bet stays in the round."
 const UNCONFIRMED := (
 	"The bank did not answer, so that bet does not count. "
 	+ "Any tokens taken for it will be returned."
@@ -105,6 +114,8 @@ var table := PackedInt32Array()
 var mine := PackedInt32Array()
 
 # Server only from here on.
+# Server: how many unconfirmed bets are still to be called off, by round.
+var _voiding: Dictionary[String, int] = {}
 var _serving := false
 # Whether left-over bets have been refunded, so new ones may be taken.
 var _open := false
@@ -122,6 +133,8 @@ var _bets: Dictionary = {}
 # Bets whose tokens are being taken: user id -> {spot -> tokens}, and how many.
 var _reserved: Dictionary = {}
 var _pending := 0
+# What can be taken back: each player's bets in the order they were placed.
+var _slips := BetSlips.new()
 
 
 func _ready() -> void:
@@ -153,6 +166,13 @@ func spin(machine: int, bet: int) -> void:
 func bet(spot: int, amount: int) -> void:
 	if multiplayer.has_multiplayer_peer() and not multiplayer.is_server():
 		_roulette_bet.rpc_id(1, spot, amount)
+
+
+## Asks the server to take this player's latest chips on a roulette spot off
+## the table again. The answer arrives as `roulette_answered`.
+func take_back(spot: int) -> void:
+	if multiplayer.has_multiplayer_peer() and not multiplayer.is_server():
+		_roulette_take.rpc_id(1, spot)
 
 
 ## Client: milliseconds until the current roulette phase ends, 0 if no clock
@@ -223,7 +243,8 @@ func _roulette_chips(spot: int, total: int) -> void:
 @rpc("authority", "reliable")
 func _roulette_reply(reply: Dictionary) -> void:
 	var spot := reply.get("spot", -1) as int
-	if (reply.get("ok", false) as bool) and spot >= 0 and spot < Roulette.SPOTS:
+	# (A take-back that went wrong is not ok, and still says what is left.)
+	if reply.has("mine") and spot >= 0 and spot < Roulette.SPOTS:
 		mine[spot] = reply.get("mine", 0) as int
 		roulette_changed.emit()
 	roulette_answered.emit(reply)
@@ -241,23 +262,23 @@ func _roulette_outcome(outcome: Dictionary) -> void:
 static func outcome_text(outcome: Dictionary) -> String:
 	var staked := outcome.get("staked", 0) as int
 	if outcome.get("cancelled", false) as bool:
-		return "Roulette: the round was called off. Your %s returned." % _tokens_were(staked)
+		return "Roulette: the round was called off. Your %s returned." % tokens_were(staked)
 	var result := Roulette.describe(outcome.get("number", 0) as int)
 	var payout := outcome.get("payout", 0) as int
 	if payout <= 0:
-		return "Roulette: %s. Your %s lost." % [result, _tokens(staked)]
+		return "Roulette: %s. Your %s lost." % [result, tokens(staked)]
 	return (
 		"Roulette: %s. You bet %s and get %s back."
-		% [result, _tokens(staked), TokenHud.amount_text(payout)]
+		% [result, tokens(staked), TokenHud.amount_text(payout)]
 	)
 
 
-static func _tokens(amount: int) -> String:
+static func tokens(amount: int) -> String:
 	return "%s token%s" % [TokenHud.amount_text(amount), "" if amount == 1 else "s"]
 
 
-static func _tokens_were(amount: int) -> String:
-	return "%s %s" % [_tokens(amount), "was" if amount == 1 else "were"]
+static func tokens_were(amount: int) -> String:
+	return "%s %s" % [tokens(amount), "was" if amount == 1 else "were"]
 
 
 ## A full table's worth of whole numbers from something a message carried.
@@ -301,8 +322,15 @@ func _process(_delta: float) -> void:
 		_run_roulette(Time.get_ticks_msec())
 
 
-## Takes one request from this player's allowance; false if none is left.
-func _allowed(id: int, now: int = Time.get_ticks_msec()) -> bool:
+## Server only. Whether left-over bets have been refunded, so that new ones
+## may be taken.
+func is_open() -> bool:
+	return _open
+
+
+## Server only. Takes one request from this player's allowance; false if none
+## is left.
+func allowed(id: int, now: int = Time.get_ticks_msec()) -> bool:
 	var state: Dictionary = _allowance.get(id, {"tokens": float(BURST), "at": now})
 	var tokens := minf(
 		BURST, (state.tokens as float) + (now - (state.at as int)) / 1000.0 / REFILL_SECONDS
@@ -318,9 +346,9 @@ static func whole(value: Variant, fallback: int = -1) -> int:
 	return value as int if typeof(value) == TYPE_INT else fallback
 
 
-## Whether the player on connection `id` stands within `reach` of `target`,
-## measured along the floor.
-func _near(id: int, target: Node3D, reach: float) -> bool:
+## Server only. Whether the player on connection `id` stands within `reach`
+## of `target`, measured along the floor.
+func near(id: int, target: Node3D, reach: float) -> bool:
 	var world := Server.current_world()
 	if world == null or target == null:
 		return false
@@ -344,36 +372,92 @@ func _roulette_table() -> Node3D:
 	return get_tree().get_first_node_in_group("roulette_table") as Node3D
 
 
-func _refusal(message: String) -> Dictionary:
+func refusal(message: String) -> Dictionary:
 	return {"ok": false, "message": message}
 
 
-## Why a bet's tokens were not taken, for the player.
-func _debit_refusal(result: Dictionary) -> Dictionary:
+## Server only. Why a bet's tokens were not taken, for the player.
+func debit_refusal(result: Dictionary) -> Dictionary:
 	if str(result.code) == "INSUFFICIENT_TOKENS":
-		return _refusal("You do not have enough tokens for that bet.")
+		return refusal("You do not have enough tokens for that bet.")
 	if Api.is_outage(result.status as int):
-		return _refusal(UNCONFIRMED)
+		return refusal(UNCONFIRMED)
 	if (result.status as int) == 401:
-		return _refusal("Your session has ended. Sign in again to play.")
-	return _refusal("That bet could not be taken. Try again.")
+		return refusal("Your session has ended. Sign in again to play.")
+	return refusal("That bet could not be taken. Try again.")
 
 
-## A bet whose tokens may or may not have been taken (the backend never
-## answered) is called off once that is safe: if they were taken, they go back.
-func _void_later(user_id: String, bet_id: String) -> void:
-	await get_tree().create_timer(void_ms / 1000.0).timeout
+## Server only. A bet whose tokens may or may not have been taken (the backend
+## never answered) is called off once that is safe: if they were taken, they
+## go back.
+##
+## `round_id` is the round the bet was to be on. Settling a round settles
+## every bet open on it, so `pay` and `close` wait for this first: a bet that
+## was refused must come back, not be swept up as lost.
+## `wait_ms`: how long to wait before asking; `void_ms` if it is negative.
+## Once the backend has answered, `done` is called with whether it still
+## holds the bet (it refused for good: true) or gave the tokens back (false),
+## before paying or settling the round goes on.
+func void_later(
+	user_id: String,
+	bet_id: String,
+	round_id: String = "",
+	wait_ms: int = -1,
+	done: Callable = Callable()
+) -> void:
+	_voiding[round_id] = (_voiding.get(round_id, 0) as int) + 1
+	await get_tree().create_timer((void_ms if wait_ms < 0 else wait_ms) / 1000.0).timeout
 	while true:
 		var result: Dictionary = await bank.call(&"void_bet", user_id, bet_id)
-		if (result.ok as bool) or not Api.is_outage(result.status as int):
-			return
+		if result.ok as bool:
+			if done.is_valid():
+				done.call(false)
+			break
+		if not Api.is_outage(result.status as int):
+			push_error("Casino: the bet %s was not called off: %s" % [bet_id, str(result)])
+			if done.is_valid():
+				done.call(true)
+			break
 		await get_tree().create_timer(retry_ms / 1000.0).timeout
+	_voiding[round_id] -= 1
+	if _voiding[round_id] <= 0:
+		_voiding.erase(round_id)
 
 
-## Pays a win, asking again for as long as the backend cannot be reached.
+## Waits until no bet on a round is still to be called off.
+func voids_done(round_id: String) -> void:
+	while _voiding.has(round_id):
+		await get_tree().create_timer(0.05).timeout
+
+
+## Server only. Calls off a bet on `round_id` that a player took off a table,
+## giving its tokens back. Returns BACK when they are back (or were already:
+## if the backend has no such bet open, the round was called off and
+## refunded meanwhile), and KEPT when the backend refused, so still holds
+## the bet. When it cannot be reached, it is asked again in the background
+## (COMING): the table plays on, and paying or settling the round waits for
+## it (`void_later`), so the bet is never swept up as lost. `done` is called
+## with the answer it gets then (see `void_later`), before the round is
+## settled.
+func give_back(
+	user_id: String, bet_id: String, round_id: String, done: Callable = Callable()
+) -> Back:
+	var result: Dictionary = await bank.call(&"void_bet", user_id, bet_id)
+	if result.ok as bool:
+		return Back.BACK
+	if not Api.is_outage(result.status as int):
+		push_error("Casino: the bet %s was not given back: %s" % [bet_id, str(result)])
+		return Back.KEPT
+	void_later(user_id, bet_id, round_id, retry_ms, done)
+	return Back.COMING
+
+
+## Server only. Pays a win, asking again for as long as the backend cannot be
+## reached.
 ## Returns whether it was paid. (If the game server stops before it gets
 ## through, the bet is still open and is refunded at the next start.)
-func _pay(user_id: String, amount: int, stake: int, round_id: String) -> bool:
+func pay(user_id: String, amount: int, stake: int, round_id: String) -> bool:
+	await voids_done(round_id)
 	while true:
 		var result: Dictionary = await bank.call(
 			&"credit",
@@ -398,8 +482,10 @@ func _pay(user_id: String, amount: int, stake: int, round_id: String) -> bool:
 	return false
 
 
-## Settles what is left open on a round as lost, in the same patient way.
-func _close(round_id: String) -> void:
+## Server only. Settles what is left open on a round as lost, in the same
+## patient way.
+func close(round_id: String) -> void:
+	await voids_done(round_id)
 	while true:
 		var result: Dictionary = await bank.call(&"close_round", round_id)
 		if (result.ok as bool) or not Api.is_outage(result.status as int):
@@ -417,8 +503,8 @@ func _slot_spin(machine: Variant = null, stake: Variant = null) -> void:
 	if not Server.in_world(id):
 		return
 	var reply := {"ok": false, "machine": whole(machine), "message": TOO_FAST}
-	if _allowed(id):
-		if _near(id, _slot_machine(whole(machine)), SLOT_REACH):
+	if allowed(id):
+		if near(id, _slot_machine(whole(machine)), SLOT_REACH):
 			reply.merge(await play_slot(id, Server.user_of(id), whole(machine), whole(stake)), true)
 		else:
 			reply.message = "Walk up to a slot machine to play it."
@@ -434,15 +520,15 @@ func _slot_spin(machine: Variant = null, stake: Variant = null) -> void:
 ## are turning and the player is paid when they stop.
 func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary:
 	if not _open:
-		return _refusal(NOT_OPEN)
+		return refusal(NOT_OPEN)
 	if stake not in Slots.BETS:
-		return _refusal("Bet 1, 2, 5 or 10 tokens.")
+		return refusal("Bet 1, 2, 5 or 10 tokens.")
 	if _slot_machine(machine) == null:
-		return _refusal("There is no such machine.")
+		return refusal("There is no such machine.")
 	if _spinning_users.has(user_id):
-		return _refusal("Wait for your last spin to finish.")
+		return refusal("Wait for your last spin to finish.")
 	if _spinning_machines.has(machine):
-		return _refusal("Someone else is spinning this machine.")
+		return refusal("Someone else is spinning this machine.")
 	_spinning_users[user_id] = true
 	_spinning_machines[machine] = true
 	# The spin is its own round: one bet, settled when the reels stop.
@@ -452,8 +538,8 @@ func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary
 		_spinning_users.erase(user_id)
 		_spinning_machines.erase(machine)
 		if Api.is_outage(taken.status as int):
-			_void_later(user_id, spin_id)
-		return _debit_refusal(taken)
+			void_later(user_id, spin_id, spin_id)
+		return debit_refusal(taken)
 	var stops := Slots.spin()
 	var payout := Slots.payout(stops, stake)
 	for peer: int in Server.ready_peers():
@@ -470,24 +556,42 @@ func _settle_slot(user_id: String, machine: int, spin_id: String, stake: int, pa
 	_spinning_users.erase(user_id)
 	_spinning_machines.erase(machine)
 	if payout > 0:
-		await _pay(user_id, payout, stake, spin_id)
+		await pay(user_id, payout, stake, spin_id)
 	else:
-		await _close(spin_id)
+		await close(spin_id)
 
 
 # --- Server: roulette ----------------------------------------------------------------
 
 @rpc("any_peer", "reliable")
 func _roulette_bet(spot: Variant = null, amount: Variant = null) -> void:
+	_roulette_ask(
+		whole(spot),
+		func(id: int) -> Dictionary:
+			return await place_bet(id, Server.user_of(id), whole(spot), whole(amount))
+	)
+
+
+@rpc("any_peer", "reliable")
+func _roulette_take(spot: Variant = null) -> void:
+	_roulette_ask(
+		whole(spot),
+		func(id: int) -> Dictionary: return await take_back_bet(Server.user_of(id), whole(spot))
+	)
+
+
+## Answers a player's request about `spot` with what `request` returns, if
+## they may ask: they are in the mall, not asking too fast, and at the table.
+func _roulette_ask(spot: int, request: Callable) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
 	if not Server.in_world(id):
 		return
-	var reply := {"ok": false, "spot": whole(spot), "message": TOO_FAST}
-	if _allowed(id):
-		if _near(id, _roulette_table(), TABLE_REACH):
-			reply.merge(await place_bet(id, Server.user_of(id), whole(spot), whole(amount)), true)
+	var reply := {"ok": false, "spot": spot, "message": TOO_FAST}
+	if allowed(id):
+		if near(id, _roulette_table(), TABLE_REACH):
+			reply.merge(await request.call(id) as Dictionary, true)
 		else:
 			reply.message = "Walk up to the roulette table to bet."
 	if Server.in_world(id):
@@ -501,26 +605,25 @@ func _roulette_bet(spot: Variant = null, amount: Variant = null) -> void:
 ## refused, and otherwise {"ok": true, "mine": their tokens on that spot now}.
 func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	if not _open:
-		return _refusal(NOT_OPEN)
+		return refusal(NOT_OPEN)
 	if phase != Phase.OPEN and phase != Phase.BETTING:
-		return _refusal("No more bets this round. Wait for the next one.")
+		return refusal("No more bets this round. Wait for the next one.")
 	if spot < 0 or spot >= Roulette.SPOTS:
-		return _refusal("There is no such bet.")
+		return refusal("There is no such bet.")
 	if amount < Roulette.MIN_BET or amount > Roulette.MAX_BET:
-		return _refusal("Bets are %d to %d tokens." % [Roulette.MIN_BET, Roulette.MAX_BET])
+		return refusal("Bets are %d to %d tokens." % [Roulette.MIN_BET, Roulette.MAX_BET])
 	var placed: Dictionary = _bets.get(user_id, {})
 	var coming: Dictionary = _reserved.get(user_id, {})
 	var on_spot := (placed.get(spot, 0) as int) + (coming.get(spot, 0) as int)
 	if on_spot + amount > Roulette.MAX_BET:
-		return _refusal(
+		return refusal(
 			"At most %d tokens on one bet. You have %d there." % [Roulette.MAX_BET, on_spot]
 		)
 	if Roulette.staked(placed) + Roulette.staked(coming) + amount > Roulette.MAX_ROUND:
-		return _refusal("At most %d tokens on the table in one round." % Roulette.MAX_ROUND)
+		return refusal("At most %d tokens on the table in one round." % Roulette.MAX_ROUND)
 	# Held against the limits while the tokens are taken, so several bets sent
 	# at once cannot add up to more than is allowed.
-	coming[spot] = (coming.get(spot, 0) as int) + amount
-	_reserved[user_id] = coming
+	coming = _hold(user_id, spot, amount)
 	_pending += 1
 	var round_id := _round
 	var bet_id := "bet-" + Api.request_id()
@@ -529,24 +632,112 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	coming[spot] = (coming[spot] as int) - amount
 	if not (taken.ok as bool):
 		if Api.is_outage(taken.status as int):
-			_void_later(user_id, bet_id)
-		return _debit_refusal(taken)
+			void_later(user_id, bet_id, round_id)
+		return debit_refusal(taken)
 	if round_id != _round:
 		# The round was called off while the tokens were being taken.
-		_void_later(user_id, bet_id)
-		return _refusal("That round was called off. Your tokens are being returned.")
+		void_later(user_id, bet_id, round_id)
+		return refusal("That round was called off. Your tokens are being returned.")
 	# The wheel waits for bets on their way (see _run_roulette), so a bet
 	# whose tokens were taken is always in the round. The player's bets are
 	# looked up afresh: another of theirs may have landed in the meantime.
-	placed = _bets.get(user_id, {})
+	return {"ok": true, "mine": _lay(user_id, spot, bet_id, amount)}
+
+
+## Counts `amount` on `spot` against the player's limits while it is on its
+## way, and returns where it is counted, to take it off again from there.
+func _hold(user_id: String, spot: int, amount: int) -> Dictionary:
+	var coming: Dictionary = _reserved.get(user_id, {})
+	coming[spot] = (coming.get(spot, 0) as int) + amount
+	_reserved[user_id] = coming
+	return coming
+
+
+## Puts a bet whose tokens the backend holds on the table. Returns what the
+## player now has on that spot.
+func _lay(user_id: String, spot: int, bet_id: String, amount: int) -> int:
+	var placed: Dictionary = _bets.get(user_id, {})
 	placed[spot] = (placed.get(spot, 0) as int) + amount
 	_bets[user_id] = placed
+	_slips.add(user_id, spot, bet_id, amount)
 	table[spot] += amount
 	for peer: int in Server.ready_peers():
 		_roulette_chips.rpc_id(peer, spot, table[spot])
 	if phase == Phase.OPEN:
 		_enter(Phase.BETTING, bet_ms)
-	return {"ok": true, "mine": placed[spot]}
+	return placed[spot]
+
+
+## Server only. Takes the chips the player (account `user_id`) last put on
+## `spot` off the table and gives their tokens back, while bets are still
+## being taken. Returns {"ok": false, "message"} if that is refused, and
+## otherwise {"ok": true, "back": the tokens returned, "mine": what they have
+## on that spot now}.
+func take_back_bet(user_id: String, spot: int) -> Dictionary:
+	if not _open:
+		return refusal(NOT_OPEN)
+	if phase != Phase.OPEN and phase != Phase.BETTING:
+		return refusal(BETS_STAY)
+	var slip := _slips.take(user_id, spot)
+	if slip.is_empty():
+		return refusal(NOTHING_THERE)
+	var amount := slip[1] as int
+	var round_id := _round
+	var bets := _bets
+	var placed: Dictionary = _bets[user_id]
+	placed[spot] = (placed[spot] as int) - amount
+	if (placed[spot] as int) <= 0:
+		placed.erase(spot)
+	if placed.is_empty():
+		_bets.erase(user_id)
+	table[spot] -= amount
+	for peer: int in Server.ready_peers():
+		_roulette_chips.rpc_id(peer, spot, table[spot])
+	if _bets.is_empty() and phase == Phase.BETTING:
+		# Nobody has a bet down any more: the table waits again.
+		phase = Phase.OPEN
+		_deadline = 0
+		_began = 0
+		_send_roulette()
+	# The wheel waits for this as it does for a bet on its way, so the bet
+	# is called off before the round it was on can be settled.
+	_pending += 1
+	# Until the backend has given its tokens back, the bet still counts against
+	# the player's limits: it may yet go back on the table.
+	var held := _hold(user_id, spot, amount)
+	var answered := func(kept: bool) -> void:
+		held[spot] = (held[spot] as int) - amount
+		if kept:
+			_restore(user_id, spot, str(slip[0]), amount, round_id, bets)
+	var back := await give_back(user_id, str(slip[0]), round_id, answered)
+	_pending -= 1
+	if back != Back.COMING:
+		held[spot] = (held[spot] as int) - amount
+	if back == Back.KEPT and round_id == _round:
+		# The backend still holds the bet, so it stays in the round.
+		var kept := _lay(user_id, spot, str(slip[0]), amount)
+		return {"ok": false, "message": NOT_BACK, "mine": kept}
+	var left := (_bets.get(user_id, {}) as Dictionary).get(spot, 0) as int
+	return {"ok": true, "back": amount, "mine": left, "coming": back == Back.COMING}
+
+
+## Puts back a bet that a player took off the table and was told was on its
+## way back, when the backend refused to call it off after all: it is still
+## on round `round_id`, whose bets are `bets`, and is settled with it.
+func _restore(
+	user_id: String, spot: int, bet_id: String, amount: int, round_id: String, bets: Dictionary
+) -> void:
+	var id := Server.peer_of(user_id)
+	if round_id == _round:
+		_lay(user_id, spot, bet_id, amount)
+		if id != 0 and Server.in_world(id):
+			_send_roulette(true, id)
+	else:
+		var placed: Dictionary = bets.get(user_id, {})
+		placed[spot] = (placed.get(spot, 0) as int) + amount
+		bets[user_id] = placed
+	if id != 0:
+		Chat.tell(id, NOT_BACK_AFTER_ALL % [amount, Roulette.spot_name(spot)])
 
 
 ## Moves the round on when its phase has run out.
@@ -595,6 +786,7 @@ func _new_round() -> void:
 	# A bet still on its way belongs to the round that has ended, and will be
 	# called off: it no longer counts against anyone's limits.
 	_reserved = {}
+	_slips.clear()
 	table.fill(0)
 	_send_roulette(true)
 
@@ -602,6 +794,8 @@ func _new_round() -> void:
 ## Pays a finished round: each winner what their bets came to, then the bets
 ## still open (the ones that lost) are closed. `bets` is that round's.
 func _settle_roulette(round_id: String, result: int, bets: Dictionary) -> void:
+	# A bet taken off the table may yet be put back in the round.
+	await voids_done(round_id)
 	for user_id: String in bets:
 		var placed: Dictionary = bets[user_id]
 		var staked := Roulette.staked(placed)
@@ -613,9 +807,9 @@ func _settle_roulette(round_id: String, result: int, bets: Dictionary) -> void:
 		var placed: Dictionary = bets[user_id]
 		var payout := Roulette.payout(placed, result)
 		if payout > 0:
-			await _pay(user_id, payout, Roulette.staked(placed), round_id)
+			await pay(user_id, payout, Roulette.staked(placed), round_id)
 	# Only once every winner is paid: closing settles whatever is still open.
-	await _close(round_id)
+	await close(round_id)
 
 
 ## Server only. Calls the current round off, whatever phase it is in short of

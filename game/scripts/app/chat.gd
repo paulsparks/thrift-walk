@@ -119,6 +119,12 @@ func _notice(text: String) -> void:
 	notice(text)
 
 
+## Server only. Shows the player on connection `id` a line from the game.
+func tell(id: int, text: String) -> void:
+	if Server.in_world(id):
+		_notice.rpc_id(id, text)
+
+
 ## Shows this player a line from the game in the chat box.
 func notice(text: String) -> void:
 	_add({"chatId": "", "name": "", "text": text, "mine": false})

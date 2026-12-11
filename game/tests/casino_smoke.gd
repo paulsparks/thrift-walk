@@ -47,6 +47,8 @@ class Bank:
 	var lose_reply := false
 	## This many credits fail before one gets through.
 	var failing_credits := 0
+	## This many voids are refused for good.
+	var refused_voids := 0
 
 	func _answer(user_id: String, extra: Dictionary = {}) -> Dictionary:
 		var answer := {
@@ -138,6 +140,9 @@ class Bank:
 	func void_bet(user_id: String, request_id: String) -> Dictionary:
 		if not await _work("void " + request_id):
 			return _refusal(0, "UNREACHABLE")
+		if refused_voids > 0:
+			refused_voids -= 1
+			return _refusal(422, "INVALID")
 		var refunded := 0
 		if open.has(request_id) and open[request_id].user == user_id:
 			refunded = _give_back(request_id)
@@ -458,7 +463,7 @@ func _check_room() -> void:
 	for x: float in [-4.0, 4.0]:
 		check(not _clear(space, Vector3(x, 1.2, 8.0), Vector3(x, 1.2, 12.0)), "the wall is solid")
 	# The casino has a floor, and walls all round.
-	for point: Vector3 in [Vector3(0, 1, 11.5), Vector3(5, 1, 14), Vector3(-5, 1, 21)]:
+	for point: Vector3 in [Vector3(0, 1, 11.5), Vector3(5, 1, 14), Vector3(-6.5, 1, 20.5)]:
 		var ground := space.intersect_ray(
 			PhysicsRayQueryParameters3D.create(point, point + Vector3.DOWN * 2, 1)
 		)
@@ -607,7 +612,7 @@ func _check_opening() -> void:
 	check(_bank.count("debit") == 0, "and nothing is taken")
 	check(_bank.count("refund") >= 2, "the refund is asked for until it gets through")
 	_bank.down = false
-	check(await _until(func() -> bool: return Casino.get("_open") as bool), "the casino opens")
+	check(await _until(func() -> bool: return Casino.is_open()), "the casino opens")
 	check(_held("alice") == 100 and _bank.open.is_empty(), "left-over bets were refunded first")
 	# Nobody bets: the wheel does not spin.
 	var round_was := Casino.round_number
@@ -931,18 +936,16 @@ func _check_requests() -> void:
 	# The rate limit: a burst, then a steady trickle.
 	var now := 1000000
 	for index in Casino.BURST:
-		check(Casino._allowed(77, now), "a burst of requests is allowed")
-	check(not Casino._allowed(77, now), "then no more")
-	check(not Casino._allowed(77, now + 100), "not straight away")
-	check(
-		Casino._allowed(77, now + int(Casino.REFILL_SECONDS * 1000.0) + 100), "one a little later"
-	)
-	check(not Casino._allowed(77, now + int(Casino.REFILL_SECONDS * 1000.0) + 110), "and only one")
-	check(Casino._allowed(78, now), "each player has their own allowance")
+		check(Casino.allowed(77, now), "a burst of requests is allowed")
+	check(not Casino.allowed(77, now), "then no more")
+	check(not Casino.allowed(77, now + 100), "not straight away")
+	check(Casino.allowed(77, now + int(Casino.REFILL_SECONDS * 1000.0) + 100), "one a little later")
+	check(not Casino.allowed(77, now + int(Casino.REFILL_SECONDS * 1000.0) + 110), "and only one")
+	check(Casino.allowed(78, now), "each player has their own allowance")
 	var later := now + 3600000
 	for index in Casino.BURST:
-		check(Casino._allowed(77, later), "the allowance fills up again")
-	check(not Casino._allowed(77, later), "but never beyond a burst")
+		check(Casino.allowed(77, later), "the allowance fills up again")
+	check(not Casino.allowed(77, later), "but never beyond a burst")
 	# Reach: a player must be standing at a machine or the table to play it.
 	var machine := Casino._slot_machine(1)
 	var table := Casino._roulette_table()
@@ -951,16 +954,16 @@ func _check_requests() -> void:
 	player.name = "%s%d" % [Server.PLAYER_NODE_PREFIX, 77]
 	_mall.add_child(player)
 	player.global_position = machine.global_transform * Vector3(0, 0, 1.5)
-	check(Casino._near(77, machine, Casino.SLOT_REACH), "a player at a machine can play it")
-	check(not Casino._near(77, Casino._slot_machine(8), Casino.SLOT_REACH), "but not one far off")
-	check(not Casino._near(78, machine, Casino.SLOT_REACH), "and nobody plays from nowhere")
+	check(Casino.near(77, machine, Casino.SLOT_REACH), "a player at a machine can play it")
+	check(not Casino.near(77, Casino._slot_machine(8), Casino.SLOT_REACH), "but not one far off")
+	check(not Casino.near(78, machine, Casino.SLOT_REACH), "and nobody plays from nowhere")
 	player.global_position = Vector3(0, 0, 0)
-	check(not Casino._near(77, machine, Casino.SLOT_REACH), "nor from the lobby")
-	check(not Casino._near(77, table, Casino.TABLE_REACH), "the table is out of reach there too")
+	check(not Casino.near(77, machine, Casino.SLOT_REACH), "nor from the lobby")
+	check(not Casino.near(77, table, Casino.TABLE_REACH), "the table is out of reach there too")
 	player.global_position = table.global_position + Vector3(0, 0, -2.0)
-	check(Casino._near(77, table, Casino.TABLE_REACH), "a player at the table can bet")
+	check(Casino.near(77, table, Casino.TABLE_REACH), "a player at the table can bet")
 	player.global_position = table.global_position + Vector3(3.4, 0, 0)
-	check(Casino._near(77, table, Casino.TABLE_REACH), "from either end")
+	check(Casino.near(77, table, Casino.TABLE_REACH), "from either end")
 	player.queue_free()
 	check(Casino.SLOT_REACH < 6.0 and Casino.TABLE_REACH < 8.0, "reach stays within the room")
 

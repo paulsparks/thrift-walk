@@ -53,6 +53,19 @@ static func make() -> Theme:
 	return theme
 
 
+## Sets a label's text and colour, leaving it alone where they already are:
+## each change has the label shaped, laid out and drawn again, so a label
+## written every frame should only change when what it says does.
+static func write(label: Label, text: String, color: Color = INK) -> void:
+	if label.text != text:
+		label.text = text
+	if (
+		not label.has_theme_color_override(&"font_color")
+		or label.get_theme_color(&"font_color") != color
+	):
+		label.add_theme_color_override(&"font_color", color)
+
+
 static func primary(button: Button) -> void:
 	button.add_theme_stylebox_override("normal", surface(GREEN, 18))
 	button.add_theme_stylebox_override("hover", surface(Color("52775d"), 18))
@@ -61,3 +74,20 @@ static func primary(button: Button) -> void:
 		"font_color", "font_hover_color", "font_pressed_color", "font_focus_color"
 	]:
 		button.add_theme_color_override(state, Color("fffdf8"))
+
+
+## Shows `button` as the one picked out of a row of choices (primary), or as
+## an ordinary button again.
+static func chosen(button: Button, picked: bool) -> void:
+	if (button.get_meta(&"chosen", false) as bool) == picked:
+		return
+	button.set_meta(&"chosen", picked)
+	if picked:
+		primary(button)
+		return
+	for state: String in ["normal", "hover", "pressed"]:
+		button.remove_theme_stylebox_override(state)
+	for state: String in [
+		"font_color", "font_hover_color", "font_pressed_color", "font_focus_color"
+	]:
+		button.remove_theme_color_override(state)

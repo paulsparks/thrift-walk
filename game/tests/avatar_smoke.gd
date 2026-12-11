@@ -30,7 +30,7 @@ func _ready() -> void:
 	remote.set_process(false)
 	var avatar := remote.playermodel
 	var tree := avatar.get_tree_node()
-	check(tree.active, "the body animates on a client")
+	check(avatar.is_animating(), "the body animates on a client")
 	check(avatar.dominant_animation() == &"Idle", "a new player stands idle")
 	check(
 		avatar.shirt == PlayerAvatar.shirt_for("Remote Visitor"),
@@ -88,12 +88,77 @@ func _ready() -> void:
 	check(avatar.dominant_animation() == &"Idle", "and back to idle")
 	check(absf(_bone_height(avatar, "Head") - standing_head) < 0.05, "standing up again")
 
+	# Someone else's body standing still breathes where it can be seen: on
+	# screen and near. Elsewhere it holds its pose, like your own (below).
+	var camera := Camera3D.new()
+	add_child(camera)
+	camera.global_position = remote.global_position + Vector3(0, 0.5, 4.0)
+	camera.current = true
+	PlayerAvatar.on_screen_for_tests = 1
+	for again in 6:
+		_drive(remote, Vector3.ZERO, yaw, false)
+	check(tree.active and avatar.speed == 0.0, "someone else's body breathes standing still")
+	PlayerAvatar.on_screen_for_tests = 0
+	_drive(remote, Vector3.ZERO, yaw, false)
+	check(not tree.active, "and rests off screen")
+	PlayerAvatar.on_screen_for_tests = 1
+	camera.global_position.z += PlayerAvatar.REST_DISTANCE
+	_drive(remote, Vector3.ZERO, yaw, false)
+	check(not tree.active, "or far away")
+	camera.global_position.z -= PlayerAvatar.REST_DISTANCE
+	_drive(remote, Vector3.ZERO, yaw, false)
+	check(tree.active, "and breathes again on coming near")
+	# Near, a body is posed every frame; further away less often.
+	check(is_zero_approx(avatar.call(&"_pose_interval") as float), "posed every frame near")
+	camera.global_position.z += PlayerAvatar.FAR_POSE - 4.0 - 0.5
+	check(
+		is_equal_approx(avatar.call(&"_pose_interval") as float, 1.0 / PlayerAvatar.POSE_RATE),
+		"less often a little way off"
+	)
+	camera.global_position.z += 2.0
+	check(
+		is_equal_approx(avatar.call(&"_pose_interval") as float, 1.0 / PlayerAvatar.FAR_RATE),
+		"and least far away"
+	)
+	camera.global_position.z -= PlayerAvatar.FAR_POSE - 4.0 + 1.5
+	PlayerAvatar.on_screen_for_tests = 0
+	check(
+		is_equal_approx(avatar.call(&"_pose_interval") as float, 1.0 / PlayerAvatar.FAR_RATE),
+		"or out of sight"
+	)
+	PlayerAvatar.on_screen_for_tests = 1
+	avatar.set_first_person(true)
+	check(is_zero_approx(avatar.call(&"_pose_interval") as float), "your own every frame")
+	avatar.set_first_person(false)
+	PlayerAvatar.on_screen_for_tests = 0
+	_drive(remote, forward * PlayerMovement.WALK_SPEED, yaw, false)
+	check(tree.active, "out of sight a body still walks: its shadow moves")
+	for again in 6:
+		_drive(remote, Vector3.ZERO, yaw, false)
+	PlayerAvatar.on_screen_for_tests = 1
+
 	# The owner never sees their own body, only its shadow.
 	avatar.set_first_person(true)
 	check(
 		mesh.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY,
 		"your own body only casts a shadow"
 	)
+	# Standing still it holds its pose, so the lights around it do not draw
+	# their shadows again every frame. It moves as soon as the player does.
+	for again in 6:
+		_drive(remote, Vector3.ZERO, yaw, false)
+	check(not tree.active, "your own body rests while you stand still")
+	_drive(remote, forward * PlayerMovement.WALK_SPEED, yaw, false)
+	check(tree.active and avatar.dominant_animation() == &"Walk", "walks when you walk")
+	_drive(remote, Vector3.ZERO, yaw, true)
+	check(tree.active or avatar.crouch_weight == 1.0, "crouches when you crouch")
+	for again in 6:
+		_drive(remote, Vector3.ZERO, yaw, true)
+	check(not tree.active and avatar.dominant_animation() == &"CrouchIdle", "and rests crouched")
+	check(_bone_height(avatar, "Head") < standing_head - 0.4, "in the crouch, not half way to it")
+	avatar.set_first_person(false)
+	check(tree.active, "someone else's body goes on breathing")
+	avatar.set_first_person(true)
 	# The dedicated server skips the animation.
 	avatar.set_animating(false)
 	check(not tree.active, "the server does not animate bodies")

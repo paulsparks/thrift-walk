@@ -11,6 +11,8 @@ extends Node3D
 const NEUTRAL := Color("f4f1de")
 const TEAL := Color("00a896")
 const CORAL := Color("ff4b4b")
+# The most piles of other players' chips shown on one bet, ten chips each.
+const OTHERS := 3
 # The wheel turns steadily; the ball goes the other way round.
 const WHEEL_SPEED := 0.9
 # How many times the ball goes round before it drops, and how long before
@@ -18,10 +20,6 @@ const WHEEL_SPEED := 0.9
 const BALL_TURNS := 7.0
 const DROP_SECONDS := 2.0
 const BALL_SIZE := 0.024
-const CHIP_RADIUS := 0.034
-const CHIP_HEIGHT := 0.011
-# Stacks stop growing at this many chips, however much is bet.
-const CHIP_LIMIT := 14
 
 ## How far from the wheel's axis the ball runs before it drops, and where it
 ## lies in a pocket, in meters.
@@ -29,7 +27,7 @@ const CHIP_LIMIT := 14
 @export var ball_pocket := 0.47
 
 var _ball: MeshInstance3D
-var _chips: MultiMesh
+var _chips: ChipStacks
 var _turn := 0.0
 # What the board last said, so its text is only set when it changes.
 var _said := ""
@@ -42,14 +40,37 @@ var _said := ""
 
 
 func _ready() -> void:
-	_body.connect("triggered", func() -> void: AppUI.show_roulette())
+	_body.connect(
+		"triggered",
+		func() -> void: AppUI.show_game("Roulette", RoulettePanel.SIZE, RoulettePanel.new())
+	)
 	if Server.is_dedicated():
 		set_process(false)
 		return
+	# The board hangs right under the room's shadow light: it would put a
+	# dark bar across the cloth. (Before the mall's models are merged, which
+	# leaves a mesh that casts no shadow as it is.)
+	($Model/RouletteBoard as MeshInstance3D).cast_shadow = (
+		GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	)
+	# The wheel never stops turning, and when anything that casts a shadow
+	# moves under a light, that light's shadows are all drawn again: here the
+	# whole room's, every frame. The wheel's own shadow falls inside its bowl,
+	# where it cannot be told from none, so it and the ball cast none and the
+	# room's shadows are drawn once.
+	# (Once the mall has merged its models, which leaves a mesh that casts
+	# no shadow as it is: the wheel's materials are worth merging.)
+	_still_shadows.call_deferred()
 	_add_ball()
-	_add_chips()
+	_chips = ChipStacks.new(Roulette.SPOTS * (OTHERS + 1) * ChipStacks.PILE)
+	add_child(_chips)
 	Casino.roulette_changed.connect(_lay_chips)
 	_lay_chips()
+
+
+func _still_shadows() -> void:
+	for part: MeshInstance3D in _wheel.find_children("*", "MeshInstance3D", true, false):
+		part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 
 func _add_ball() -> void:
@@ -65,51 +86,23 @@ func _add_ball() -> void:
 	_ball.name = "Ball"
 	_ball.mesh = shape
 	_ball.material_override = material
+	_ball.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_ball.visible = false
 	add_child(_ball)
 
 
-## Two stacks for each spot: everyone else's chips, and this player's own.
-func _add_chips() -> void:
-	var chip := CylinderMesh.new()
-	chip.top_radius = CHIP_RADIUS
-	chip.bottom_radius = CHIP_RADIUS
-	chip.height = CHIP_HEIGHT
-	chip.radial_segments = 12
-	chip.rings = 1
-	var material := StandardMaterial3D.new()
-	material.vertex_color_use_as_albedo = true
-	material.roughness = 0.5
-	chip.material = material
-	_chips = MultiMesh.new()
-	_chips.transform_format = MultiMesh.TRANSFORM_3D
-	_chips.use_colors = true
-	_chips.mesh = chip
-	_chips.instance_count = Roulette.SPOTS * 2
-	var stacks := MultiMeshInstance3D.new()
-	stacks.name = "Chips"
-	stacks.multimesh = _chips
-	stacks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(stacks)
-
-
-## Stands the chips on the cloth: this player's in cream, the others' in teal.
+## Stands the chips on the cloth, a chip for each token: everyone else's in
+## teal, in up to OTHERS piles along the spot, and beside them this player's
+## own in cream.
 func _lay_chips() -> void:
+	var along := Vector3(0, 0, ChipStacks.RADIUS * 2.0)
+	_chips.clear()
 	for spot in Roulette.SPOTS:
 		var at := (_spots.get_child(spot) as Node3D).position
 		var own := Casino.mine[spot]
 		var others := maxi(Casino.table[spot] - own, 0)
-		_stack(spot * 2, at + Vector3(-0.045, 0, 0), others, TEAL)
-		_stack(spot * 2 + 1, at + Vector3(0.045 if others > 0 else 0.0, 0, 0), own, NEUTRAL)
-
-
-func _stack(index: int, at: Vector3, tokens: int, color: Color) -> void:
-	var chips := mini(tokens, CHIP_LIMIT)
-	var height := chips * CHIP_HEIGHT
-	# A cylinder is centered on its origin: stretch it and lift it by half.
-	var basis := Basis.from_scale(Vector3(1.0, float(chips), 1.0) if chips > 0 else Vector3.ZERO)
-	_chips.set_instance_transform(index, Transform3D(basis, at + Vector3(0, height / 2.0, 0)))
-	_chips.set_instance_color(index, color)
+		_chips.pile(at + Vector3(-0.045, 0, 0), others, TEAL, along, OTHERS)
+		_chips.pile(at + Vector3(0.045 if others > 0 else 0.0, 0, 0), own, NEUTRAL, along)
 
 
 func _process(delta: float) -> void:

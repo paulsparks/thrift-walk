@@ -11,6 +11,9 @@
 [ext_resource type="PackedScene" path="res://resources/models/mall/casino_shell.glb" id="9"]
 [ext_resource type="PackedScene" path="res://scenes/objects/casino/slot_machine.tscn" id="10"]
 [ext_resource type="PackedScene" path="res://scenes/objects/casino/roulette_table.tscn" id="11"]
+[ext_resource type="PackedScene" path="res://scenes/objects/casino/baccarat_table.tscn" id="12"]
+[ext_resource type="PackedScene" path="res://scenes/objects/casino/blackjack_table.tscn" id="13"]
+[ext_resource type="PackedScene" path="res://scenes/objects/casino/poker_table.tscn" id="14"]
 
 [sub_resource type="Environment" id="Environment_1"]
 background_mode = 1
@@ -70,7 +73,7 @@ transform = Transform3D(0.90631, -0.37315, 0.19841, 0, 0.46947, 0.88295, -0.4226
 light_color = Color(0.95686, 0.9451, 0.87059, 1)
 light_energy = 0.3
 
-[node name="Shell" parent="." instance=ExtResource("2")]
+[node name="Shell" parent="." instance=ExtResource("2") groups=["batch_region"]]
 
 [node name="ShellBody" type="StaticBody3D" parent="."]
 
@@ -236,7 +239,7 @@ shadow_bias = 0.06
 shadow_normal_bias = 1.5
 shadow_blur = 1.5
 
-[node name="Lobby" type="Node3D" parent="."]
+[node name="Lobby" type="Node3D" parent="." groups=["batch_region"]]
 
 [node name="Fountain" parent="Lobby" instance=ExtResource("3")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1)
@@ -283,7 +286,7 @@ transform = Transform3D(0, 0, 1, 0, 1, 0, -1, 0, 0, -10.55, 0, 1.5)
 [node name="Arcade3" parent="Lobby" instance=ExtResource("7")]
 transform = Transform3D(0, 0, 1, 0, 1, 0, -1, 0, 0, -10.55, 0, 2.6)
 
-[node name="Concourse" type="Node3D" parent="."]
+[node name="Concourse" type="Node3D" parent="." groups=["batch_region"]]
 
 [node name="Palm1" parent="Concourse" instance=ExtResource("5")]
 transform = Transform3D(0.60182, 0, 0.79864, 0, 1, 0, -0.79864, 0, 0.60182, 0, 0, -15)
@@ -321,7 +324,7 @@ transform = Transform3D(0, 0, -1, 0, 1, 0, 1, 0, 0, -0.34, 0, -37.3)
 [node name="Bench4B" parent="Concourse" instance=ExtResource("6")]
 transform = Transform3D(0, 0, 1, 0, 1, 0, -1, 0, 0, 0.34, 0, -37.3)
 
-[node name="Stalls" type="Node3D" parent="."]
+[node name="Stalls" type="Node3D" parent="." groups=["batch_region"]]
 
 [node name="Stall1" parent="Stalls" instance=ExtResource("8")]
 transform = Transform3D(0, 0, 1, 0, 1, 0, -1, 0, 0, -4.5, 0, -11.6)
@@ -363,7 +366,7 @@ number = 9
 transform = Transform3D(0, 0, -1, 0, 1, 0, 1, 0, 0, 4.5, 0, -38.8)
 number = 10
 
-[node name="CasinoShell" parent="." instance=ExtResource("9")]
+[node name="CasinoShell" parent="." instance=ExtResource("9") groups=["batch_region"]]
 
 [node name="CasinoBody" type="StaticBody3D" parent="."]
 
@@ -463,6 +466,33 @@ number = 8
 
 [node name="Roulette" parent="Casino" instance=ExtResource("11")]
 transform = Transform3D(-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 17.2)
+
+[node name="Baccarat" parent="Casino" instance=ExtResource("12")]
+transform = Transform3D(-1, 0, 0, 0, 1, 0, 0, 0, -1, -4.2, 0, 21.5)
+
+[node name="CasinoBaccarat" type="OmniLight3D" parent="Lights"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4.2, 3.2, 21.1)
+light_color = Color(0.95686, 0.9451, 0.87059, 1)
+light_energy = 0.7
+omni_range = 4.5
+
+[node name="Blackjack" parent="Casino" instance=ExtResource("13")]
+transform = Transform3D(-1, 0, 0, 0, 1, 0, 0, 0, -1, 4.2, 0, 21.5)
+
+[node name="CasinoBlackjack" type="OmniLight3D" parent="Lights"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 4.2, 3.2, 21.1)
+light_color = Color(0.95686, 0.9451, 0.87059, 1)
+light_energy = 0.7
+omni_range = 4.5
+
+[node name="Poker" parent="Casino" instance=ExtResource("14")]
+transform = Transform3D(-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 21.5)
+
+[node name="CasinoPoker" type="OmniLight3D" parent="Lights"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.2, 21.1)
+light_color = Color(0.95686, 0.9451, 0.87059, 1)
+light_energy = 0.7
+omni_range = 4.5
 
 [node name="Palm1" parent="Casino" instance=ExtResource("5")]
 transform = Transform3D(0.32557, 0, 0.94552, 0, 1, 0, -0.94552, 0, 0.32557, -7.5, 0, 22.5)

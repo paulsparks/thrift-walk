@@ -166,7 +166,9 @@ func connect_game() -> void:
 		return
 	multiplayer.multiplayer_peer = peer
 	await get_tree().create_timer(20).timeout
-	if attempt == _attempt and not _world_ready:
+	# Once admitted, loading the mall can hold the browser for longer than this
+	# (see _admission_accepted), and the world request has its own time limit.
+	if attempt == _attempt and not _world_ready and account_id.is_empty():
 		_failed()
 
 
@@ -470,6 +472,13 @@ func _admission_accepted(user_id: String) -> void:
 	var attempt := _attempt
 	get_tree().change_scene_to_file(WORLD_SCENE)
 	await get_tree().process_frame
+	# The mall's first frame prepares every shader it uses, which can hold a
+	# browser for over ten seconds. A request sent before it would run out of time
+	# during that wait even though the answer came back at once, so ask after it:
+	# the next frame starts once it is drawn.
+	await get_tree().process_frame
+	if attempt != _attempt:
+		return
 	var result := await Api.request("/api/market/world")
 	if attempt != _attempt:
 		return

@@ -16,6 +16,16 @@ const WALK_STRIDE_SPEED := 1.349
 const RUN_STRIDE_SPEED := 3.075
 const CROUCH_STRIDE_SPEED := 1.187
 const MAX_PACE := 2.0
+## Past this distance from the camera nobody can see a body breathe, so one
+## standing still there holds its pose (see `_rest`).
+const REST_DISTANCE := 10.0
+## A body is posed every frame up to this far from the camera, POSE_RATE times
+## a second up to FAR_POSE, and FAR_RATE times beyond that or off screen (see
+## `_process`).
+const NEAR_POSE := 6.0
+const FAR_POSE := 14.0
+const POSE_RATE := 30.0
+const FAR_RATE := 15.0
 # How quickly the animation follows a change of speed or stance.
 const BLEND_RATE := 10.0
 # One colour per palette texel, in the order the model's UVs use them.
@@ -37,6 +47,8 @@ const SHIRTS: Array[Color] = [
 	Color("1e222a"),
 ]
 
+## Tests without a screen: what counts as on screen (-1: ask the renderer).
+static var on_screen_for_tests := -1
 static var _palette: ImageTexture
 static var _materials: Dictionary[int, ShaderMaterial] = {}
 static var _tree_root: AnimationNodeBlendTree
@@ -52,6 +64,11 @@ var shirt := 0
 var _model: Node3D
 var _mesh: MeshInstance3D
 var _tree: AnimationTree
+var _animating := true
+var _first_person := false
+var _screen := VisibleOnScreenNotifier3D.new()
+# Time not yet played on the animation.
+var _unposed := 0.0
 
 
 func _ready() -> void:
@@ -70,7 +87,14 @@ func _ready() -> void:
 	_tree.tree_root = _get_tree_root()
 	_model.add_child(_tree)
 	_tree.anim_player = _tree.get_path_to(player)
+	# Played on from `_process`, so that one far away can be posed less often.
+	_tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
 	_tree.active = true
+	# Bodies are posed on different frames, not all on the same one.
+	_unposed = randf() / FAR_RATE
+	# Around the body, feet to head: whether it is on screen.
+	_screen.aabb = AABB(Vector3(-0.6, 0.0, -0.6), Vector3(1.2, 2.4, 1.2))
+	add_child(_screen)
 	set_shirt(shirt)
 	_apply_parameters()
 
@@ -88,6 +112,8 @@ func set_shirt(index: int) -> void:
 
 ## Your own body: not drawn, but it still casts a shadow.
 func set_first_person(first_person: bool) -> void:
+	_first_person = first_person
+	_rest()
 	_mesh.cast_shadow = (
 		GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
 		if first_person
@@ -97,11 +123,12 @@ func set_first_person(first_person: bool) -> void:
 
 ## The dedicated server draws nothing, so it skips the animation work.
 func set_animating(animating: bool) -> void:
-	_tree.active = animating
+	_animating = animating
+	_rest()
 
 
 func is_animating() -> bool:
-	return _tree.active
+	return _animating
 
 
 ## `local_velocity` is in the player's own frame: -Z ahead, +X to the right.
@@ -116,6 +143,7 @@ func update_motion(delta: float, local_velocity: Vector3, crouched: bool) -> voi
 	var backwards := local_velocity.z > 0.1 and local_velocity.z > absf(local_velocity.x)
 	pace = _pace() * (-1.0 if backwards else 1.0)
 	_apply_parameters()
+	_rest()
 
 
 ## The animation that currently has most of the weight.
@@ -135,6 +163,54 @@ func get_tree_node() -> AnimationTree:
 
 func get_skeleton() -> Skeleton3D:
 	return _model.get_node("CharacterArmature/Skeleton3D") as Skeleton3D
+
+
+## A body standing still holds its pose where nobody can see it breathe:
+## your own, which is never drawn, and anyone else's off screen or further
+## than REST_DISTANCE away. Whenever something that casts a shadow moves,
+## every light it stands in draws its shadows again, and an idle body moves
+## all the time: with the animation running, the lights around it would draw
+## theirs again every frame. It moves again as soon as the player does, or
+## comes into sight, from the pose it held.
+func _rest() -> void:
+	var still := speed == 0.0 and crouch_weight == roundf(crouch_weight)
+	_tree.active = _animating and not (still and not _seen())
+
+
+## Whether the breathing of this body could be seen.
+func _seen() -> bool:
+	var on_screen := _screen.is_on_screen() if on_screen_for_tests < 0 else on_screen_for_tests == 1
+	if _first_person or not on_screen:
+		return false
+	var camera := get_viewport().get_camera_3d()
+	return camera != null and camera.global_position.distance_to(global_position) <= REST_DISTANCE
+
+
+## Plays the animation on. Posing a body (blending its animations and moving
+## its bones) is most of what it costs each frame, and makes the lights it
+## stands in draw their shadows again, so one further away, whose movement
+## is small on screen, is posed less often.
+func _process(delta: float) -> void:
+	if not _tree.active:
+		return
+	_unposed += delta
+	if _unposed >= _pose_interval():
+		_tree.advance(_unposed)
+		_unposed = 0.0
+
+
+## How long a body waits between poses: none while near, longer further away.
+func _pose_interval() -> float:
+	if _first_person:
+		return 0.0
+	var on_screen := _screen.is_on_screen() if on_screen_for_tests < 0 else on_screen_for_tests == 1
+	var camera := get_viewport().get_camera_3d()
+	if camera == null:
+		return 0.0
+	var distance := camera.global_position.distance_to(global_position)
+	if not on_screen or distance > FAR_POSE:
+		return 1.0 / FAR_RATE
+	return 0.0 if distance <= NEAR_POSE else 1.0 / POSE_RATE
 
 
 func _apply_parameters() -> void:

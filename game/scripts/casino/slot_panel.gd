@@ -1,11 +1,13 @@
 class_name SlotPanel
 extends VBoxContainer
 ## What a slot machine shows on screen: its reels, the bet buttons, Spin and
-## the paytable. AppUI puts it in the menu panel (AppUI.show_slots).
+## the paytable. AppUI puts it in the menu panel (AppUI.show_game).
 ##
 ## It only asks: Casino.spin sends the request and the game server answers
 ## with where the reels stop and what that pays.
 
+## How big AppUI makes the panel for it.
+const SIZE := Vector2(500, 520)
 const INK := Color("1e222a")
 const NEUTRAL := Color("f4f1de")
 const TEAL := Color("00a896")
@@ -26,6 +28,8 @@ var _window: Control
 var _message: Label
 var _spin: Button
 var _stakes: Dictionary[int, Button] = {}
+# Whether the reels were turning when last drawn.
+var _drawn_turning := false
 var _atlas: Texture2D = preload("res://resources/textures/mall/slot_symbols.png")
 
 
@@ -162,15 +166,7 @@ func _refresh() -> void:
 	for amount: int in _stakes:
 		var choice := _stakes[amount]
 		choice.disabled = busy
-		choice.remove_theme_stylebox_override("normal")
-		choice.remove_theme_stylebox_override("hover")
-		choice.remove_theme_stylebox_override("pressed")
-		for state: String in [
-			"font_color", "font_hover_color", "font_pressed_color", "font_focus_color"
-		]:
-			choice.remove_theme_color_override(state)
-		if amount == _stake:
-			MarketTheme.primary(choice)
+		MarketTheme.chosen(choice, amount == _stake)
 	_spin.text = "Spin for %d token%s" % [_stake, "" if _stake == 1 else "s"]
 	_spin.disabled = busy or (Tokens.balance != Tokens.UNKNOWN and Tokens.balance < _stake)
 	if _spin.disabled and not busy and _result.is_empty():
@@ -212,7 +208,11 @@ func _answered(reply: Dictionary) -> void:
 
 
 func _process(_delta: float) -> void:
-	_window.queue_redraw()
+	# The reels are drawn again while they turn, and once more as they stop.
+	var turning := _reels.turning()
+	if turning or _drawn_turning:
+		_window.queue_redraw()
+	_drawn_turning = turning
 	if _waiting and Time.get_ticks_msec() - _asked > 20000:
 		# No answer. Nothing is lost: an unanswered bet is returned.
 		_waiting = false
