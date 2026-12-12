@@ -66,6 +66,18 @@ OUTLINE_CORE = 3
 # back the item goes. This is the length of those photos' mean direction: 1
 # when they all look the same way, 0 when they look from all round.
 OUTLINE_AROUND = 0.8
+# When the photos saw through this much of the item (the share of the
+# outlines' common volume made solid again above), its measured depths are
+# mostly its far side or what stands behind it, and every one of them leaves
+# a dent: the item is shaped from the outlines alone wherever they hold it
+# from all round. Clear glass bottles 0.16 to 0.29; an opaque radio 0.10
+# (shaped from its outlines, its labels smear), the cannon 0.04, the oil
+# bottle and tissue box none.
+SEE_THROUGH = 0.13
+# ... but within this many cells of the outlines' surface, the measured
+# surface still counts: what was measured that close is the item's own
+# surface (a label on the glass), and the photos' colours belong on it.
+SEE_THROUGH_SKIN = 3.0
 # A photo that sees through more than this share of what the other photos
 # measured (or 2.5 times the typical share) is badly placed or looked at thin
 # parts edge on. Its say on what is empty counts for less.
@@ -580,6 +592,7 @@ def carve_field(
     )
     if outlines:
         outside |= misses >= OUTLINE_MISSES
+        carved = outside
         outside = _cover_outlines(
             outside,
             misses,
@@ -593,6 +606,32 @@ def carve_field(
             floor,
             tensor,
         )
+        hull = (misses < OUTLINE_MISSES) & (within >= 2)
+        restored = float((carved & ~outside & hull).sum()) / max(float(hull.sum()), 1)
+        if restored >= SEE_THROUGH:
+            # Only where the photos look from well apart: elsewhere the
+            # outlines leave wedges no photo shows the far end of.
+            around = towards.norm(dim=1) <= OUTLINE_AROUND * within
+            solid = hull & around
+            if SEE_THROUGH_SKIN > 0:
+                # Opaque parts (a paper label) are measured just inside the
+                # outlines' surface: keep what the photos measured there.
+                from scipy import ndimage
+
+                inside = ndimage.distance_transform_edt(
+                    np.pad(hull.reshape(shape).cpu().numpy(), 1)
+                )[1:-1, 1:-1, 1:-1]
+                solid &= torch.as_tensor(
+                    inside.reshape(-1) > SEE_THROUGH_SKIN, device=solid.device
+                )
+            log.info(
+                "The photos see through the item (%.0f%% of its outlines' "
+                "volume); shaping %.0f%% of it from the outlines alone",
+                100 * restored,
+                100 * float(solid.sum()) / max(float(hull.sum()), 1),
+            )
+            outside = outside & ~solid
+            shells = torch.where(solid, torch.zeros_like(shells), shells)
     field = torch.where(
         outside,
         torch.ones_like(total),

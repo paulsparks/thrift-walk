@@ -1,6 +1,7 @@
 """CPU-only checks of the depth-map mesher against scenes of known shape."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import open3d as o3d
@@ -364,6 +365,29 @@ class OutlineTests(unittest.TestCase):
         self.assertLess(_carved_volume(_views(seen, AROUND)), 0.2 * truth)
         whole = _carved_volume(_outlined(_views(seen, AROUND), [BOX]))
         self.assertAlmostEqual(whole / truth, 1.0, delta=0.15)
+
+    def test_an_item_the_photos_see_through_has_no_surface_inside(self):
+        # What the photos measured through the glass would leave a surface
+        # (a dent or a hollow) inside the box; its outlines alone shape it.
+        def pieces():
+            views = _outlined(_views(_scene([CORE]), AROUND), [BOX])
+            field, origin, cell = _carve(views)
+            vertices, triangles = volume.extract_surface(field, origin, cell, FRAME)
+            mesh = o3d.geometry.TriangleMesh(
+                o3d.utility.Vector3dVector(vertices),
+                o3d.utility.Vector3iVector(triangles),
+            )
+            return len(mesh.cluster_connected_triangles()[1])
+
+        self.assertEqual(pieces(), 1)
+        with mock.patch.object(volume, "SEE_THROUGH", 2.0):
+            self.assertGreater(pieces(), 1)
+
+    def test_a_solid_item_keeps_its_measured_shape(self):
+        views = _outlined(_views(_scene([BOX]), AROUND), [BOX])
+        field = _carve(views)[0]
+        with mock.patch.object(volume, "SEE_THROUGH", 2.0):
+            np.testing.assert_array_equal(field, _carve(views)[0])
 
     def test_outlines_from_one_side_do_not_say_how_far_back_the_item_goes(self):
         truth = _box_volume(*BOX, 0.02)
