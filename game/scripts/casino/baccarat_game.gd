@@ -316,6 +316,7 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	coming = _hold(user_id, spot, amount)
 	_pending += 1
 	var round_id := _round
+	var bets := _bets
 	var bet_id := "bet-" + Api.request_id()
 	var taken: Dictionary = await Casino.bank.call(
 		&"debit", id, amount, "casino_bet", bet_id, round_id
@@ -324,11 +325,20 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	coming[spot] = (coming[spot] as int) - amount
 	if not (taken.ok as bool):
 		if Api.is_outage(taken.status as int):
-			Casino.void_later(user_id, bet_id, round_id)
+			# If the backend took the tokens after all and will not give them
+			# back, the bet is on the round: it is put on the table, so the
+			# round settles it as it does every other bet.
+			var kept_after_all := func(kept: bool) -> void:
+				if kept:
+					_restore(user_id, spot, bet_id, amount, round_id, bets, Casino.KEPT_AFTER_ALL)
+			Casino.void_later(user_id, bet_id, round_id, -1, kept_after_all)
 		return Casino.debit_refusal(taken)
 	if round_id != _round:
 		# The round was called off while the tokens were being taken.
-		Casino.void_later(user_id, bet_id, round_id)
+		var kept_anyway := func(kept: bool) -> void:
+			if kept:
+				Casino.close(round_id, true)
+		Casino.void_later(user_id, bet_id, round_id, -1, kept_anyway)
 		return Casino.refusal("That round was called off. Your tokens are being returned.")
 	# The deal waits for bets on their way (see _run), so a bet whose tokens
 	# were taken is always in the round. The player's bets are looked up
@@ -414,10 +424,17 @@ func take_back_bet(user_id: String, spot: int) -> Dictionary:
 
 
 ## Puts back a bet that a player took off the table and was told was on its
-## way back, when the backend refused to call it off after all: it is still
-## on round `round_id`, whose bets are `bets`, and is settled with it.
+## way back (or was told did not count), when the backend refused to call it
+## off after all: it is still on round `round_id`, whose bets are `bets`, and
+## is settled with it. `message` tells the player so.
 func _restore(
-	user_id: String, spot: int, bet_id: String, amount: int, round_id: String, bets: Dictionary
+	user_id: String,
+	spot: int,
+	bet_id: String,
+	amount: int,
+	round_id: String,
+	bets: Dictionary,
+	message: String = Casino.NOT_BACK_AFTER_ALL
 ) -> void:
 	var id := Server.peer_of(user_id)
 	if round_id == _round:
@@ -429,7 +446,7 @@ func _restore(
 		placed[spot] = (placed.get(spot, 0) as int) + amount
 		bets[user_id] = placed
 	if id != 0:
-		Chat.tell(id, Casino.NOT_BACK_AFTER_ALL % [amount, Baccarat.spot_name(spot)])
+		Chat.tell(id, message % [amount, Baccarat.spot_name(spot)])
 
 
 ## Moves the round on when its phase has run out.
@@ -443,7 +460,11 @@ func _run(now: int) -> void:
 			# is dealt until every bet is either in or refused.
 			if now >= _deadline and _pending == 0:
 				if _bets.is_empty():
+					# A bet still being called off could yet be put back on
+					# this round, which no deal will settle: it is given back.
+					var old := _round
 					_new_round()
+					Casino.close(old, true)
 				else:
 					_deal()
 					_enter(Phase.DEALING, deal_ms)

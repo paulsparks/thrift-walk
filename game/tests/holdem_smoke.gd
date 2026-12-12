@@ -77,6 +77,7 @@ func _ready() -> void:
 	PokerGame.pause_ms = 30
 	PokerGame.house_ms = 10
 	PokerGame.serve()
+	_check_tally()
 	await _check_sitting()
 	await _check_hands()
 	await _check_clock()
@@ -94,6 +95,42 @@ func check(ok: bool, description: String) -> void:
 	if not ok:
 		_failed = true
 		push_error("HOLDEM_SMOKE_FAIL: " + description)
+
+
+## Winnings count as earned only past the best a player's day has come to.
+func _check_tally() -> void:
+	var tally := PokerTally.new()
+	var open: Dictionary[String, int] = {}
+	tally.spent("alice", 20, open)
+	check(tally.earned("alice", 22, open) == 2, "a win counts as earned")
+	tally.spent("alice", 22, open)
+	check(tally.earned("alice", 20, open) == 0, "a loss counts nothing")
+	tally.spent("alice", 20, open)
+	check(tally.earned("alice", 22, open) == 0, "nor does winning it back")
+	tally.spent("alice", 22, open)
+	check(tally.earned("alice", 25, open) == 3, "only what goes past the best")
+	var day := tally.day
+	tally.spent("alice", 25, open)
+	var counted := tally.earned("alice", 30, open)
+	tally.unpay("alice", 30, counted, day)
+	check(tally.earned("alice", 30, open) == 5, "a payment refused counts nothing")
+	# The day turns with chips on the table: they count as bought that day.
+	tally.day = "2000-01-01"
+	check(tally.earned("alice", 33, {"alice": 30}) == 3, "a new day starts from the table")
+	# Eastern time, with summer time from the second Sunday in March to the
+	# first in November (8 March and 1 November in 2026).
+	check(_eastern("2026-01-01T04:59:00") == "2025-12-31", "Eastern in winter")
+	check(_eastern("2026-01-01T05:00:00") == "2026-01-01", "midnight in winter")
+	check(_eastern("2026-03-08T06:59:00") == "2026-03-08", "before summer time")
+	check(_eastern("2026-07-01T03:59:00") == "2026-06-30", "Eastern in summer")
+	check(_eastern("2026-07-01T04:00:00") == "2026-07-01", "midnight in summer")
+	check(_eastern("2026-11-01T05:59:00") == "2026-11-01", "the night summer time ends")
+	check(_eastern("2026-11-02T04:59:00") == "2026-11-01", "winter again")
+
+
+## The Eastern date at a time given in UTC.
+func _eastern(when: String) -> String:
+	return PokerTally.eastern_date(Time.get_unix_time_from_datetime_string(when))
 
 
 ## Cards by name: "As Td" is the ace of spades and the ten of diamonds.
@@ -592,11 +629,15 @@ func _check_all_in() -> void:
 
 ## Three players, two hundred hands, every move by chance. After each hand
 ## the backend holds exactly the chips each player has, and at the end the
-## tokens there were are all there, less what the house kept.
+## tokens there were are all there, less what the house kept. What counts as
+## earned is the most each player was ever up on the day, not every hand's
+## win added up.
 func _check_books() -> void:
 	_bank.balances = {"alice": 5000, "bob": 5000, "cat": 5000}
 	_bank.earned = {}
 	_bank.credits.clear()
+	# A new day for the table as well: the earlier checks' winnings are gone.
+	PokerGame.set("_tally", PokerTally.new())
 	PokerGame.pause_ms = 1
 	var dice := RandomNumberGenerator.new()
 	dice.seed = 8675309
@@ -604,7 +645,8 @@ func _check_books() -> void:
 	var hands := 0
 	var shown := 0
 	var busted := 0
-	var gains: Dictionary[String, int] = {"alice": 0, "bob": 0, "cat": 0}
+	# The most each player has been up, tokens and chips together.
+	var best: Dictionary[String, int] = {"alice": 0, "bob": 0, "cat": 0}
 	var deadline := Time.get_ticks_msec() + 60000
 	var last := _number()
 	while hands < 200 and Time.get_ticks_msec() < deadline:
@@ -626,10 +668,6 @@ func _check_books() -> void:
 		hands += 1
 		rake += hand.rake
 		shown += 1 if hand.shown else 0
-		for index in Poker.SEATS:
-			if hand.dealt[index]:
-				var won := hand.wins[index] - hand.paid[index]
-				gains[_place(index).user_id] += maxi(won, 0)
 		if not await _until(_paid_out):
 			check(false, "hand %d was not paid" % hands)
 			break
@@ -642,6 +680,7 @@ func _check_books() -> void:
 			)
 			check(_bets(user_id) <= 1, "as one bet")
 			all += _held(user_id) + chips
+			best[user_id] = maxi(best[user_id], _held(user_id) + chips - 5000)
 		check(all == 15000 - rake, "hand %d: every token is somewhere" % hands)
 	check(hands == 200, "200 hands were played: %d" % hands)
 	check(
@@ -657,10 +696,11 @@ func _check_books() -> void:
 		while not tail.over:
 			PokerGame.play(_place(tail.turn).user_id, CALL)
 		rake += tail.rake
-		for index in Poker.SEATS:
-			if tail.dealt[index]:
-				gains[_place(index).user_id] += maxi(tail.wins[index] - tail.paid[index], 0)
 		check(await _until(_paid_out), "the last hand is paid")
+		for user_id: String in _users:
+			var place := _seat(user_id)
+			var chips := place.chips if place != null and not place.gone else 0
+			best[user_id] = maxi(best[user_id], _held(user_id) + chips - 5000)
 	for user_id: String in _users:
 		PokerGame.leave_seat(user_id)
 	check(await _until(_settled), "everyone gets up, and is paid")
@@ -668,9 +708,13 @@ func _check_books() -> void:
 	PokerGame.set("_next_at", 1)
 	check(_held("alice") + _held("bob") + _held("cat") == 15000 - rake, "what there was, less rake")
 	for user_id: String in _users:
+		best[user_id] = maxi(best[user_id], _held(user_id) - 5000)
 		check(
-			(_bank.earned.get(user_id, 0) as int) == gains[user_id],
-			"%s earned what they won, hand by hand" % user_id
+			(_bank.earned.get(user_id, 0) as int) == best[user_id],
+			(
+				"%s earned the most they were up: %d, not %d"
+				% [user_id, best[user_id], _bank.earned.get(user_id, 0) as int]
+			)
 		)
 	var keys: Dictionary[String, bool] = {}
 	for credit in _bank.credits:

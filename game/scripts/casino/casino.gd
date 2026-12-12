@@ -66,6 +66,7 @@ const BETS_STAY := "No more bets this round: what is on the table stays there."
 const NOTHING_THERE := "You have nothing on that bet to take back."
 const NOT_BACK := "Those chips could not be taken back just now: they stay on the bet."
 const NOT_BACK_AFTER_ALL := "The bank would not give back the %d you took off %s after all: that bet stays in the round."
+const KEPT_AFTER_ALL := "The bank kept the %d you bet on %s after all: that bet is in the round."
 const UNCONFIRMED := (
 	"The bank did not answer, so that bet does not count. "
 	+ "Any tokens taken for it will be returned."
@@ -483,11 +484,15 @@ func pay(user_id: String, amount: int, stake: int, round_id: String) -> bool:
 
 
 ## Server only. Settles what is left open on a round as lost, in the same
-## patient way.
-func close(round_id: String) -> void:
+## patient way. With `give_back` it is given back instead: for a round that
+## will not be played out, such as one whose only bet the backend would not
+## call off.
+func close(round_id: String, give_back: bool = false) -> void:
 	await voids_done(round_id)
 	while true:
-		var result: Dictionary = await bank.call(&"close_round", round_id)
+		var result: Dictionary = await bank.call(
+			&"refund_round" if give_back else &"close_round", round_id
+		)
 		if (result.ok as bool) or not Api.is_outage(result.status as int):
 			return
 		await get_tree().create_timer(retry_ms / 1000.0).timeout
@@ -538,7 +543,12 @@ func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary
 		_spinning_users.erase(user_id)
 		_spinning_machines.erase(machine)
 		if Api.is_outage(taken.status as int):
-			void_later(user_id, spin_id, spin_id)
+			# The spin is its own round: if the backend keeps the bet, the
+			# round is refunded, as the player is told.
+			var kept_after_all := func(kept: bool) -> void:
+				if kept:
+					close(spin_id, true)
+			void_later(user_id, spin_id, spin_id, -1, kept_after_all)
 		return debit_refusal(taken)
 	var stops := Slots.spin()
 	var payout := Slots.payout(stops, stake)
@@ -626,17 +636,27 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	coming = _hold(user_id, spot, amount)
 	_pending += 1
 	var round_id := _round
+	var bets := _bets
 	var bet_id := "bet-" + Api.request_id()
 	var taken: Dictionary = await bank.call(&"debit", id, amount, "casino_bet", bet_id, round_id)
 	_pending -= 1
 	coming[spot] = (coming[spot] as int) - amount
 	if not (taken.ok as bool):
 		if Api.is_outage(taken.status as int):
-			void_later(user_id, bet_id, round_id)
+			# If the backend took the tokens after all and will not give them
+			# back, the bet is on the round: it is put on the table, so the
+			# round settles it as it does every other bet.
+			var kept_after_all := func(kept: bool) -> void:
+				if kept:
+					_restore(user_id, spot, bet_id, amount, round_id, bets, KEPT_AFTER_ALL)
+			void_later(user_id, bet_id, round_id, -1, kept_after_all)
 		return debit_refusal(taken)
 	if round_id != _round:
 		# The round was called off while the tokens were being taken.
-		void_later(user_id, bet_id, round_id)
+		var kept_anyway := func(kept: bool) -> void:
+			if kept:
+				close(round_id, true)
+		void_later(user_id, bet_id, round_id, -1, kept_anyway)
 		return refusal("That round was called off. Your tokens are being returned.")
 	# The wheel waits for bets on their way (see _run_roulette), so a bet
 	# whose tokens were taken is always in the round. The player's bets are
@@ -722,10 +742,17 @@ func take_back_bet(user_id: String, spot: int) -> Dictionary:
 
 
 ## Puts back a bet that a player took off the table and was told was on its
-## way back, when the backend refused to call it off after all: it is still
-## on round `round_id`, whose bets are `bets`, and is settled with it.
+## way back (or was told did not count), when the backend refused to call it
+## off after all: it is still on round `round_id`, whose bets are `bets`, and
+## is settled with it. `message` tells the player so.
 func _restore(
-	user_id: String, spot: int, bet_id: String, amount: int, round_id: String, bets: Dictionary
+	user_id: String,
+	spot: int,
+	bet_id: String,
+	amount: int,
+	round_id: String,
+	bets: Dictionary,
+	message: String = NOT_BACK_AFTER_ALL
 ) -> void:
 	var id := Server.peer_of(user_id)
 	if round_id == _round:
@@ -737,7 +764,7 @@ func _restore(
 		placed[spot] = (placed.get(spot, 0) as int) + amount
 		bets[user_id] = placed
 	if id != 0:
-		Chat.tell(id, NOT_BACK_AFTER_ALL % [amount, Roulette.spot_name(spot)])
+		Chat.tell(id, message % [amount, Roulette.spot_name(spot)])
 
 
 ## Moves the round on when its phase has run out.
@@ -751,7 +778,11 @@ func _run_roulette(now: int) -> void:
 			# result is not drawn until every bet is either in or refused.
 			if now >= _deadline and _pending == 0:
 				if _bets.is_empty():
+					# A bet still being called off could yet be put back on
+					# this round, which no spin will settle: it is given back.
+					var old := _round
 					_new_round()
+					close(old, true)
 				else:
 					number = Roulette.spin()
 					_enter(Phase.SPINNING, spin_ms)

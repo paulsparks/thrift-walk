@@ -244,6 +244,20 @@ func _check_roulette_outage() -> void:
 	)
 	check((await Casino.take_back_bet("alice", RED)).ok as bool, "which comes off again")
 	check(_held("alice") == 100 and Casino.phase == Casino.Phase.OPEN, "leaving the table empty")
+	# A bet whose answer is lost, which the bank then will not call off: it
+	# holds the tokens, so the bet goes on the table after all.
+	_bank.lose_reply = true
+	_bank.refused_voids = 1
+	var lost := await Casino.place_bet(11, "alice", RED, 5)
+	_bank.lose_reply = false
+	check(_refused(lost, Casino.UNCONFIRMED), "a bet not confirmed")
+	check(
+		await _until(func() -> bool: return Casino.table[RED] == 5),
+		"is put on the table when the bank keeps it"
+	)
+	check(_held("alice") == 95 and Casino.phase == Casino.Phase.BETTING, "and plays")
+	check((await Casino.take_back_bet("alice", RED)).ok as bool, "it comes off like any other")
+	check(_held("alice") == 100 and Casino.phase == Casino.Phase.OPEN, "with its tokens")
 
 
 func _check_baccarat() -> void:

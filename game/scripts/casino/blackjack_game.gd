@@ -50,6 +50,9 @@ class Deal:
 	var deadline := 0
 	var over := false
 	var payout := 0
+	## Tokens for a double or a split that was refused, which the backend
+	## took after all and would not give back: they go back with the payout.
+	var kept := 0
 
 	func staked() -> int:
 		var total := 0
@@ -278,7 +281,13 @@ func start(id: int, user_id: String, stake: int) -> Dictionary:
 	_starting.erase(user_id)
 	if not (taken.ok as bool):
 		if Api.is_outage(taken.status as int):
-			Casino.void_later(user_id, game.round_id + ":bet", game.round_id)
+			# No hand is dealt, so nothing else settles the round: if the
+			# backend keeps the bet, the round is refunded.
+			var round_id := game.round_id
+			var kept_after_all := func(kept: bool) -> void:
+				if kept:
+					Casino.close(round_id, true)
+			Casino.void_later(user_id, round_id + ":bet", round_id, -1, kept_after_all)
 		return Casino.debit_refusal(taken)
 	# Dealt as at a table: a card to the player, one to the dealer, and again.
 	var first := _draw()
@@ -365,7 +374,13 @@ func _raise(id: int, game: Deal, bet_name: String) -> Dictionary:
 	# asking over and over cannot keep a hand open.
 	game.deadline += Time.get_ticks_msec() - asked
 	if Api.is_outage(taken.status as int):
-		Casino.void_later(game.user_id, bet_id, game.round_id)
+		# The hand is played without these tokens. If the backend took them
+		# after all and keeps them, they are paid back with the hand.
+		var stake := game.stake
+		var kept_after_all := func(kept: bool) -> void:
+			if kept:
+				game.kept += stake
+		Casino.void_later(game.user_id, bet_id, game.round_id, -1, kept_after_all)
 	return Casino.debit_refusal(taken)
 
 
@@ -403,8 +418,12 @@ func _finish(game: Deal) -> void:
 			game.hands[index], game.bets[index], game.dealer, game.split
 		)
 	_send(game, true)
-	if game.payout > 0:
-		await Casino.pay(game.user_id, game.payout, game.staked(), game.round_id)
+	# A refused double or split may yet turn out to be held by the backend.
+	await Casino.voids_done(game.round_id)
+	var owed := game.payout + game.kept
+	if owed > 0:
+		# What was kept is given back, not won: it counts as staked.
+		await Casino.pay(game.user_id, owed, game.staked() + game.kept, game.round_id)
 	else:
 		await Casino.close(game.round_id)
 

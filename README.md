@@ -856,8 +856,11 @@ casino. Nothing is asked of the backend during a hand. When a hand ends,
 each player whose chips changed is paid for the chips they now have and buys
 the same chips again, so the backend always holds exactly what each player
 at the table has as of the last finished hand; the next hand waits until that
-is done. What a player wins over what they had counts towards their lifetime
-total, hand by hand.
+is done. Winnings count towards a player's lifetime total only as far as they
+take the player's poker for the day (tokens paid for chips, less tokens paid
+for them) past its best so far, so chips passed back and forth between
+friends count once at most. The game server keeps that count in memory
+(`poker_tally.gd`), so it starts again when the server does.
 
 **How the money is kept safe:**
 

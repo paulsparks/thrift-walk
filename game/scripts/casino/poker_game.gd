@@ -13,6 +13,11 @@ extends Node
 ## chips, and is paid a token for every chip they get up with. At this table
 ## tokens do pass from one player to another: what one wins the others lost.
 ##
+## Winnings count towards a player's lifetime total only as far as they take
+## the player's poker for the day (tokens paid for chips less tokens paid for
+## them) past its best so far. Chips passed back and forth between friends,
+## hand after hand or sitting after sitting, therefore count once at most.
+##
 ## On the backend a player's chips are an open bet, like any other bet in
 ## the casino. After every hand each player whose chips changed is paid for
 ## the chips they now have and buys the same chips again, so the backend
@@ -162,6 +167,11 @@ var _next_at := 0
 var _banking := 0
 # Accounts whose first chips are being bought.
 var _sitting: Dictionary[String, bool] = {}
+# Tokens for chips that were refused, which the backend took after all and
+# would not give back, by the round they are open on: paid back with it.
+var _kept: Dictionary[String, int] = {}
+# What each account's poker has come to today, for its lifetime total.
+var _tally := PokerTally.new()
 var _watched := 0
 
 
@@ -469,6 +479,7 @@ func take_seat(id: int, user_id: String, player: String, buy_in: int) -> Diction
 	_sitting.erase(user_id)
 	place.busy = false
 	if not refused.is_empty():
+		_drop_round(place.round_id)
 		place.clear()
 		_seats_changed()
 		return refused
@@ -599,13 +610,35 @@ func _buy_for(place: Seat, id: int, amount: int) -> Dictionary:
 		&"debit", id, amount, "casino_bet", bet_id, place.round_id
 	)
 	if taken.ok as bool:
+		_tally.spent(user_id, amount, _open_chips())
 		place.banked += amount
 		return {}
 	if Api.is_outage(taken.status as int):
-		Casino.void_later(user_id, bet_id, place.round_id)
+		var round_id := place.round_id
+		var kept_after_all := func(kept: bool) -> void:
+			if kept:
+				_kept[round_id] = (_kept.get(round_id, 0) as int) + amount
+		Casino.void_later(user_id, bet_id, round_id, -1, kept_after_all)
 	if str(taken.code) == "INSUFFICIENT_TOKENS":
 		return Casino.refusal("You do not have enough tokens for those chips.")
 	return Casino.debit_refusal(taken)
+
+
+## Waits until every refused purchase of chips on `round_id` has been called
+## off, and returns the tokens the backend kept for them after all.
+func _kept_on(round_id: String) -> int:
+	await Casino.voids_done(round_id)
+	var kept := _kept.get(round_id, 0) as int
+	_kept.erase(round_id)
+	return kept
+
+
+## A seat's first chips could not be bought, so nothing settles `round_id`:
+## if the backend kept the tokens after all, the round is refunded.
+func _drop_round(round_id: String) -> void:
+	var kept := await _kept_on(round_id)
+	if kept > 0:
+		await Casino.close(round_id, true)
 
 
 ## Pays a player for the chips at their seat and takes the chips away. Their
@@ -615,15 +648,23 @@ func _cash_out(place: Seat) -> void:
 	var id := place.peer
 	var chips := place.chips
 	var round_id := place.round_id
-	var banked := place.banked
+	if user_id == HOUSE or round_id.is_empty():
+		place.chips = 0
+		place.round_id = ""
+		place.banked = 0
+		return
+	# Counted while the seat still holds its chips (see PokerTally.roll).
+	var earned := _tally.earned(user_id, chips, _open_chips())
+	var day := _tally.day
 	place.chips = 0
 	place.round_id = ""
 	place.banked = 0
-	if user_id == HOUSE or round_id.is_empty():
-		return
 	_banking += 1
-	if chips > 0:
-		if not await Casino.pay(user_id, chips, banked, round_id):
+	var kept := await _kept_on(round_id)
+	if chips + kept > 0:
+		# What was kept is given back, not won: it counts as staked.
+		if not await Casino.pay(user_id, chips + kept, chips + kept - earned, round_id):
+			_tally.unpay(user_id, chips, earned, day)
 			_notify(id, NOT_PAID)
 	else:
 		await Casino.close(round_id)
@@ -636,9 +677,14 @@ func _cash_out(place: Seat) -> void:
 func _rebank(place: Seat) -> void:
 	var chips := place.chips
 	var id := place.peer
+	var earned := _tally.earned(place.user_id, chips, _open_chips())
+	var day := _tally.day
 	place.busy = true
 	_banking += 1
-	var paid := await Casino.pay(place.user_id, chips, place.banked, place.round_id)
+	var kept := await _kept_on(place.round_id)
+	var paid := await Casino.pay(place.user_id, chips + kept, chips + kept - earned, place.round_id)
+	if not paid:
+		_tally.unpay(place.user_id, chips, earned, day)
 	place.round_id = ""
 	place.banked = 0
 	var refused := Casino.refusal("Your chips could not be kept on the table.")
@@ -658,6 +704,15 @@ func _rebank(place: Seat) -> void:
 	else:
 		_notify(id, NOT_PAID)
 	_seats_changed()
+
+
+## The tokens open on the backend for each account at the table now.
+func _open_chips() -> Dictionary[String, int]:
+	var open: Dictionary[String, int] = {}
+	for place in _seats:
+		if place.taken() and place.user_id != HOUSE and place.banked > 0:
+			open[place.user_id] = place.banked
+	return open
 
 
 ## Stands the player at a seat up and pays them. The seat stays theirs, and

@@ -782,6 +782,14 @@ func _check_blackjack_trouble() -> void:
 		not (refused.ok as bool) and game.bets[0] == 4 and not game.over, "a double not confirmed"
 	)
 	check(await _until(func() -> bool: return _held("alice") == 96), "has its tokens returned")
+	# Not confirmed, and then the bank will not call it off: it holds those
+	# tokens, so they are given back with what the hand wins.
+	_bank.lose_reply = true
+	_bank.refused_voids = 1
+	refused = await BlackjackGame.play(11, "alice", Blackjack.Action.DOUBLE)
+	_bank.lose_reply = false
+	check(not (refused.ok as bool) and game.bets[0] == 4, "a double the bank keeps")
+	check(await _until(func() -> bool: return game.kept == 4), "is set aside for the hand")
 	# While tokens are being taken nothing else can be done to the hand.
 	_bank.delay = 0.1
 	var slow: Array[Dictionary] = []
@@ -799,7 +807,7 @@ func _check_blackjack_trouble() -> void:
 	_bank.delay = 0.0
 	check(slow[0].ok as bool and game.over and game.hands[0] == _hand("5 6 9"), "and ends the hand")
 	check(game.payout == 16 and await _until(_settled()), "the win is asked for until it is paid")
-	check(_held("alice") == 108 and _bank.failing_credits == 0, "once")
+	check(_held("alice") == 108 and _bank.failing_credits == 0, "once, with the kept double")
 	# A player who has left is paid all the same.
 	BlackjackGame.stacked = _stack("10 6 9 10 K")
 	BlackjackGame.turn_ms = 200
