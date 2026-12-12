@@ -87,6 +87,139 @@ class FootprintTests(unittest.TestCase):
         self.assertAlmostEqual(len(cells) * 0.01**2, 0.6, delta=0.05)
 
 
+def _photo(heading, pitch, roll=0.0, turn=None):
+    """A photo's view record: a camera on a ring around the origin, looking
+    `pitch` degrees down at it, turned `roll` degrees about its own axis, in a
+    world turned by `turn` (whose up is then turn @ +y)."""
+    h, p, r = np.radians([heading, pitch, roll])
+    forward = np.array([-np.sin(h) * np.cos(p), -np.sin(p), -np.cos(h) * np.cos(p)])
+    right = np.cross(forward, [0.0, 1.0, 0.0])
+    right /= np.linalg.norm(right)
+    down = np.cross(forward, right)
+    # Roll: turn the camera's x and y about its z.
+    right, down = (
+        np.cos(r) * right + np.sin(r) * down,
+        -np.sin(r) * right + np.cos(r) * down,
+    )
+    pose = np.eye(4)
+    turn = np.eye(3) if turn is None else turn
+    pose[:3, :3] = turn @ np.column_stack([right, down, forward])
+    pose[:3, 3] = turn @ (-2.0 * forward)
+    return {"world_to_camera": np.linalg.inv(pose)}
+
+
+class CameraUpTests(unittest.TestCase):
+    def test_up_is_square_to_the_photos_sideways(self):
+        tilt = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0]
+        if np.linalg.det(tilt) < 0:
+            tilt[:, 0] *= -1
+        views = [
+            _photo(heading, 35 + heading % 20, 2.0, tilt)
+            for heading in range(0, 360, 45)
+        ]
+        up = pipeline._camera_up(views)
+        self.assertGreater(up @ (tilt @ [0.0, 1.0, 0.0]), np.cos(np.radians(5)))
+
+    def test_a_narrow_arc_from_above_still_finds_up(self):
+        views = [_photo(heading, 50) for heading in (0, 10, 20, 30)]
+        self.assertGreater(pipeline._camera_up(views)[1], 0.999)
+
+    def test_photos_that_disagree_give_no_up(self):
+        # Turned every which way between photos, as a video frame on its side.
+        rolls = (0, 90, 45, -60, 120, -30, 75, 15)
+        views = [_photo(45 * index, 30, roll) for index, roll in enumerate(rolls)]
+        self.assertIsNone(pipeline._camera_up(views))
+
+    def test_without_a_table_the_item_stands_as_photographed(self):
+        tilt = np.linalg.qr(np.random.default_rng(4).normal(size=(3, 3)))[0]
+        if np.linalg.det(tilt) < 0:
+            tilt[:, 0] *= -1
+        views = [_photo(heading, 30, 0.0, tilt) for heading in range(0, 360, 60)]
+        # A tall thin box, upright in the photographed world.
+        rng = np.random.default_rng(5)
+        box = rng.uniform([-0.1, 0.0, -0.1], [0.1, 1.0, 0.1], (2000, 3))
+        stood = pipeline._stand_on_bottom(box @ tilt.T, None, None, views)
+        extent = np.ptp(stood, axis=0)
+        self.assertGreater(extent[1], 4 * max(extent[0], extent[2]))
+        self.assertAlmostEqual(stood[:, 1].min(), 0.0)
+
+
+class MisplacedPhotoTests(unittest.TestCase):
+    """A photo whose outline misses the item the others outline is dropped."""
+
+    K = np.array([[60.0, 0, 32], [0, 60.0, 32], [0, 0, 1]])
+
+    def outlined(self, view, points):
+        """The photo `view` with the outline `points` make in it."""
+        pose = np.asarray(view["world_to_camera"])
+        camera = points @ pose[:3, :3].T + pose[:3, 3]
+        pixels = np.rint((camera @ self.K.T)[:, :2] / camera[:, 2:]).astype(int)
+        mask = np.zeros((64, 64), dtype=np.float32)
+        inside = ((pixels >= 0) & (pixels < 64)).all(axis=1)
+        mask[pixels[inside, 1], pixels[inside, 0]] = 1
+        confidence = np.full((64, 64), 3.0)
+        return dict(
+            view, K=self.K, depth=np.ones((64, 64)), mask=mask, confidence=confidence
+        )
+
+    def setUp(self):
+        rng = np.random.default_rng(6)
+        angle = rng.uniform(0, 2 * np.pi, 20000)
+        self.bottle = np.column_stack(
+            [0.2 * np.cos(angle), rng.uniform(-0.5, 0.5, 20000), 0.2 * np.sin(angle)]
+        )
+        self.views = [
+            self.outlined(_photo(heading, 20), self.bottle)
+            for heading in range(0, 360, 45)
+        ]
+
+    def test_photos_in_place_are_kept(self):
+        self.assertEqual(pipeline._misplaced_photos(self.bottle, self.views), [])
+
+    def test_a_photo_placed_beside_the_item_is_dropped(self):
+        # Taken from straight above, but placed by the reconstruction low down
+        # and off to one side: its outline is a small disc in the middle of
+        # the picture, where the item would show tall towards its edge.
+        above = self.outlined(_photo(0, 89), self.bottle)
+        placed = _photo(100, 5)["world_to_camera"].copy()
+        placed[0, 3] += 0.6
+        self.views.append(dict(above, world_to_camera=placed))
+        # MASt3R trusts that photo's depth nowhere.
+        self.views[-1]["confidence"] = np.ones((64, 64))
+        self.assertEqual(
+            pipeline._misplaced_photos(self.bottle, self.views), [len(self.views) - 1]
+        )
+
+    def test_a_photo_mast3r_trusts_is_kept_although_its_outline_differs(self):
+        # The item turned over between photos: the outline is somewhere else,
+        # but the photo is placed well enough to carve and colour with.
+        above = self.outlined(_photo(0, 89), self.bottle)
+        placed = _photo(100, 5)["world_to_camera"].copy()
+        placed[0, 3] += 0.6
+        self.views.append(dict(above, world_to_camera=placed))
+        self.assertEqual(pipeline._misplaced_photos(self.bottle, self.views), [])
+
+    def test_its_points_and_view_are_left_out(self):
+        self.views.append(
+            dict(self.views[1], world_to_camera=self.views[5]["world_to_camera"])
+        )
+        self.views[-1]["mask"] = np.zeros((64, 64), dtype=np.float32)
+        self.views[-1]["mask"][:8, :8] = 1
+        self.views[-1]["confidence"] = np.ones((64, 64))
+        cameras = [np.linalg.inv(v["world_to_camera"])[:3, 3] for v in self.views]
+        viewpoints = np.repeat(np.array(cameras[-2:]), [100, 50], axis=0)
+        # All on the item's axis, which every photo in place outlines.
+        kept, _, views, seen_from = pipeline._drop_misplaced_photos(
+            np.zeros((150, 3)),
+            np.zeros((150, 3)),
+            self.views,
+            viewpoints,
+        )
+        self.assertEqual(len(views), len(self.views) - 1)
+        self.assertEqual(len(kept), 100)
+        np.testing.assert_allclose(seen_from, viewpoints[:100])
+
+
 class SupportTests(unittest.TestCase):
     def setUp(self):
         import open3d as o3d
@@ -151,6 +284,29 @@ class SupportTests(unittest.TestCase):
         voxel = pipeline._extent(points) / 300
         above = np.array([[0, 0, 2.0], [1, 0, 2.0], [0, 1, 1.5]])
         self.assertIsNone(pipeline._find_support(cloud, voxel, 0.15, above))
+
+    def test_a_mirrored_layer_just_below_is_still_support(self):
+        import open3d as o3d
+
+        # A bottle on a glossy table, which mirrors it into a thin layer
+        # under the table, more of it than SUPPORT_BELOW allows.
+        rng = np.random.default_rng(5)
+        table = np.column_stack(
+            [rng.uniform(-2, 2, (6000, 2)), rng.normal(scale=0.002, size=6000)]
+        )
+        angle = rng.uniform(0, 2 * np.pi, 3000)
+        bottle = np.column_stack(
+            [0.2 * np.cos(angle), 0.2 * np.sin(angle), rng.uniform(0, 2, 3000)]
+        )
+        mirrored = bottle[:1500] * [1, 1, -0.04] - [0, 0, 0.08]
+        points = np.concatenate([table, bottle, mirrored])
+        cloud = o3d.geometry.PointCloud()
+        cloud.points = o3d.utility.Vector3dVector(points)
+        voxel = pipeline._extent(points) / 300
+        self.assertGreater(np.mean(points[:, 2] < -3 * voxel), pipeline.SUPPORT_BELOW)
+        above = np.array([[0, 0, 3.0], [1, 0, 3.0], [0, 1, 2.5]])
+        plane, _ = pipeline._find_support(cloud, voxel, 0.15, above)
+        self.assertGreater(plane[2], 0.99)
 
     def test_no_support_when_no_flat_surface_dominates(self):
         import open3d as o3d

@@ -101,6 +101,7 @@ class ReconstructionSettingsTests(unittest.TestCase):
                 patch.dict(os.environ, {"SCAN_SUBSAMPLE": str(stride)}),
                 patch.dict("sys.modules", modules),
                 patch.object(pipeline, "load_model"),
+                patch.object(pipeline, "check_camera_spread"),
                 patch.object(pipeline, "_alignment_progress"),
                 patch.object(pipeline, "_fast_matching"),
             ):
@@ -139,6 +140,24 @@ class ReconstructionSettingsTests(unittest.TestCase):
             hierarchy.__dict__.pop("distance", None)
             if before is not None:
                 hierarchy.distance = before
+
+    def test_photos_from_one_side_fail_the_scan(self):
+        def looking(degrees):
+            # A camera on a circle around the origin, looking at it.
+            angle = np.radians(degrees)
+            pose = np.eye(4)
+            forward = -np.array([np.sin(angle), 0.0, np.cos(angle)])
+            right = np.cross([0.0, 1.0, 0.0], forward)
+            pose[:3, 0], pose[:3, 1], pose[:3, 2] = right, [0.0, 1.0, 0.0], forward
+            pose[:3, 3] = -forward
+            return pose
+
+        # All the way round, and a narrow arc: both go on.
+        pipeline.check_camera_spread([looking(d) for d in range(0, 360, 40)])
+        pipeline.check_camera_spread([looking(d) for d in (0, 8, 16)])
+        # Every photo from the same side: the player is told to take them again.
+        with self.assertRaisesRegex(RuntimeError, "same side"):
+            pipeline.check_camera_spread([looking(d) for d in (0, 2, 4)])
 
     def test_unsupported_stride_is_rejected(self):
         with patch.dict(os.environ, {"SCAN_SUBSAMPLE": "3"}):

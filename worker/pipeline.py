@@ -38,6 +38,22 @@ MAST3R_DIR = WORKER_DIR / "mast3r"
 MODEL_NAME = "naver/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric"
 IMAGE_SIZE = 512  # MASt3R's native resolution
 MIN_CONFIDENCE = 1.5  # drop points MASt3R is unsure about
+# The least angle between the photos' viewing directions, once MASt3R has
+# placed them, for a scan to go on. Below it MASt3R has put every camera on one
+# side of the item (as with a clear bottle on carpet, 3.9 degrees, though the
+# photos went all the way round), and no model can come of it. Of the test
+# sets, every other one spans 16 degrees or more, and those that work 58 or
+# more.
+MIN_VIEW_SPREAD_DEGREES = 10.0
+# With no table to stand the item on, up is taken from the photos: a phone held
+# upright keeps the photo's left-to-right level however far it tilts down, so
+# up is the direction square to every photo's sideways one. It is trusted when
+# those sideways directions lie this close to one plane (the smallest
+# eigenvalue of their scatter over the middle one). The user's own sets came
+# under 0.1 and their up within 7 degrees of the table's (an item flipped over
+# mid-shoot, 18); two phone captures turned between photos came out at 0.18
+# and 0.24.
+CAMERA_UP_FLATNESS = 0.15
 # Triangle budget for the final model (roughly half as many vertices). Lower is
 # lighter for multiplayer; override per run with e.g. SCAN_TARGET_TRIANGLES=3000.
 TARGET_TRIANGLES = int(os.environ.get("SCAN_TARGET_TRIANGLES", "6000"))
@@ -79,8 +95,13 @@ LOOKED_AT = 0.7
 # item on a small table in a room).
 SUPPORT_SHARE = 0.4
 SUPPORT_SHARE_LOOKED_AT = 0.15
-# Most of the looked-at part that may lie below such a surface.
+# Most of the looked-at part that may lie below such a surface, counting only
+# what lies deeper than this share of the height of what stands on it. The
+# glossy black table under a clear bottle mirrored it into the layer just
+# below (12% of the points, 2% past the depth); of the test sets, those this
+# rejects for what lies below have 20% or more of it past the depth.
 SUPPORT_BELOW = 0.1
+SUPPORT_BELOW_DEPTH = 0.1
 # An item found with fewer points than this, at the scene's scale, is looked
 # for again with only its surroundings.
 ITEM_POINTS = 2000
@@ -88,6 +109,19 @@ ITEM_POINTS = 2000
 # when at least this share of the outlined photos that have it in frame
 # outline it.
 OUTLINED = 0.6
+# A photo MASt3R placed wrongly paints what it shows onto the wrong part of the
+# model and carves with its outline where the item is not. Such a photo's
+# outline, grown by MISPLACED_GROW pixels, covers less than MISPLACED_OUTLINE
+# of what the other photos outline as the item (the top-down shot of a clear
+# jug: 0.32), and MASt3R itself kept under MISPLACED_KEPT of its pixels (that
+# shot: none). Of the test sets' photos, all but a handful MASt3R also all but
+# dropped cover 0.49 or more, and every photo of the oil bottle, tissue box
+# and cannon 0.58 or more. A photo taken after the item was turned over
+# misses the outline too, but is placed well enough to keep.
+MISPLACED_OUTLINE = 0.4
+MISPLACED_KEPT = 0.1
+MISPLACED_GROW = 2
+MISPLACED_SAMPLE = 60_000
 
 # Called with a 0-100 percentage as the pipeline advances.
 ProgressFn = Callable[[int], None]
@@ -391,6 +425,8 @@ def reconstruct_point_cloud(
             matching_conf_thr=5.0,
         )
 
+    check_camera_spread(to_numpy(scene.get_im_poses()))
+
     with stage("dense_points", cuda=True):
         # MASt3R's own cleaning (clean_depth=True), done here so that what it
         # made of each pixel before dropping any is kept as well: the mesher
@@ -429,6 +465,27 @@ def reconstruct_point_cloud(
     if viewpoints is not None:
         viewpoints.append(cameras)
     return all_points, all_colours
+
+
+def check_camera_spread(camera_to_world: Sequence[np.ndarray] | np.ndarray) -> None:
+    """Fail a scan whose photos MASt3R could not place around the item.
+
+    `camera_to_world` holds one 4x4 pose per photo. When the widest angle
+    between any two photos' viewing directions is under
+    MIN_VIEW_SPREAD_DEGREES, the player is told how to take the photos again.
+    """
+    axes = np.asarray(camera_to_world, dtype=np.float64)[:, :3, 2]
+    axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+    spread = float(np.degrees(np.arccos(np.clip((axes @ axes.T).min(), -1.0, 1.0))))
+    log.info("The photos' viewing directions span %.1f degrees", spread)
+    if spread < MIN_VIEW_SPREAD_DEGREES:
+        raise RuntimeError(
+            "The photos could not be placed around the item: they all seem to "
+            "look at it from the same side. Take them again all the way around "
+            "it, with the whole item in every photo at about the same distance, "
+            "on a surface with some pattern or other things nearby (plain "
+            "carpet seen through clear glass is too hard to place)."
+        )
 
 
 def fuse_views(
@@ -495,7 +552,7 @@ def _find_support(
 
     The flat surface must hold more than `least` of the points. With `cameras`
     (Nx3 positions) it must also be one the photos were all taken from above,
-    with next to nothing below it: the item's own flat side is neither.
+    with next to nothing deep below it: the item's own flat side is neither.
     """
     (a, b, c, d), _ = pcd.voxel_down_sample(voxel).segment_plane(
         distance_threshold=voxel * 3, ransac_n=3, num_iterations=2000
@@ -526,11 +583,19 @@ def _find_support(
         flip = len(above) > 0 and np.median(above) < 0
     if flip:  # +normal points at the item
         normal, d, height = -normal, -d, -height
-    if cameras is not None and (
-        np.mean(cameras @ normal + d > 0) < 0.95
-        or np.mean(height < -voxel * 3) > SUPPORT_BELOW
-    ):
-        return None
+    if cameras is not None:
+        # Below counts from a depth tied to what stands on the surface: a
+        # glossy table mirrors the item into a shallow layer under it (and a
+        # black one is measured a little deep), while the rest of an item
+        # whose own top this is reaches far down.
+        above = height[height > voxel * 3]
+        tall = float(np.percentile(above, 95)) if len(above) else 0.0
+        deep = max(voxel * 3, SUPPORT_BELOW_DEPTH * tall)
+        if (
+            np.mean(cameras @ normal + d > 0) < 0.95
+            or np.mean(height < -deep) > SUPPORT_BELOW
+        ):
+            return None
 
     near = height[np.abs(height) < voxel * 3]
     middle = float(np.median(near))
@@ -659,22 +724,51 @@ def _largest_flat_face_up(vertices: np.ndarray) -> np.ndarray | None:
     return normal if vertices.mean(axis=0) @ normal + d >= 0 else -normal
 
 
+def _camera_up(photo_views) -> np.ndarray | None:
+    """Up as the photos had it, or None if they do not agree on it.
+
+    Each photo's sideways direction (its camera's x axis) is level when the
+    phone is held upright, whatever its tilt, so up is the direction square to
+    all of them, signed to match the photos' own up (their camera's -y axis).
+    See CAMERA_UP_FLATNESS.
+    """
+    if not photo_views or len(photo_views) < 3:
+        return None
+    poses = np.array(
+        [
+            np.linalg.inv(np.asarray(v["world_to_camera"], np.float64))
+            for v in photo_views
+        ]
+    )
+    sideways, photo_up = poses[:, :3, 0], -poses[:, :3, 1]
+    values, vectors = np.linalg.eigh(sideways.T @ sideways)
+    if values[0] > CAMERA_UP_FLATNESS * values[1]:
+        return None
+    up = vectors[:, 0]
+    return up if up @ photo_up.sum(axis=0) >= 0 else -up
+
+
 def _stand_on_bottom(
     vertices: np.ndarray,
     support: np.ndarray | None,
     companion: np.ndarray | None = None,
+    photo_views=None,
 ) -> np.ndarray:
     """Turn the item so its bottom faces down, rest it on y=0, centre it in x/z.
 
     glTF is Y-up. The bottom is the table the item stood on if we found one,
-    otherwise the item's biggest flat face.
+    otherwise down as the photos had it, otherwise the item's biggest flat face.
     """
     up = None
     if support is not None:
         normal = support[:3] / np.linalg.norm(support[:3])
         up = normal if vertices.mean(axis=0) @ normal + support[3] >= 0 else -normal
     else:
-        up = _largest_flat_face_up(vertices)
+        up = _camera_up(photo_views)
+        if up is not None:
+            log.info("No table to stand the item on; up is the photos' up")
+        else:
+            up = _largest_flat_face_up(vertices)
 
     if up is not None:
         rotation = _rotation_between(up, np.array([0.0, 1.0, 0.0])).T
@@ -877,6 +971,75 @@ def _outlined(points: np.ndarray, photo_views) -> np.ndarray:
     return covered / np.maximum(shown, 1)
 
 
+def _misplaced_photos(points: np.ndarray, photo_views) -> list[int]:
+    """Indexes of the outlined photos whose outline misses the item.
+
+    Each photo is checked against the item as the other photos outline it: a
+    photo in the right place has nearly all of it inside its own outline,
+    wherever it was taken from, since an outline covers the hidden side too.
+    """
+    from scipy import ndimage
+
+    outlined = [i for i, view in enumerate(photo_views) if "mask" in view]
+    if len(outlined) < 4:
+        return []
+    if len(points) > MISPLACED_SAMPLE:
+        rng = np.random.default_rng(0)
+        points = points[rng.choice(len(points), MISPLACED_SAMPLE, replace=False)]
+    misplaced = []
+    for index in outlined:
+        view = photo_views[index]
+        kept = np.mean(np.asarray(view["confidence"]) > MIN_CONFIDENCE)
+        if kept >= MISPLACED_KEPT:
+            continue
+        others = [photo_views[i] for i in outlined if i != index]
+        item = points[_outlined(points, others) >= OUTLINED]
+        rows, columns = view["depth"].shape
+        K = np.asarray(view["K"], dtype=np.float64)
+        pose = np.asarray(view["world_to_camera"], dtype=np.float64)
+        camera = item @ pose[:3, :3].T + pose[:3, 3]
+        z = np.maximum(camera[:, 2], 1e-12)
+        x = np.rint(K[0, 0] * camera[:, 0] / z + K[0, 2]).astype(np.int64)
+        y = np.rint(K[1, 1] * camera[:, 1] / z + K[1, 2]).astype(np.int64)
+        inside = (camera[:, 2] > 0) & (x >= 0) & (x < columns) & (y >= 0) & (y < rows)
+        if inside.sum() < 100:
+            continue
+        mask = ndimage.binary_dilation(
+            np.asarray(view["mask"]) >= 0.5, iterations=MISPLACED_GROW
+        )
+        if mask[y[inside], x[inside]].mean() < MISPLACED_OUTLINE:
+            misplaced.append(index)
+    # Too many disagreeing photos means the scan, not one photo, is off.
+    if len(outlined) - len(misplaced) < 3 or len(misplaced) * 2 > len(outlined):
+        return []
+    return misplaced
+
+
+def _drop_misplaced_photos(points, colours, photo_views, viewpoints):
+    """Leave out the photos MASt3R placed wrongly, and the points they gave."""
+    misplaced = _misplaced_photos(np.asarray(points), photo_views)
+    if not misplaced:
+        return points, colours, photo_views, viewpoints
+    log.info(
+        "Leaving out photo(s) %s: their outline does not match where the "
+        "other photos place the item",
+        [i + 1 for i in misplaced],
+    )
+    if viewpoints is not None:
+        viewpoints = np.asarray(viewpoints)
+        keep = np.ones(len(viewpoints), dtype=bool)
+        for index in misplaced:
+            pose = np.linalg.inv(np.asarray(photo_views[index]["world_to_camera"]))
+            keep &= ~np.all(np.isclose(viewpoints, pose[:3, 3], atol=1e-5), axis=1)
+        points, colours, viewpoints = (
+            np.asarray(points)[keep],
+            np.asarray(colours)[keep],
+            viewpoints[keep],
+        )
+    photo_views = [view for i, view in enumerate(photo_views) if i not in misplaced]
+    return points, colours, photo_views, viewpoints
+
+
 def _item_cluster(pcd, voxel: float, photo_views=None):
     """Drop stray dots, then keep one connected blob of points: the one the
     photos outline or look at, or the biggest when the photos are not known."""
@@ -1017,7 +1180,7 @@ def build_mesh(
     report(80)
     if dense is not None and support is not None:
         dense["floor"] = (support, level)  # for texturing: what is not the item
-    return _finish_mesh(mesh, support, dense, report)
+    return _finish_mesh(mesh, support, dense, report, photo_views)
 
 
 def _carve_mesh(pcd, corners, support, level, photo_views, device):
@@ -1162,7 +1325,7 @@ def _poisson_mesh(pcd, corners, support, level, report):
     return mesh
 
 
-def _finish_mesh(mesh, support, dense, report):
+def _finish_mesh(mesh, support, dense, report, photo_views=None):
     """Simplify the detailed surface into the light model the game loads."""
     openings = len(_rim_loops(np.asarray(mesh.triangles), len(mesh.vertices)))
     log.info("Surface has %d opening(s) before simplification", openings)
@@ -1207,7 +1370,10 @@ def _finish_mesh(mesh, support, dense, report):
         dense["projection_vertices"] = vertices.copy()
     # Bottom down, resting on y=0, centred in x/z.
     vertices = _stand_on_bottom(
-        np.asarray(vertices), support, dense["vertices"] if dense is not None else None
+        np.asarray(vertices),
+        support,
+        dense["vertices"] if dense is not None else None,
+        photo_views,
     )
     report(85)
     return vertices, triangles, vertex_colours
@@ -1231,6 +1397,10 @@ def build_textured_model(
 ):
     from texture import export_textured_glb
 
+    if photo_views:
+        points, colours, photo_views, viewpoints = _drop_misplaced_photos(
+            points, colours, photo_views, viewpoints
+        )
     dense = {}
     vertices, triangles, _ = build_mesh(
         points,
