@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+import outline
 from diagnostics import log_resources, stage, timed
 
 log = logging.getLogger("pipeline")
@@ -70,6 +71,23 @@ FLOOR_BAND = 0.3
 POISSON_THREADS = int(os.environ.get("SCAN_POISSON_THREADS", "8"))
 if POISSON_THREADS < 1:
     raise ValueError("SCAN_POISSON_THREADS must be positive")
+# Whoever takes the photos keeps the item in frame. A part of the scan counts
+# as looked at when at least this share of the photos have it in frame.
+LOOKED_AT = 0.7
+# Least share of the points the item's table or floor holds: of the whole
+# scan, and of the looked-at part when nothing dominates the whole scan (an
+# item on a small table in a room).
+SUPPORT_SHARE = 0.4
+SUPPORT_SHARE_LOOKED_AT = 0.15
+# Most of the looked-at part that may lie below such a surface.
+SUPPORT_BELOW = 0.1
+# An item found with fewer points than this, at the scene's scale, is looked
+# for again with only its surroundings.
+ITEM_POINTS = 2000
+# With the item outlined in the photos (outline.py): a point is the item's
+# when at least this share of the outlined photos that have it in frame
+# outline it.
+OUTLINED = 0.6
 
 # Called with a 0-100 percentage as the pipeline advances.
 ProgressFn = Callable[[int], None]
@@ -301,6 +319,23 @@ def load_model(device: str):
 
 
 @timed("reconstruction", cuda=True)
+def _restore_hierarchy_distance() -> None:
+    """Let MASt3R's alignment find SciPy's distance functions where it looks.
+
+    MASt3R (worker/mast3r/mast3r/cloud_opt/sparse_ga.py) calls
+    `scipy.cluster.hierarchy.distance.squareform`, which SciPy 1.18 no longer
+    has: `distance` was only ever an import inside that module. It is put
+    back from `scipy.spatial.distance`, where it lives, so MASt3R runs
+    unchanged with any SciPy.
+    """
+    import scipy.cluster.hierarchy as hierarchy
+
+    if not hasattr(hierarchy, "distance"):
+        import scipy.spatial.distance
+
+        hierarchy.distance = scipy.spatial.distance
+
+
 def reconstruct_point_cloud(
     image_files: list[str],
     cache_dir: Path,
@@ -324,8 +359,12 @@ def reconstruct_point_cloud(
     subsample = reconstruction_subsample()
     model = load_model(device)
 
+    from dust3r.cloud_opt.base_opt import clean_pointcloud
     from dust3r.utils.device import to_numpy
+    from dust3r.utils.geometry import inv
     from dust3r.utils.image import load_images
+
+    _restore_hierarchy_distance()
     from mast3r.cloud_opt import sparse_ga
     from mast3r.image_pairs import make_pairs
 
@@ -353,8 +392,17 @@ def reconstruct_point_cloud(
         )
 
     with stage("dense_points", cuda=True):
-        pts3d, _depthmaps, confs = to_numpy(
-            scene.get_dense_pts3d(clean_depth=True, subsample=subsample)
+        # MASt3R's own cleaning (clean_depth=True), done here so that what it
+        # made of each pixel before dropping any is kept as well: the mesher
+        # takes back the pixels it dropped over a hair's difference.
+        pts3d, _depthmaps, raw_confs = scene.get_dense_pts3d(
+            clean_depth=False, subsample=subsample
+        )
+        confs = clean_pointcloud(
+            raw_confs, scene.intrinsics, inv(scene.get_im_poses()), _depthmaps, pts3d
+        )
+        pts3d, _depthmaps, confs, raw_confs = to_numpy(
+            (pts3d, _depthmaps, confs, raw_confs)
         )
     colours = to_numpy(scene.imgs)
     if photo_views is not None:
@@ -370,6 +418,7 @@ def reconstruct_point_cloud(
                 _depthmaps,
                 confs,
                 IMAGE_SIZE,
+                raw_confs,
             )
         )
     report(59)
@@ -434,13 +483,19 @@ def _extent(points: np.ndarray) -> float:
     return float(np.linalg.norm(high - low))
 
 
-def _find_support(pcd, voxel: float) -> tuple[np.ndarray, float] | None:
+def _find_support(
+    pcd, voxel: float, least: float = SUPPORT_SHARE, cameras: np.ndarray | None = None
+) -> tuple[np.ndarray, float] | None:
     """Find the table or floor the item stands on, if one dominates the scan.
 
     Returns (plane, cut). `plane` is (a, b, c, d) with a unit normal pointing
     from the surface towards the item, so `points @ plane[:3] + plane[3]` is the
     height above it. Everything up to `cut` belongs to the surface: a hard table
     is flat and loses very little, a carpet's pile needs more.
+
+    The flat surface must hold more than `least` of the points. With `cameras`
+    (Nx3 positions) it must also be one the photos were all taken from above,
+    with next to nothing below it: the item's own flat side is neither.
     """
     (a, b, c, d), _ = pcd.voxel_down_sample(voxel).segment_plane(
         distance_threshold=voxel * 3, ransac_n=3, num_iterations=2000
@@ -450,7 +505,7 @@ def _find_support(pcd, voxel: float) -> tuple[np.ndarray, float] | None:
     points = np.asarray(pcd.points)
     height = points @ normal + d
     on_plane = np.abs(height) < voxel * 3
-    if on_plane.mean() <= 0.4:  # only if a big flat surface is most of the cloud
+    if on_plane.mean() <= least:  # only if a big flat surface is most of the cloud
         return None
 
     # RANSAC fitted three points; refit to everything it explains.
@@ -460,9 +515,22 @@ def _find_support(pcd, voxel: float) -> tuple[np.ndarray, float] | None:
     refined = axes[:, 0] if axes[:, 0] @ normal >= 0 else -axes[:, 0]
     normal, d = refined, -float(refined @ centre)
     height = points @ normal + d
-    above = height[np.abs(height) >= voxel * 3]
-    if len(above) and np.median(above) < 0:  # +normal points at the item
+    if pcd.has_normals():
+        # The photos show the surface from the side the item is on. Counting
+        # points would get a thin item wrong: more of a floor that is not
+        # quite flat can lie beyond it than there is of the item.
+        towards = np.asarray(pcd.normals)[np.abs(height) < voxel * 3]
+        flip = float(np.median(towards @ normal)) < 0
+    else:
+        above = height[np.abs(height) >= voxel * 3]
+        flip = len(above) > 0 and np.median(above) < 0
+    if flip:  # +normal points at the item
         normal, d, height = -normal, -d, -height
+    if cameras is not None and (
+        np.mean(cameras @ normal + d > 0) < 0.95
+        or np.mean(height < -voxel * 3) > SUPPORT_BELOW
+    ):
+        return None
 
     near = height[np.abs(height) < voxel * 3]
     middle = float(np.median(near))
@@ -770,14 +838,118 @@ def _unfold_flat_areas(
     return relaxed
 
 
-def _largest_cluster(pcd, voxel: float):
-    """Drop stray dots, then keep the biggest connected blob of points."""
+def _in_frame(points: np.ndarray, photo_views) -> tuple[np.ndarray, np.ndarray]:
+    """Per point: the share of the photos that have it in frame, and how near
+    the middle of the frame it is in them (1 at the centre, 0 at the border or
+    outside), averaged over all photos."""
+    share, central = np.zeros(len(points)), np.zeros(len(points))
+    for view in photo_views:
+        rows, columns = view["depth"].shape
+        K = np.asarray(view["K"], dtype=np.float64)
+        pose = np.asarray(view["world_to_camera"], dtype=np.float64)
+        camera = points @ pose[:3, :3].T + pose[:3, 3]
+        z = np.maximum(camera[:, 2], 1e-12)
+        x = np.abs((K[0, 0] * camera[:, 0] / z + K[0, 2]) / columns * 2 - 1)
+        y = np.abs((K[1, 1] * camera[:, 1] / z + K[1, 2]) / rows * 2 - 1)
+        inside = (camera[:, 2] > 0) & (x < 1) & (y < 1)
+        share += inside
+        central += inside * np.clip(1 - np.maximum(x, y), 0.0, 1.0)
+    return share / len(photo_views), central / len(photo_views)
+
+
+def _outlined(points: np.ndarray, photo_views) -> np.ndarray:
+    """Per point: of the outlined photos that have it in frame, the share
+    whose outline of the item covers it. 0 where no such photo shows it."""
+    shown, covered = np.zeros(len(points)), np.zeros(len(points))
+    for view in photo_views:
+        if "mask" not in view:
+            continue
+        rows, columns = view["depth"].shape
+        K = np.asarray(view["K"], dtype=np.float64)
+        pose = np.asarray(view["world_to_camera"], dtype=np.float64)
+        camera = points @ pose[:3, :3].T + pose[:3, 3]
+        z = np.maximum(camera[:, 2], 1e-12)
+        x = np.rint(K[0, 0] * camera[:, 0] / z + K[0, 2]).astype(np.int64)
+        y = np.rint(K[1, 1] * camera[:, 1] / z + K[1, 2]).astype(np.int64)
+        inside = (camera[:, 2] > 0) & (x >= 0) & (x < columns) & (y >= 0) & (y < rows)
+        shown += inside
+        covered[inside] += view["mask"][y[inside], x[inside]] >= 0.5
+    return covered / np.maximum(shown, 1)
+
+
+def _item_cluster(pcd, voxel: float, photo_views=None):
+    """Drop stray dots, then keep one connected blob of points: the one the
+    photos outline or look at, or the biggest when the photos are not known."""
+    outlines = bool(photo_views) and any("mask" in view for view in photo_views)
+    if outlines:
+        # The outlines say which points are the item, however much else of
+        # the scene the photos caught and wherever the item is in them.
+        item = np.where(_outlined(np.asarray(pcd.points), photo_views) >= OUTLINED)[0]
+        if len(item) >= 100:
+            pcd = pcd.select_by_index(item)
+        else:
+            outlines = False
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
     labels = np.asarray(pcd.cluster_dbscan(eps=voxel * 4, min_points=20))
     if labels.size and labels.max() >= 0:
-        largest = np.bincount(labels[labels >= 0]).argmax()
-        pcd = pcd.select_by_index(np.where(labels == largest)[0])
+        blobs = labels >= 0
+        weights = None
+        if photo_views and not outlines:
+            # Whatever else is left of the scene is off to the side in most
+            # photos, however much of it there is.
+            weights = _in_frame(np.asarray(pcd.points), photo_views)[1][blobs] ** 2
+        item = np.bincount(labels[blobs], weights=weights).argmax()
+        pcd = pcd.select_by_index(np.where(labels == item)[0])
     return pcd
+
+
+def _locate_item(pcd, photo_views=None):
+    """Find the item in a scan.
+
+    Returns (points without the item's table or floor, the item's points
+    thinned out, support plane or None, height the support was cut at, voxel).
+    """
+    points = np.asarray(pcd.points)
+    # Pick sizes relative to the cloud, because MASt3R's scale varies per scan.
+    voxel = _extent(points) / 300
+    if voxel <= 0:
+        raise RuntimeError("The reconstructed point cloud has no extent")
+
+    support = None  # plane of the table, if we cut one away
+    level = 0.0
+    found = _find_support(pcd, voxel)
+    if found is None and photo_views:
+        # No table or floor dominates the scan: the item is in a room, on a
+        # shelf, on a hanger. Go by the part of the scan the photos look at.
+        looked_at = np.where(_in_frame(points, photo_views)[0] >= LOOKED_AT)[0]
+        if 500 <= len(looked_at) < len(points):
+            log.info(
+                "No surface dominates the scan; keeping the %.0f%% of it most photos look at",
+                100 * len(looked_at) / len(points),
+            )
+            pcd, points = pcd.select_by_index(looked_at), points[looked_at]
+            voxel = _extent(points) / 300
+            if voxel <= 0:
+                raise RuntimeError("The reconstructed point cloud has no extent")
+            cameras = np.array(
+                [np.linalg.inv(view["world_to_camera"])[:3, 3] for view in photo_views]
+            )
+            found = _find_support(pcd, voxel, SUPPORT_SHARE_LOOKED_AT, cameras)
+    if found is not None:
+        support, level = found
+        height = points @ support[:3] + support[3]
+        pcd = pcd.select_by_index(np.where(height > level)[0])
+        if len(pcd.points) < 500:
+            raise RuntimeError("Nothing was left after removing the support surface")
+        voxel = _extent(np.asarray(pcd.points)) / 300
+        if voxel <= 0:
+            raise RuntimeError("Nothing was left after removing the support surface")
+
+    # Find the item at scene scale first. What is left of the scene around it
+    # (far floor, background) would otherwise decide how finely it is sampled.
+    log.info("Cleaning %d points (voxel %.5f)...", len(pcd.points), voxel)
+    item = _item_cluster(pcd.voxel_down_sample(voxel), voxel, photo_views)
+    return pcd, item, support, level, voxel
 
 
 @timed("build_mesh")
@@ -810,28 +982,26 @@ def build_mesh(
         towards /= np.maximum(np.linalg.norm(towards, axis=1, keepdims=True), 1e-12)
         pcd.normals = o3d.utility.Vector3dVector(towards)
 
-    # Pick sizes relative to the cloud, because MASt3R's scale varies per scan.
-    voxel = _extent(points) / 300
-    if voxel <= 0:
-        raise RuntimeError("The reconstructed point cloud has no extent")
-
-    support = None  # plane of the table, if we cut one away
-    level = 0.0
-    found = _find_support(pcd, voxel)
-    if found is not None:
-        support, level = found
-        height = points @ support[:3] + support[3]
-        pcd = pcd.select_by_index(np.where(height > level)[0])
-        if len(pcd.points) < 500:
-            raise RuntimeError("Nothing was left after removing the support surface")
-        voxel = _extent(np.asarray(pcd.points)) / 300
-        if voxel <= 0:
-            raise RuntimeError("Nothing was left after removing the support surface")
-
-    # Find the item at scene scale first. What is left of the scene around it
-    # (far floor, background) would otherwise decide how finely it is sampled.
-    log.info("Cleaning %d points (voxel %.5f)...", len(pcd.points), voxel)
-    item = _largest_cluster(pcd.voxel_down_sample(voxel), voxel)
+    scan = pcd
+    pcd, item, support, level, voxel = _locate_item(scan, photo_views)
+    corners = np.asarray(item.points)
+    size = float(np.linalg.norm(np.ptp(corners, axis=0))) if len(corners) else 0.0
+    if photo_views and 0 < len(corners) < ITEM_POINTS:
+        # A small item in a wide scene is a handful of points at the scene's
+        # scale, and a floor that MASt3R made slightly domed is not where the
+        # scene's flat one is under it. Look again at the item with only the
+        # floor around it.
+        low, high = corners.min(axis=0) - size, corners.max(axis=0) + size
+        near = np.where(((points >= low) & (points <= high)).all(axis=1))[0]
+        log.info(
+            "The item is small in the scan (%d points); looking again at the %.0f%% around it",
+            len(corners),
+            100 * len(near) / len(points),
+        )
+        if len(near) >= 500:
+            again = _locate_item(scan.select_by_index(near), photo_views)
+            if len(again[1].points) > len(corners):
+                pcd, item, support, level, voxel = again
     if len(item.points) < 500:
         raise RuntimeError("Not enough points left after cleaning the scan")
     report(61)
@@ -942,7 +1112,7 @@ def _poisson_mesh(pcd, corners, support, level, report):
         voxel *= 1.25
         sampled = pcd.voxel_down_sample(voxel)
     report(62)
-    pcd = _largest_cluster(sampled, voxel)
+    pcd = _item_cluster(sampled, voxel)
     log.info("Item has %d points (voxel %.5f)", len(pcd.points), voxel)
     if len(pcd.points) < 500:
         raise RuntimeError("Not enough points left after cleaning the scan")
@@ -1125,6 +1295,8 @@ def run_pipeline(
             viewpoints=viewpoints,
         )
         report(60)
+        if outline.enabled():
+            outline.add_outlines(photo_views, work_dir / "outlines", device)
         build_textured_model(
             points,
             colours,

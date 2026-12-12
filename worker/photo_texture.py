@@ -20,11 +20,16 @@ log = logging.getLogger("pipeline")
 
 
 def make_photo_views(
-    prepared, originals, images, intrinsics, poses, depths, confs, size
+    prepared, originals, images, intrinsics, poses, depths, confs, size, raw_confs=None
 ):
+    """One camera record per photo.
+
+    `confs` are the confidences after MASt3R dropped the pixels that conflict
+    with other photos; `raw_confs`, when given, are the ones from before.
+    """
     views = []
-    for path, original, image, K, pose, depth, confidence in zip(
-        prepared, originals, images, intrinsics, poses, depths, confs, strict=True
+    for index, (path, original, image, K, pose, depth, confidence) in enumerate(
+        zip(prepared, originals, images, intrinsics, poses, depths, confs, strict=True)
     ):
         with Image.open(path) as source:
             width, height = source.size
@@ -50,6 +55,10 @@ def make_photo_views(
                 "confidence": np.asarray(confidence, dtype=np.float32).reshape(actual),
             }
         )
+        if raw_confs is not None:
+            views[-1]["raw_confidence"] = np.asarray(
+                raw_confs[index], dtype=np.float32
+            ).reshape(actual)
     return views
 
 

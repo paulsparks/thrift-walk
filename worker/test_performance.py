@@ -81,8 +81,11 @@ class ReconstructionSettingsTests(unittest.TestCase):
         scene.imgs = [np.ones((1200, 3))]
         scene.get_im_poses.return_value = [np.eye(4)]
         sparse = SimpleNamespace(sparse_global_alignment=MagicMock(return_value=scene))
+        clean = MagicMock(return_value=[np.full(1200, 2.0)])
         modules = {
+            "dust3r.cloud_opt.base_opt": SimpleNamespace(clean_pointcloud=clean),
             "dust3r.utils.device": SimpleNamespace(to_numpy=lambda value: value),
+            "dust3r.utils.geometry": SimpleNamespace(inv=lambda poses: poses),
             "dust3r.utils.image": SimpleNamespace(
                 load_images=MagicMock(return_value=[])
             ),
@@ -110,9 +113,32 @@ class ReconstructionSettingsTests(unittest.TestCase):
                 self.assertEqual(
                     sparse.sparse_global_alignment.call_args.kwargs["subsample"], stride
                 )
+                # The cleaning MASt3R would do is done by the pipeline, which
+                # keeps the confidences from before it for the mesher.
                 scene.get_dense_pts3d.assert_called_with(
-                    clean_depth=True, subsample=stride
+                    clean_depth=False, subsample=stride
                 )
+                self.assertIs(
+                    clean.call_args.args[0], scene.get_dense_pts3d.return_value[2]
+                )
+
+    def test_alignment_finds_scipy_distance(self):
+        import scipy.cluster.hierarchy as hierarchy
+        import scipy.spatial.distance
+
+        before = hierarchy.__dict__.get("distance")
+        hierarchy.__dict__.pop("distance", None)
+        try:
+            # As SciPy 1.18 has it: MASt3R would fail on this name.
+            self.assertFalse(hasattr(hierarchy, "distance"))
+            pipeline._restore_hierarchy_distance()
+            self.assertIs(hierarchy.distance, scipy.spatial.distance)
+            square = np.array([[0.0, 1.0], [1.0, 0.0]])
+            self.assertEqual(hierarchy.distance.squareform(square).tolist(), [1.0])
+        finally:
+            hierarchy.__dict__.pop("distance", None)
+            if before is not None:
+                hierarchy.distance = before
 
     def test_unsupported_stride_is_rejected(self):
         with patch.dict(os.environ, {"SCAN_SUBSAMPLE": "3"}):

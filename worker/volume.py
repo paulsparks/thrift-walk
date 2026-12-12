@@ -36,6 +36,36 @@ EDGE_STEP = 0.03
 MIN_CONFIDENCE = 1.5
 # Softens the grid before the surface is read off it, in cells.
 SMOOTHING_CELLS = 0.7
+# A pixel MASt3R dropped counts as measured again unless it lies more than
+# this many cells in front of what another photo measured. Photos of a plain
+# item differ by a cell or two all over; a stray point is much further out.
+RESTORE_CELLS = 6.0
+# ... or within this many pixels of a silhouette. Thin parts (spokes, rims)
+# are all silhouette, and every extra measurement that is slightly off wears
+# them thinner.
+RESTORE_EDGE_PIXELS = 4
+# A photo may come with the item's outline ("mask", 1 inside). A spot that
+# this many photos show as background is empty, and no place for a measured
+# surface. One photo alone can have a part of the item missing from its
+# outline.
+OUTLINE_MISSES = 2
+# The model must cover the item's outline in every photo. Where carving left
+# it short of one, the photos saw through the item (clear glass does this:
+# they measure its far side, or what stands behind it), and the cells along
+# those lines of sight are solid again as far as the outlines allow. Pixels
+# this far inside an outline are the ones that must be covered.
+OUTLINE_MARGIN = 3
+# Parts of the carved model thinner than about twice this many cells do not
+# count as covering an outline: smoothing and simplifying remove them.
+OUTLINE_THIN = 1
+# Only parts of the outlines' common volume at least twice this many cells
+# thick are made solid again: thin parts (spokes, rims) stay as carved.
+OUTLINE_CORE = 3
+# ... and only where the photos whose outlines hold a cell look at it from
+# well apart. Seen from one side only, outlines say nothing about how far
+# back the item goes. This is the length of those photos' mean direction: 1
+# when they all look the same way, 0 when they look from all round.
+OUTLINE_AROUND = 0.8
 # A photo that sees through more than this share of what the other photos
 # measured (or 2.5 times the typical share) is badly placed or looked at thin
 # parts edge on. Its say on what is empty counts for less.
@@ -45,16 +75,15 @@ SAMPLES_PER_PHOTO = 20_000
 CHUNK = 1 << 21
 
 
-def _prepare(view, tensor):
-    """Depth maps and camera of one photo, as tensors."""
+def _prepare(view, tensor, restored=None):
+    """Depth maps and camera of one photo, as tensors.
+
+    `restored` marks dropped pixels that count as measured after all.
+    """
     import torch
-    import torch.nn.functional as F
 
     def nearest_of(usable):
-        # Unusable pixels must not look like a near surface to their neighbours.
-        far = torch.where(usable, depth, torch.full_like(depth, float("inf")))
-        near = -F.max_pool2d(-far, 3, stride=1, padding=1)
-        return torch.where(torch.isfinite(near), near, torch.zeros_like(far))
+        return _nearest(depth, usable)
 
     depth = tensor(view["depth"])[None, None]
     confidence = tensor(view["confidence"])[None, None]
@@ -65,21 +94,162 @@ def _prepare(view, tensor):
     # what a surer photo measured, by any margin. Such a pixel is no surface,
     # but the photo did see about that far.
     reach = nearest_of(known | (valid & (confidence == 0)))
-    depth = torch.where(known, depth, torch.zeros_like(depth))
+    # Restored pixels say where the surface is. What the photo saw through
+    # still goes by the pixels MASt3R kept: thin parts are easily carved away.
+    surface = known if restored is None else known | (valid & restored[None, None])
+    depth = torch.where(surface, depth, torch.zeros_like(depth))
     # The near side of a silhouette is a real surface, however thin the part.
-    edge = (depth > nearest * (1 + EDGE_STEP)).float()
-    pose = tensor(view["world_to_camera"])
+    edge = (depth > nearest_of(surface) * (1 + EDGE_STEP)).float()
     return {
         "depth": depth,
         "known": known,
-        "measured": known.float(),
+        "measured": surface.float(),
         "nearest": nearest,
         "reach": reach,
         "edge": edge,
+        **({"mask": tensor(view["mask"])[None, None]} if "mask" in view else {}),
+        **_camera(view, tensor),
+    }
+
+
+def _nearest(depth, usable):
+    """Per pixel, the nearest usable depth among it and its eight neighbours.
+
+    0 where none is usable. Both maps are 1x1xHxW.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    # Unusable pixels must not look like a near surface to their neighbours.
+    far = torch.where(usable, depth, torch.full_like(depth, float("inf")))
+    near = -F.max_pool2d(-far, 3, stride=1, padding=1)
+    return torch.where(torch.isfinite(near), near, torch.zeros_like(far))
+
+
+def _camera(view, tensor):
+    pose = tensor(view["world_to_camera"])
+    return {
         "K": tensor(view["K"]),
         "rotation": pose[:3, :3],
         "translation": pose[:3, 3],
     }
+
+
+def _unproject(depth, camera):
+    """World point of every pixel of a depth map (HxW), row by row."""
+    import torch
+
+    height, width = depth.shape
+    ys, xs = torch.meshgrid(
+        torch.arange(height, device=depth.device, dtype=torch.float32),
+        torch.arange(width, device=depth.device, dtype=torch.float32),
+        indexing="ij",
+    )
+    rays = torch.stack([xs, ys, torch.ones_like(xs)], dim=-1).reshape(-1, 3)
+    points = (rays @ torch.linalg.inv(camera["K"]).T) * depth.reshape(-1, 1)
+    return (points - camera["translation"]) @ camera["rotation"]
+
+
+def restore_dropped(views, cell, tensor, up=None, floor=None) -> list:
+    """Per photo, the dropped pixels that were sound measurements (HxW masks).
+
+    MASt3R drops a pixel for lying in front of what a surer photo measured, by
+    any margin at all. On a plain or shiny item the photos' depths differ by a
+    cell or so everywhere, and a third of its surface is dropped that way,
+    leaving too few measurements to average into a smooth face: it comes out
+    lumpy. So a dropped pixel counts again unless it lies clearly in front of
+    something another photo measured, as a stray point does, or sits beside a
+    silhouette. Photos without a record of what MASt3R made of them before
+    dropping get None.
+
+    With `up` (unit vector) and `floor` (height along it), pixels as close to
+    the floor as a stray point may be to a surface stay dropped too: photos
+    disagree on the floor's height more than on anything, and those would
+    come back as scraps of floor around the item's foot.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    cameras, depths, nearest, dropped = [], [], [], []
+    for view in views:
+        depth = tensor(view["depth"])
+        valid = torch.isfinite(depth) & (depth > 0)
+        before = view.get("raw_confidence")
+        if before is None:
+            return [None] * len(views)
+        trusted = valid & (tensor(before) > MIN_CONFIDENCE)
+        cameras.append(_camera(view, tensor))
+        depths.append(torch.where(trusted, depth, torch.zeros_like(depth)))
+        nearest.append(_nearest(depth[None, None], trusted[None, None]))
+        # A silhouette is a step in depth, or the border of what the photo
+        # has a usable depth for.
+        span = 2 * RESTORE_EDGE_PIXELS + 1
+        usable = depths[-1][None, None]
+        far = F.max_pool2d(usable, 3, stride=1, padding=1)
+        near = -F.max_pool2d(-usable, 3, stride=1, padding=1)  # 0 at a border
+        edge = (far > near * (1 + EDGE_STEP)).float()
+        edge = F.max_pool2d(edge, span, stride=1, padding=span // 2)[0, 0] > 0
+        dropped.append(trusted & (tensor(view["confidence"]) == 0) & ~edge)
+
+    restored = []
+    for i, candidates in enumerate(dropped):
+        index = torch.nonzero(candidates.reshape(-1))[:, 0]
+        points = _unproject(depths[i], cameras[i])[index]
+        sound = torch.ones(len(index), dtype=torch.bool, device=index.device)
+        if floor is not None:
+            sound &= points @ up > floor + RESTORE_CELLS * cell
+        for j, camera in enumerate(cameras):
+            if j == i or not len(index):
+                continue
+            z, inside, grid = _project(points, {"depth": depths[j], **camera}, tensor)
+            # In front of everything that photo measured around there. A
+            # photo seeing the surface edge on looks past it a pixel further.
+            other = _lookup(nearest[j], grid)
+            sound &= ~(inside & (other > 0) & (z < other - RESTORE_CELLS * cell))
+        mask = torch.zeros_like(candidates).reshape(-1)
+        mask[index[sound]] = True
+        restored.append(mask.reshape(candidates.shape))
+    log.info(
+        "Dropped pixels counted as measured after all: %d of %d",
+        sum(int(mask.sum()) for mask in restored),
+        sum(int(mask.sum()) for mask in dropped),
+    )
+    return restored
+
+
+def seen_through(views, tensor) -> list:
+    """Per photo, the pixels inside the item's outline whose depth is not the
+    item's: the point they measured is background in other photos' outlines.
+
+    Glass does this (the photo sees what is behind it), and so do reflections
+    and outlines drawn a little too wide. None for a photo without an outline,
+    and for all of them when too few have one to outvote a wrong outline.
+    """
+    import torch
+
+    outlined = [i for i, view in enumerate(views) if "mask" in view]
+    flagged: list = [None] * len(views)
+    if len(outlined) <= OUTLINE_MISSES:
+        return flagged
+    cameras = {i: _camera(views[i], tensor) for i in outlined}
+    masks = {i: tensor(views[i]["mask"])[None, None] for i in outlined}
+    for i in outlined:
+        depth = tensor(views[i]["depth"])
+        valid = torch.isfinite(depth) & (depth > 0)
+        points = _unproject(
+            torch.where(valid, depth, torch.ones_like(depth)), cameras[i]
+        )
+        misses = torch.zeros(len(points), device=points.device)
+        for j in outlined:
+            if j == i:
+                continue
+            _, inside, grid = _project(
+                points, {**cameras[j], "depth": masks[j]}, tensor
+            )
+            misses += (inside & (_lookup(masks[j], grid, "bilinear") < 0.5)).float()
+        own = masks[i][0, 0] >= 0.5
+        flagged[i] = valid & own & (misses >= OUTLINE_MISSES).reshape(depth.shape)
+    return flagged
 
 
 def _project(world, view, tensor):
@@ -109,18 +279,7 @@ def _lookup(image, grid, mode="nearest"):
 
 def _measured(view, to_grid, low, high, floor, margin):
     """World points this photo measured cleanly inside the box."""
-    import torch
-
-    depth = view["depth"]
-    height, width = depth.shape[-2:]
-    ys, xs = torch.meshgrid(
-        torch.arange(height, device=depth.device, dtype=torch.float32),
-        torch.arange(width, device=depth.device, dtype=torch.float32),
-        indexing="ij",
-    )
-    rays = torch.stack([xs, ys, torch.ones_like(xs)], dim=-1).reshape(-1, 3)
-    camera = (rays @ torch.linalg.inv(view["K"]).T) * depth.reshape(-1, 1)
-    world = (camera - view["translation"]) @ view["rotation"]
+    world = _unproject(view["depth"][0, 0], view)
     local = world @ to_grid.T
     keep = view["known"].reshape(-1) & (view["edge"].reshape(-1) == 0)
     keep &= ((local >= low) & (local <= high)).all(dim=1)
@@ -181,6 +340,116 @@ def _smooth(field, sigma):
     return field[0, 0]
 
 
+def _cells(start, stop, shape, device):
+    """Numbers of the cells start..stop and their (i, j, k) positions."""
+    import torch
+
+    index = torch.arange(start, stop, device=device)
+    ijk = torch.stack(
+        [
+            index // (shape[1] * shape[2]),
+            (index // shape[2]) % shape[1],
+            index % shape[2],
+        ],
+        dim=1,
+    )
+    return index, ijk
+
+
+def _cover_outlines(
+    outside,
+    misses,
+    within,
+    towards,
+    prepared,
+    base,
+    shape,
+    cell,
+    to_grid,
+    floor,
+    tensor,
+):
+    """`outside` with the cells solid again that the outlines need.
+
+    A pixel well inside a photo's outline looks at the item, so its line of
+    sight must meet the model somewhere. Where carving emptied all of it, the
+    cells on it that lie deep in the outlines' common volume are solid again,
+    and with them the cells between those and that volume's surface.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    def pooled(cells, radius, sign):
+        """Grown (sign 1) or shrunk (sign -1) by `radius` cells."""
+        grid = sign * cells.float().reshape(1, 1, *shape)
+        grid = F.max_pool3d(grid, 2 * radius + 1, stride=1, padding=radius)
+        return (sign * grid > 0.5).reshape(-1)
+
+    count = outside.numel()
+    device = outside.device
+    above = torch.ones(count, dtype=torch.bool, device=device)
+    if floor is not None:
+        layer = torch.arange(count, device=device) % shape[2]
+        above = base[2] + layer * cell >= floor
+    solid = ~outside & above
+    if OUTLINE_THIN > 0:
+        solid = pooled(solid, int(OUTLINE_THIN), -1)
+    needed = torch.zeros(count, dtype=torch.bool, device=device)
+    bare_pixels = outline_pixels = 0
+    for view in prepared:
+        if "mask" not in view:
+            continue
+        height, width = view["mask"].shape[-2:]
+        scale = tensor([width / 2, height / 2])
+        cover = torch.zeros(height * width, device=device)
+        apart = 1.0
+        for start in range(0, count, CHUNK):
+            index, ijk = _cells(start, min(start + CHUNK, count), shape, device)
+            z, inside, grid = _project((base + ijk * cell) @ to_grid, view, tensor)
+            keep = inside & solid[index]
+            if not keep.any():
+                continue
+            pixel = ((grid[0, 0, keep] + 1) * scale - 0.5).round().long()
+            cover[
+                pixel[:, 1].clamp(0, height - 1) * width
+                + pixel[:, 0].clamp(0, width - 1)
+            ] = 1
+            apart = max(apart, float((view["K"][0, 0] * cell / z[keep]).median()))
+        # Neighbouring cells land `apart` pixels from each other on the photo.
+        reach = int(np.ceil(apart))
+        cover = F.max_pool2d(
+            cover.reshape(1, 1, height, width), 2 * reach + 1, stride=1, padding=reach
+        )
+        margin = int(OUTLINE_MARGIN) + reach
+        core = -F.max_pool2d(
+            -(view["mask"] >= 0.5).float(), 2 * margin + 1, stride=1, padding=margin
+        )
+        bare = ((core > 0.5) & (cover < 0.5)).float()
+        bare_pixels += int(bare.sum())
+        outline_pixels += int((core > 0.5).sum())
+        if not bare.any():
+            continue
+        for start in range(0, count, CHUNK):
+            index, ijk = _cells(start, min(start + CHUNK, count), shape, device)
+            _, inside, grid = _project((base + ijk * cell) @ to_grid, view, tensor)
+            needed[index] |= inside & (_lookup(bare, grid) > 0.5)
+    hull = (misses < OUTLINE_MISSES) & (within >= 2) & above
+    radius = int(OUTLINE_CORE)
+    deep = pooled(hull, radius, -1) if radius > 0 else hull
+    around = towards.norm(dim=1) <= OUTLINE_AROUND * within
+    needed &= outside & deep & around
+    share = 100 * int(needed.sum()) / max(int(deep.sum()), 1)
+    if radius > 0:
+        needed = pooled(needed, radius, 1) & hull & outside
+    log.info(
+        "Outline pixels the carved model left bare: %.1f%%; "
+        "of the outlines' volume made solid again: %.1f%%",
+        100 * bare_pixels / max(outline_pixels, 1),
+        share,
+    )
+    return outside & ~needed
+
+
 @timed("carve_surface", cuda=True)
 def carve_field(
     views,
@@ -218,7 +487,37 @@ def carve_field(
     truncation = TRUNCATION_CELLS * cell
     to_grid = tensor(frame)  # rows are the grid's axes
 
-    prepared = [_prepare(view, tensor) for view in views]
+    through = seen_through(views, tensor)
+    if any(flag is not None for flag in through):
+        # Such a pixel measured nothing of the item and saw through nothing:
+        # between MASt3R's "dropped" (0) and "sure", for both confidences.
+        unsure = np.float32(MIN_CONFIDENCE / 2)
+        cleaned = []
+        for view, flag in zip(views, through, strict=True):
+            if flag is not None:
+                flag = flag.cpu().numpy()
+                view = {
+                    **view,
+                    "confidence": np.where(flag, unsure, view["confidence"]),
+                }
+                if "raw_confidence" in view:
+                    view["raw_confidence"] = np.where(
+                        flag, unsure, view["raw_confidence"]
+                    )
+            cleaned.append(view)
+        views = cleaned
+        log.info(
+            "Pixels inside the item's outline that measured the background: %d",
+            sum(int(flag.sum()) for flag in through if flag is not None),
+        )
+    prepared = [
+        _prepare(view, tensor, restored)
+        for view, restored in zip(
+            views,
+            restore_dropped(views, cell, tensor, to_grid[2], floor),
+            strict=True,
+        )
+    ]
     measured = [
         _measured(view, to_grid, tensor(low), tensor(high), floor, truncation)
         for view in prepared
@@ -229,19 +528,17 @@ def carve_field(
     shells = torch.zeros(count, device=device)  # photos that measured one nearby
     votes = torch.zeros(count, device=device)  # photos that saw through the cell
     hints = torch.zeros(count, device=device)  # ... judging by dropped pixels
+    outlines = any("mask" in view for view in prepared)
+    if outlines:
+        misses = torch.zeros(count, device=device)  # photos showing background
+        within = torch.zeros(count, device=device)  # photos outlining the cell
+        towards = torch.zeros(count, 3, device=device)  # ... their directions
     base = tensor(origin)
     for view, weight in zip(prepared, weights, strict=True):
         for start in range(0, count, CHUNK):
-            index = torch.arange(start, min(start + CHUNK, count), device=device)
-            ijk = torch.stack(
-                [
-                    index // (shape[1] * shape[2]),
-                    (index // shape[2]) % shape[1],
-                    index % shape[2],
-                ],
-                dim=1,
-            )
-            z, inside, grid = _project((base + ijk * cell) @ to_grid, view, tensor)
+            index, ijk = _cells(start, min(start + CHUNK, count), shape, device)
+            world = (base + ijk * cell) @ to_grid
+            z, inside, grid = _project(world, view, tensor)
             near = _lookup(view["nearest"], grid)
             smooth = _lookup(view["depth"], grid, "bilinear")
             # In front of everything nearby: empty, whatever the pixel is.
@@ -258,6 +555,15 @@ def carve_field(
                 & (_lookup(view["measured"], grid, "bilinear") > 0.999)
                 & (signed > -1)
             )
+            if "mask" in view:
+                # Outside the item's outline is background, whatever the
+                # photo measured there.
+                outlined = inside & (_lookup(view["mask"], grid, "bilinear") >= 0.5)
+                shell &= outlined
+                misses[index] += (inside & ~outlined).float()
+                within[index] += outlined.float()
+                ray = world + view["translation"] @ view["rotation"]
+                towards[index] += F.normalize(ray, dim=1) * outlined[:, None]
             # Past pixels MASt3R dropped: a weaker sign of empty space.
             reach = _lookup(view["reach"], grid)
             hint = inside & ~empty & (reach > 0) & (z < reach - truncation)
@@ -272,6 +578,21 @@ def carve_field(
     outside = ((votes >= 2) & (votes >= shells)) | (
         (votes + hints >= 1) & (shells == 0)
     )
+    if outlines:
+        outside |= misses >= OUTLINE_MISSES
+        outside = _cover_outlines(
+            outside,
+            misses,
+            within,
+            towards,
+            prepared,
+            base,
+            shape,
+            cell,
+            to_grid,
+            floor,
+            tensor,
+        )
     field = torch.where(
         outside,
         torch.ones_like(total),

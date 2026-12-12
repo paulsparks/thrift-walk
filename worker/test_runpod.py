@@ -201,6 +201,8 @@ class Image(unittest.TestCase):
                     local = module.split(".")[0] + ".py"
                     if (worker_dir / local).exists():
                         self.assertIn(local, copied, f"{name} imports {local}")
+        # Run as a script by outline.py, so no import names it.
+        self.assertIn("outline_model.py", copied)
 
 
 if __name__ == "__main__":

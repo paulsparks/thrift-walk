@@ -4,6 +4,8 @@
 !worker/pipeline.py
 !worker/blender.py
 !worker/diagnostics.py
+!worker/outline.py
+!worker/outline_model.py
 !worker/photo_texture.py
 !worker/volume.py
 !worker/test_photo_texture.py

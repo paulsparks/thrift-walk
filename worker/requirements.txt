@@ -8,3 +8,8 @@ pillow-heif
 redis
 psycopg[binary]
 scipy
+# BiRefNet (worker/birefnet), which outlines the item in each photo
+timm
+kornia
+safetensors
+huggingface-hub

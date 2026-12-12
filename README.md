@@ -79,7 +79,8 @@ operator set that specific account’s role to Admin and its approved flag to tr
 #### Worker (3D scanning)
 
 Uploaded item photos are turned into `.glb` models by a Python worker in
-`worker/` (MASt3R for reconstruction, Open3D for cleanup and meshing). The web
+`worker/` (MASt3R for reconstruction, BiRefNet for the item's outline in each
+photo, Open3D for cleanup and meshing). The web
 app queues local development jobs in Redis. The Runpod deployment uses PostgreSQL instead. A CUDA GPU is strongly
 recommended; MASt3R on CPU takes minutes per scan. On WSL 2 the GPU comes from
 the Windows NVIDIA driver, so no Linux driver install is needed.
@@ -87,13 +88,17 @@ the Windows NVIDIA driver, so no Linux driver install is needed.
 One-time setup, from the repo root inside `devenv shell`:
 
 ```bash
-# MASt3R (and its DUSt3R submodule), pinned as a git submodule.
+# MASt3R (and its DUSt3R submodule) and BiRefNet, pinned as git submodules.
 git submodule update --init --recursive
 # If your checkout has no worker/mast3r gitlink, install the worker image's pinned revision:
 if [ ! -f worker/mast3r/requirements.txt ]; then
   git clone https://github.com/naver/mast3r.git worker/mast3r
   git -C worker/mast3r checkout f5209afc300cec36239a7ac992263f36847bbba0
   git -C worker/mast3r submodule update --init --recursive
+fi
+if [ ! -f worker/birefnet/models/birefnet.py ]; then
+  git clone https://github.com/ZhengPeng7/BiRefNet.git worker/birefnet
+  git -C worker/birefnet checkout 7982911c8eaf343995f73bf7d73f48a9a0e4fef6
 fi
 
 # PyTorch first. Pick the build that matches your CUDA version from
@@ -112,7 +117,8 @@ survive a restart of the services or of the machine. A relative path starts at
 the repository root for both the web app and the worker; production uses an
 absolute path. Don't point it at `/tmp`: that is cleared on restart, and the
 scanned items in players' inventories would be left without their models. The
-MASt3R model weights download from Hugging Face on first use.
+MASt3R and BiRefNet model weights download from Hugging Face on first use
+(BiRefNet's are 444 MB, at the revision pinned in `worker/outline.py`).
 
 Model size and smoothness can be tuned with environment variables when starting
 the worker, for example `SCAN_TARGET_TRIANGLES=2000 worker-s`:
@@ -126,6 +132,11 @@ the worker, for example `SCAN_TARGET_TRIANGLES=2000 worker-s`:
   side (default 200). More cells did not help on test scans: the depth maps
   disagree by more than a cell already.
 - `SCAN_POISSON_THREADS`: CPU threads for Poisson reconstruction (default 8, minimum 1)
+- `SCAN_OUTLINES`: `1` (default) outlines the item in each photo with BiRefNet
+  and uses the outlines to find and shape it; `0` scans without them, which is
+  also what happens when BiRefNet is not installed or fails (the log says so).
+- `SCAN_OUTLINE_MODEL_PATH`: BiRefNet's `model.safetensors`, or a folder
+  holding it, to use in place of the download.
 - `SCAN_SUBSAMPLE`: MASt3R sampling stride, `8` (default) or `4` (denser,
   more memory/compute). Applied to both alignment and dense-point extraction.
 - `SCAN_PREVIEW_DEVICE`: `AUTO` (default: try OptiX, then CUDA, then CPU),
@@ -214,6 +225,29 @@ anything, which is what keeps stray strands from hanging off the item. Thin
 parts such as wheel spokes come out, with gaps: the photos' depth maps do not
 agree closely enough there to get every one.
 
+Each photo also gets an outline of the item (`worker/outline.py`): BiRefNet,
+a segmentation model, marks the pixels that show the item and not what it
+stands on or among. It runs in a process of its own once MASt3R is done,
+because its code and MASt3R's use the same module names; on an RTX 5070 Ti
+that added 9 to 23 s to a scan of 9 to 20 photos. The outlines are
+used three ways. The item's points are the
+ones most photos outline, wherever the item is in the frame and however much
+else the photos caught, so a bottle on a cluttered counter comes out as the
+bottle. A cell that two photos show as background is empty and takes no
+measured surface, which cuts away neighbours and backdrop. And the model must
+cover the outline in every photo: where carving left it short, the photos saw
+through the item, as they do with clear glass (they measure the far side or
+the label from behind), and the thick parts of what the outlines enclose are
+made solid again. That last step needs photos from well apart; outlines from
+one side say nothing about how far back an item goes. The log lines `Outlined
+the item in N of M photos` and `Outline pixels the carved model left bare:
+...; of the outlines' volume made solid again: ...` show what was done. A
+photo whose outline holds almost nothing or almost everything goes without
+one, and with fewer than three outlined photos none are used. Known limits: a
+thin-walled open container (a cup) comes out filled, thin fabric shot from
+badly matched photos comes out too thick, and an item among others on a shelf
+shot from one side still fails.
+
 Next to the floor the texture is guarded twice. A photo pixel that the photo's
 own depth map places on the floor never colours a part of the item above the
 floor, which stops carpet or table showing up between thin parts; along the
@@ -252,9 +286,10 @@ Rebuild/redeploy the worker image
 to apply code changes; deployment CPU/GPU capacity is not changed by these knobs.
 
 Note that MASt3R's code and weights are released for non-commercial use.
+BiRefNet's code and weights are MIT-licensed.
 
 Python code in `worker/` is formatted and linted with [ruff](https://docs.astral.sh/ruff/)
-(configured in `worker/ruff.toml`; MASt3R is excluded). It's included in the
+(configured in `worker/ruff.toml`; MASt3R and BiRefNet are excluded). It's included in the
 devenv shell, and the recommended VS Code extension formats on save. To run it
 by hand:
 

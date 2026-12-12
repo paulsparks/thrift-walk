@@ -108,6 +108,50 @@ class SupportTests(unittest.TestCase):
         self.assertGreaterEqual(cut, voxel)
         self.assertLess(cut, voxel * 3)  # not the full carpet allowance
 
+    def test_the_cameras_say_which_side_a_thin_item_is_on(self):
+        import open3d as o3d
+
+        # A floor that sags at one end and a mast standing on it: far more
+        # points lie under the floor's plane than above it.
+        rng = np.random.default_rng(3)
+        table = np.column_stack(
+            [rng.uniform(-2, 2, (6000, 2)), rng.normal(scale=0.002, size=6000)]
+        )
+        sag = np.column_stack(
+            [rng.uniform(-2, 2, (1500, 2)), rng.uniform(-0.3, -0.05, 1500)]
+        )
+        mast = np.column_stack(
+            [rng.normal(scale=0.01, size=(300, 2)), rng.uniform(0.05, 0.8, 300)]
+        )
+        points = np.concatenate([table, sag, mast])
+        cloud = o3d.geometry.PointCloud()
+        cloud.points = o3d.utility.Vector3dVector(points)
+        towards = np.array([0.0, 0.0, 3.0]) - points  # every photo from above
+        towards /= np.linalg.norm(towards, axis=1, keepdims=True)
+        cloud.normals = o3d.utility.Vector3dVector(towards)
+        plane, _ = pipeline._find_support(cloud, pipeline._extent(points) / 300)
+        self.assertGreater(plane[2], 0.99)
+
+    def test_a_surface_the_photos_were_taken_around_is_no_support(self):
+        voxel = pipeline._extent(self.points) / 300
+        above = np.array([[0, 0, 2.0], [1, 0, 2.0], [0, 1, 1.5]])
+        self.assertIsNotNone(pipeline._find_support(self.cloud, voxel, 0.15, above))
+        # A flat side of the item itself: photographed from both of its sides.
+        around = np.array([[0, 0, 2.0], [1, 0, 2.0], [0, 1, -1.5]])
+        self.assertIsNone(pipeline._find_support(self.cloud, voxel, 0.15, around))
+
+    def test_a_surface_with_much_below_it_is_no_support(self):
+        import open3d as o3d
+
+        rng = np.random.default_rng(4)
+        under = _unit(rng, 3000) * 0.3 - [0, 0, 0.5]
+        points = np.concatenate([self.points, under])
+        cloud = o3d.geometry.PointCloud()
+        cloud.points = o3d.utility.Vector3dVector(points)
+        voxel = pipeline._extent(points) / 300
+        above = np.array([[0, 0, 2.0], [1, 0, 2.0], [0, 1, 1.5]])
+        self.assertIsNone(pipeline._find_support(cloud, voxel, 0.15, above))
+
     def test_no_support_when_no_flat_surface_dominates(self):
         import open3d as o3d
 
