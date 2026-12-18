@@ -125,12 +125,12 @@
   };
 
   scripts.pnpm-s = {
-    exec = "secretspec run -- pnpm $@";
+    exec = ''secretspec run -- pnpm "$@"'';
     description = "Runs pnpm with secrets injected (via secretspec)";
   };
 
   scripts.worker-s = {
-    exec = "secretspec run -- python run_worker.py $@";
+    exec = ''secretspec run -- python run_worker.py "$@"'';
     description = "Runs the 3D scan worker with secrets injected (run from the repo root)";
   };
 

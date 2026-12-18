@@ -22,6 +22,26 @@ func _check_cleaning() -> void:
 	check(ChatFilter.clean("one\ntwo\tthree\r\nfour", 200) == "one two three four", "one line")
 	var hidden := "a" + char(0x200b) + "b" + char(0x202e) + "c" + char(0xfeff) + "d"
 	check(ChatFilter.clean(hidden, 200) == "abcd", "invisible characters go")
+	var lines := "one" + char(0x2028) + "two" + char(0x2029) + "three"
+	check(ChatFilter.clean(lines, 200) == "one two three", "line separators make one line")
+	for code: int in [0xad, 0x34f, 0x180e, 0x3164, 0xe0041]:
+		var split := "fu" + char(code) + "ck"
+		check(ChatFilter.clean(split, 200) == "fuck", "invisible U+%X goes" % code)
+	var heart := char(0x2764) + char(0xfe0f)
+	check(ChatFilter.clean(heart, 200) == heart, "emoji keep their variation selector")
+	var ideograph := char(0x845b) + char(0xe0100)
+	check(ChatFilter.clean(ideograph, 200) == ideograph, "and so do Chinese characters")
+	# The flags of England, Scotland and Wales are spelled with tag characters.
+	var black_flag := char(0x1f3f4)
+	var scotland := black_flag
+	for letter in "gbsct":
+		scotland += char(0xe0000 + letter.unicode_at(0))
+	scotland += char(0xe007f)
+	check(ChatFilter.clean("Go " + scotland + "!", 200) == "Go " + scotland + "!", "flags stay")
+	var unfinished := black_flag + char(0xe0067) + char(0xe0062) + " hi"
+	check(ChatFilter.clean(unfinished, 200) == black_flag + " hi", "tags with no end go")
+	check(ChatFilter.clean("fu" + scotland.substr(1) + "ck", 200) == "fuck", "tags with no flag go")
+	check(ChatFilter.clean("ab" + scotland, 5) == "ab" + black_flag, "a flag cut short is tidied")
 	check(ChatFilter.clean(" \n\t ", 200).is_empty(), "blank messages are empty")
 	check(ChatFilter.clean("x".repeat(500), 200).length() == 200, "long messages are cut")
 	check(ChatFilter.clean("héllo 你好 🙂", 200) == "héllo 你好 🙂", "other alphabets survive")
@@ -43,6 +63,17 @@ func _check_filter() -> void:
 	check(ChatFilter.mask("spics") == "*****", "the slur's own plural is still masked")
 	check(ChatFilter.mask("") == "", "empty text")
 	check(ChatFilter.mask("…shit…") == "…****…", "punctuation around a word")
+	# A mark or variation selector between letters does not hide a word.
+	for code: int in [0x301, 0xfe0f, 0xe0100]:
+		var marked := "fu" + char(code) + "ck you"
+		check(ChatFilter.mask(marked) == "***** you", "U+%X inside a word" % code)
+	var accented := "cafe" + char(0x301) + " " + char(0x2764) + char(0xfe0f)
+	check(ChatFilter.mask(accented) == accented, "accents and emoji are left alone")
+	var wales := char(0x1f3f4)
+	for letter in "gbwls":
+		wales += char(0xe0000 + letter.unicode_at(0))
+	wales += char(0xe007f)
+	check(ChatFilter.mask("Croeso " + wales) == "Croeso " + wales, "flags are left alone")
 
 
 func _check_allowance() -> void:
@@ -61,6 +92,23 @@ func _check_allowance() -> void:
 		if Chat._spend_allowance(7, later):
 			sent += 1
 	check(sent == Chat.BURST, "the allowance never grows past a burst")
+	# Kept by account: connecting again does not start a player afresh.
+	var start := later + 600000
+	Server._identities[20] = {"userId": "talker"}
+	sent = 0
+	for index in 8:
+		if Chat._spend_allowance(20, start):
+			sent += 1
+	Server._identities.erase(20)
+	Server._identities[21] = {"userId": "talker"}
+	check(not Chat._spend_allowance(21, start + 100), "a new connection has the same allowance")
+	Server._identities.erase(21)
+	check(Casino.allowed(30, start), "the casino keeps one too")
+	# Allowances that have filled up again are forgotten.
+	var allowance: RefCounted = Chat.get("_allowance")
+	Chat._spend_allowance(9, start + 600000)
+	var kept := allowance.call("size") as int
+	check(kept == 1, "full allowances are not kept: %d" % kept)
 
 
 func _check_speaker() -> void:
@@ -127,7 +175,7 @@ func _check_box() -> void:
 
 
 func _check_mutes() -> void:
-	Chat.messages.clear()
+	Chat.clear()
 	Chat._message(42, "aaaa", "Alice", "first")
 	Chat._message(43, "bbbb", "Bob", "second")
 	Chat._message(42, "aaaa", "Alice", "third")
@@ -135,6 +183,16 @@ func _check_mutes() -> void:
 	var listed := Chat.speakers()
 	check(listed.size() == 2, "each speaker is listed once")
 	check(str(listed[0].name) == "Alice" and str(listed[1].name) == "Bob", "most recent first")
+	# Lines scroll out of the chat box's history, but not out of the list.
+	for index in Chat.HISTORY:
+		Chat._notice("notice %d" % index)
+	listed = Chat.speakers()
+	check(listed.size() == 2 and str(listed[1].name) == "Bob", "earlier speakers stay listed")
+	Chat.messages.clear()
+	Chat._message(42, "aaaa", "Alice", "first")
+	Chat._message(43, "bbbb", "Bob", "second")
+	Chat._message(42, "aaaa", "Alice", "third")
+	Chat._notice("a notice")
 	Chat.set_muted("aaaa", "Alice", true)
 	check(Chat.messages.size() == 2, "a muted player's lines disappear")
 	Chat._message(42, "aaaa", "Alice", "ignored")
@@ -150,8 +208,18 @@ func _check_mutes() -> void:
 	Chat.set_muted("aaaa", "Alice", false)
 	Chat._message(42, "aaaa", "Alice", "heard again")
 	check(Chat.messages.size() == 3, "unmuting lets messages through")
-	Chat.clear()
-	check(Chat.messages.is_empty() and Chat.muted.is_empty(), "sign-out forgets everything")
+	Chat.set_muted("bbbb", "Bob", true)
+	# "Return to login" after a dropped connection: the same player may carry on.
+	InputMode.set_mode(InputMode.Mode.LOGIN)
+	check(Chat.messages.is_empty(), "the sign-in screen ends the chat")
+	check(Chat.muted.has("bbbb"), "but keeps the mutes")
+	# Signing out, or a session that ended.
+	Api.clear()
+	check(
+		Chat.messages.is_empty() and Chat.muted.is_empty() and Chat.speakers().is_empty(),
+		"sign-out forgets everything"
+	)
+	InputMode.set_mode(InputMode.Mode.PLAYING)
 
 
 func check(ok: bool, description: String) -> void:

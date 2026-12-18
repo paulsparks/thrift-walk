@@ -15,7 +15,20 @@ import {
 import path from "node:path";
 
 const root = () => path.resolve(process.env.MEDIA_ROOT || ".media");
+// The most images one account may upload in 24 hours. Each save that picks a
+// new picture uploads one, so this is far above what a seller needs; it bounds
+// the disk one account can fill (up to 10 MB an image).
+export const DAILY_UPLOAD_LIMIT = 200;
 export async function upload(req: Request, ownerId: string) {
+    const recent = await db.imageAsset.count({
+        where: { ownerId, createdAt: { gt: new Date(Date.now() - 86400000) } },
+    });
+    if (recent >= DAILY_UPLOAD_LIMIT)
+        fail(
+            429,
+            "UPLOAD_LIMIT",
+            `You can upload ${DAILY_UPLOAD_LIMIT} images in 24 hours. Try again later.`,
+        );
     const bytes = await boundedBody(req, 10 * 1024 * 1024 + 65536);
     let data: FormData;
     try {
@@ -160,4 +173,12 @@ export async function cleanupMedia() {
             await unlink(file);
     }
     await db.marketRate.deleteMany({ where: { expiresAt: { lt: cutoff } } });
+    // Request IDs are kept so a retry gets the first answer. Retries come
+    // within seconds or minutes, so a day-old receipt is no longer needed.
+    await db.marketRequest.deleteMany({ where: { createdAt: { lt: cutoff } } });
+    // A called-off bet's marker only has to outlast the bet's debit, which
+    // reaches the database within seconds of being sent.
+    await db.casinoVoidMarker.deleteMany({
+        where: { createdAt: { lt: cutoff } },
+    });
 }

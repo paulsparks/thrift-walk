@@ -515,6 +515,31 @@ func _check_panels() -> void:
 	check(slots.size() == 1, "the slot panel is shown")
 	check((Tokens.get("_hud") as TokenHud).visible, "the token counter stays in view")
 	check(InputMode.menu_cursor_active(), "the pointer is free for the panel")
+	# A win stands though it is paid after the reels stop, and a spin that
+	# answers after the panel gave up waiting is still shown.
+	var panel := slots[0] as SlotPanel
+	var said := panel.get("_message") as Label
+	var reels := panel.get("_reels") as SlotReels
+	var shows := func(text: String) -> Callable: return func() -> bool: return said.text == text
+	var answer := func(reply: Dictionary) -> void:
+		reply.merge({"ok": true, "machine": panel.get("_machine")})
+		Casino.slot_answered.emit(reply)
+	panel.call("_choose", 10)
+	panel.call("_pull")
+	Tokens._update(0, 40, 0)
+	answer.call({"stops": PackedInt32Array([0, 0, 0]), "bet": 10, "payout": 500})
+	check(await _until(shows.call("You win 500 tokens!") as Callable), "a win is announced")
+	Tokens._update(40, 40, 0)
+	panel.call("_choose", 1)
+	panel.call("_pull")
+	panel.set("_asked", Time.get_ticks_msec() - 21000)
+	await get_tree().process_frame
+	check(said.text.contains("slow to answer"), "the panel stops waiting after 20 seconds")
+	answer.call({"ok": false, "message": "Wait for your last spin to finish."})
+	check(said.text.contains("slow to answer"), "a late refusal is not shown")
+	answer.call({"stops": PackedInt32Array([2, 0, 0]), "bet": 1, "payout": 0})
+	check(reels.turning(), "a spin that answers late is shown")
+	check(await _until(shows.call("No win this time.") as Callable), "with its result")
 	var table := get_tree().get_first_node_in_group("roulette_table") as RouletteTable
 	table.get_node("Body").emit_signal("triggered")
 	await get_tree().process_frame

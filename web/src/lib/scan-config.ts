@@ -6,9 +6,38 @@
 /** Hard limits enforced by POST /api/scan. */
 export const SCAN_MIN_PHOTOS = 3;
 export const SCAN_MAX_PHOTOS = 20;
-// Keep proxyClientMaxBodySize above 200 MiB plus multipart overhead.
 export const SCAN_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export const SCAN_MAX_NAME_LENGTH = 80;
+
+/**
+ * The scan's name: trimmed and cut to SCAN_MAX_NAME_LENGTH characters,
+ * counted as code points like every other text on the site, so an emoji is
+ * never split in half. (Cut to twice that many UTF-16 units first, which
+ * always holds that many code points, so a huge field is not split into
+ * characters.) The database cannot store a NUL character, so those go.
+ */
+export function scanName(value: unknown) {
+    const raw = typeof value === "string" ? value : "";
+    const name = [
+        ...raw
+            .trim()
+            .slice(0, SCAN_MAX_NAME_LENGTH * 2)
+            .replaceAll("\0", ""),
+    ]
+        .slice(0, SCAN_MAX_NAME_LENGTH)
+        .join("")
+        .trim();
+    return name || "Untitled item";
+}
+
+/**
+ * The largest upload body POST /api/scan reads: every photo at its limit,
+ * plus room for the form around them. /api/scan skips proxy.ts (see its
+ * matcher); keep the Caddy upload limit in deploy/Caddyfile (215MB) above
+ * this.
+ */
+export const SCAN_MAX_UPLOAD_BYTES =
+    SCAN_MAX_PHOTOS * SCAN_MAX_PHOTO_BYTES + 1024 * 1024;
 
 /**
  * Admission limits, checked by POST /api/scan before anything is saved.

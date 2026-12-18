@@ -5,6 +5,9 @@ signal cancel_placement
 ## A finger dragged across the view, by this many pixels, to look around.
 signal look(relative: Vector2)
 enum Mode { LOGIN, CONNECTING, PLAYING, PAUSE, STORE, PLACING, DETAILS, STALL, CHAT, CASINO }
+## The menus opened from the mall. Each has a Close button, and while the
+## pointer is locked a drawn cursor (MenuCursor) stands in for the real one.
+const PANELS: Array[Mode] = [Mode.STORE, Mode.DETAILS, Mode.STALL, Mode.CASINO]
 ## Godot's web backend treats chorded-button pointermove events as mouse motion.
 ## Filter those before the engine consumes potentially stale Firefox deltas.
 ## https://github.com/godotengine/godot/issues/118908
@@ -69,7 +72,7 @@ func handheld() -> bool:
 
 
 func menu_cursor_active() -> bool:
-	return mode in [Mode.STORE, Mode.DETAILS, Mode.STALL, Mode.CASINO]
+	return mode in PANELS
 
 
 func _uses_pointer_lock(next: Mode) -> bool:

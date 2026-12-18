@@ -5,10 +5,14 @@ const nextConfig: NextConfig = {
     // Allow an isolated build directory for development smoke tests.
     distDir: process.env.NEXT_DIST_DIR || ".next",
     experimental: {
-        // proxy.ts runs on every request, and Next only buffers the first 10 MB
-        // of a request body by default. A scan upload (up to 20 phone photos) can be
-        // larger, and anything over the limit is silently truncated.
-        proxyClientMaxBodySize: "300mb",
+        // Next reads the whole body of every non-GET request that proxy.ts
+        // sees into memory, up to this size, before the route runs (anything
+        // over it is silently cut off). That happens before anyone is signed
+        // in, so keep it small. The large uploads (POST /api/scan, POST
+        // /api/market/upload and /api/scan-transfer/*) skip proxy.ts (see its
+        // matcher) and stream their bodies instead. Caddy refuses larger
+        // bodies first (deploy/Caddyfile).
+        proxyClientMaxBodySize: "1mb",
     },
 };
 

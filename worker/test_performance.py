@@ -166,6 +166,11 @@ class ReconstructionSettingsTests(unittest.TestCase):
 
 
 class TimingTests(unittest.TestCase):
+    def test_reconstruction_stage_times_the_reconstruction(self):
+        # timed() wraps with functools.wraps, which leaves __wrapped__ behind.
+        self.assertTrue(hasattr(pipeline.reconstruct_point_cloud, "__wrapped__"))
+        self.assertFalse(hasattr(pipeline._restore_hierarchy_distance, "__wrapped__"))
+
     def test_failure_is_logged_without_swallowing_error(self):
         with self.assertLogs("pipeline", level="INFO") as logs:
             with self.assertRaisesRegex(ValueError, "broken"):
@@ -174,6 +179,45 @@ class TimingTests(unittest.TestCase):
         self.assertIn('"outcome": "error"', logs.output[0])
         self.assertIn('"wall_seconds":', logs.output[0])
         self.assertIn('"cpu_seconds":', logs.output[0])
+
+
+class InputTests(unittest.TestCase):
+    def test_unreadable_photo_is_named_by_position_not_path(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            good = folder / "01.jpg"
+            Image.new("RGB", (8, 8)).save(good)
+            broken = folder / "02.jpg"
+            broken.write_bytes(b"not a photo")
+            with self.assertLogs("pipeline", level="WARNING"):
+                with self.assertRaisesRegex(ValueError, "Photo 2 could not be read") as raised:
+                    pipeline.prepare_images([good, broken], folder / "work")
+            self.assertNotIn(tmp, str(raised.exception))
+
+
+class ScratchTests(unittest.TestCase):
+    def test_each_run_has_its_own_scratch_folder_and_removes_only_that(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            # Left behind by an earlier run that was killed, or still in use.
+            (job / "work").mkdir(parents=True)
+            used = []
+
+            def prepare(_paths, work_dir):
+                used.append(work_dir.parent)
+                self.assertTrue(work_dir.parent.is_dir())
+                raise ValueError("stop")
+
+            with patch.object(pipeline, "prepare_images", side_effect=prepare):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        pipeline.run_pipeline(["a", "b", "c"], job / "model.glb")
+            self.assertEqual(len(set(used)), 2)
+            self.assertNotIn(job / "work", used)
+            self.assertTrue((job / "work").is_dir())
+            self.assertFalse(any(folder.exists() for folder in used))
 
 
 class MeshDetailTests(unittest.TestCase):

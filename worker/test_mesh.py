@@ -4,6 +4,7 @@ import unittest
 
 import numpy as np
 
+import outline
 import pipeline
 
 
@@ -198,6 +199,22 @@ class MisplacedPhotoTests(unittest.TestCase):
         placed[0, 3] += 0.6
         self.views.append(dict(above, world_to_camera=placed))
         self.assertEqual(pipeline._misplaced_photos(self.bottle, self.views), [])
+
+    def test_never_leaves_too_few_outlined_photos(self):
+        # Outlines are only used with at least outline.MIN_PHOTOS of them
+        # (outline.add_outlines). Leaving photos out must not go below that.
+        above = self.outlined(_photo(0, 89), self.bottle)
+        placed = _photo(100, 5)["world_to_camera"].copy()
+        placed[0, 3] += 0.6
+        wrong = dict(above, world_to_camera=placed, confidence=np.ones((64, 64)))
+        for good in ([0, 4], [0, 3, 6]):
+            for count in (1, 2):
+                with self.subTest(good=len(good), wrong=count):
+                    views = [self.views[i] for i in good] + [wrong] * count
+                    dropped = pipeline._misplaced_photos(self.bottle, views)
+                    self.assertGreaterEqual(
+                        len(views) - len(dropped), outline.MIN_PHOTOS
+                    )
 
     def test_its_points_and_view_are_left_out(self):
         self.views.append(

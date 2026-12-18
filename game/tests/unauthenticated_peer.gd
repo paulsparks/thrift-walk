@@ -16,6 +16,8 @@ func _ready() -> void:
 	)
 	await get_tree().create_timer(1).timeout
 	assert(get_tree().current_scene.find_children("Player_*", "", false, false).is_empty())
+	# The server does not tell a connection about anyone else who is connected.
+	assert(multiplayer.get_peers() == PackedInt32Array([1]))
 	Server._admit.rpc_id(1, "0".repeat(64))
 	await get_tree().create_timer(2).timeout
 	assert(peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED)

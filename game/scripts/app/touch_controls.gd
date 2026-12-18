@@ -143,7 +143,9 @@ func _layout() -> bool:
 		var top := MARGIN + 30
 		next["pause"] = _button(Vector2(size.x - MARGIN - 30, top), 30, "II")
 		next["bag"] = _button(Vector2(size.x - MARGIN - 104, top), 30, "BAG")
-		next["chat"] = _button(Vector2(size.x - MARGIN - 178, top), 30, "CHAT")
+		# Chat opens only from play (Chat.open_input), not while placing.
+		if InputMode.mode == InputMode.Mode.PLAYING:
+			next["chat"] = _button(Vector2(size.x - MARGIN - 178, top), 30, "CHAT")
 		if _can_fullscreen:
 			next["full"] = _button(
 				Vector2(size.x - MARGIN - 252, top), 30, "EXIT" if _fullscreen else "FULL"

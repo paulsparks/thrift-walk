@@ -46,6 +46,8 @@ signal told(message: String)
 ## How a seat stands in what the server tells clients.
 enum SeatState { EMPTY, WAITING, PLAYING, FOLDED }
 
+const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
+
 # A player must stand this close to the middle of the table to sit at it.
 const REACH := 4.5
 ## The house's player, where a seat has an account.
@@ -142,6 +144,7 @@ var house_plays := Callable()
 ##   "over"     the hand is finished, and then "results" says how the pots
 ##              went (see PokerRound.results) and "rake" what the house kept
 ##   "hand"     which hand this is, counted from when the server started
+##   "moves"    moves made so far in it (see PokerRound.moves)
 var table: Dictionary = {}
 ## Client: this player's seat, or -1 if they are not sitting; and their own
 ## two cards, if they were dealt in.
@@ -203,10 +206,11 @@ func add_chips(amount: int) -> void:
 		_buy.rpc_id(1, amount)
 
 
-## Asks the server to do `action` (Poker.Action) for this player's turn.
+## Asks the server to do `action` (Poker.Action) for this player's turn: the
+## turn the table last showed, which the server checks is still on.
 func act(action: int) -> void:
 	if _asking():
-		_act.rpc_id(1, action)
+		_act.rpc_id(1, action, table.get("hand", -1), table.get("moves", -1))
 
 
 ## Tells the server this player is getting up from the table. A hand they
@@ -328,7 +332,8 @@ static func checked_state(state: Dictionary) -> Dictionary:
 		"over": state.get("over") is bool and (state.over as bool),
 		"rake": maxi(Casino.whole(state.get("rake"), 0), 0),
 		"results": results,
-		"hand": maxi(Casino.whole(state.get("hand"), 0), 0)
+		"hand": maxi(Casino.whole(state.get("hand"), 0), 0),
+		"moves": maxi(Casino.whole(state.get("moves"), 0), 0)
 	}
 
 
@@ -425,9 +430,16 @@ func _buy(amount: Variant = null) -> void:
 	)
 
 
+## `hand` and `moves`: the turn the client meant (see `act`). A client from
+## before they were sent leaves them out, and is not checked.
 @rpc("any_peer", "reliable")
-func _act(action: Variant = null) -> void:
-	_answer(func(id: int) -> Dictionary: return play(Server.user_of(id), Casino.whole(action)))
+func _act(action: Variant = null, hand: Variant = null, moves: Variant = null) -> void:
+	_answer(
+		func(id: int) -> Dictionary:
+			return play(
+				Server.user_of(id), Casino.whole(action), Casino.whole(hand), Casino.whole(moves)
+			)
+	)
 
 
 @rpc("any_peer", "reliable")
@@ -442,19 +454,22 @@ func _answer(request: Callable, at_table: bool = true) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not Server.in_world(id):
+	if not at_table:
+		# Getting up: always heard, even while the player's session is being
+		# checked again (it only pays them for their chips), or a player
+		# whose prompt has closed would be left sitting at the table.
+		if CasinoPeers.present(id):
+			_reply.rpc_id(id, await request.call(id) as Dictionary)
+		return
+	if not CasinoPeers.hears(id, func(answer: Dictionary) -> void: _reply.rpc_id(id, answer)):
 		return
 	var reply := Casino.refusal(Casino.TOO_FAST)
-	if not at_table:
-		# Getting up: always heard, or a player whose prompt has closed
-		# would be left sitting at the table.
-		reply = await request.call(id)
-	elif Casino.allowed(id):
+	if Casino.allowed(id):
 		if Casino.near(id, _table(), REACH):
 			reply = await request.call(id)
 		else:
 			reply = Casino.refusal("Walk up to the poker table to play.")
-	if Server.in_world(id):
+	if CasinoPeers.present(id):
 		_reply.rpc_id(id, reply)
 
 
@@ -543,13 +558,18 @@ func _no_chips(index: int, amount: int) -> String:
 
 
 ## Server only. Does `action` (Poker.Action) for the seated player, if it is
-## their turn.
-func play(user_id: String, action: int) -> Dictionary:
+## their turn. With `hand` (0 or more), only if it is still the turn they
+## saw: hand number `hand` with `moves` made in it.
+func play(user_id: String, action: int, hand: int = -1, moves: int = -1) -> Dictionary:
 	var index := _seat_of(user_id)
 	if index == -1:
 		return Casino.refusal("Sit down to play.")
 	if not _playing() or _round.turn != index:
 		return Casino.refusal("It is not your turn.")
+	if hand >= 0 and (hand != _hand or moves != _round.moves):
+		# Their time for the move they meant ran out, and the play has come
+		# round to them again since.
+		return Casino.refusal("That turn is over. Look at the table and move again.")
 	if action not in [Poker.Action.FOLD, Poker.Action.CALL, Poker.Action.RAISE]:
 		return Casino.refusal("There is no such move.")
 	if not _round.act(index, action):
@@ -700,6 +720,9 @@ func _rebank(place: Seat) -> void:
 	place.chips = 0
 	place.gone = true
 	if paid:
+		# Nothing else settles the round they were to be bought on: if the
+		# backend took the tokens after all and keeps them, it is refunded.
+		_drop_round(place.round_id)
 		_notify(id, "You were paid for your chips and stood up. " + str(refused.message))
 	else:
 		_notify(id, NOT_PAID)
@@ -748,7 +771,7 @@ func _stand(index: int, reason: String = "") -> void:
 
 
 func _notify(id: int, message: String) -> void:
-	if id != 0 and Server.in_world(id):
+	if CasinoPeers.present(id):
 		_tell.rpc_id(id, message)
 
 
@@ -759,7 +782,7 @@ func _watch() -> void:
 		var place := _seats[index]
 		if not place.taken() or place.gone or place.busy or place.user_id == HOUSE:
 			continue
-		if not Server.in_world(place.peer) or Server.user_of(place.peer) != place.user_id:
+		if not CasinoPeers.present(place.peer) or Server.user_of(place.peer) != place.user_id:
 			_stand(index)
 		elif not Casino.near(place.peer, table_node, REACH + 1.5):
 			_stand(index, "You walked away from the table and were paid for your chips.")
@@ -899,7 +922,7 @@ func _end_hand() -> void:
 func _send(only: int = 0) -> void:
 	var state := public_state()
 	var peers: Array[int] = [only]
-	for peer: int in peers if only != 0 else Server.ready_peers():
+	for peer: int in peers if only != 0 else CasinoPeers.audience():
 		var index := _seat_of(Server.user_of(peer))
 		if index == -1:
 			_state.rpc_id(peer, state)
@@ -943,6 +966,7 @@ func public_state() -> Dictionary:
 	state["board"] = hand.board()
 	state["pot"] = hand.pot()
 	state["turn"] = hand.turn
+	state["moves"] = hand.moves
 	state["over"] = hand.over
 	if hand.over:
 		state["rake"] = hand.rake

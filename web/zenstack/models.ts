@@ -13,6 +13,10 @@ import type {
 import { type SchemaType as $Schema, schema as $schema } from "./schema";
 export type User = $ModelResult<$Schema, "User">;
 export type ApprovalCode = $ModelResult<$Schema, "ApprovalCode">;
+export type NewsletterSubscriber = $ModelResult<
+    $Schema,
+    "NewsletterSubscriber"
+>;
 export type Session = $ModelResult<$Schema, "Session">;
 export type Account = $ModelResult<$Schema, "Account">;
 export type Verification = $ModelResult<$Schema, "Verification">;
@@ -30,6 +34,7 @@ export type WorldRevision = $ModelResult<$Schema, "WorldRevision">;
 export type TokenAccount = $ModelResult<$Schema, "TokenAccount">;
 export type TokenLedgerEntry = $ModelResult<$Schema, "TokenLedgerEntry">;
 export type CasinoBet = $ModelResult<$Schema, "CasinoBet">;
+export type CasinoVoidMarker = $ModelResult<$Schema, "CasinoVoidMarker">;
 export type ScanJob = $ModelResult<$Schema, "ScanJob">;
 export type ScanCompletion = $ModelResult<$Schema, "ScanCompletion">;
 export type ScanRunpodDispatch = $ModelResult<$Schema, "ScanRunpodDispatch">;

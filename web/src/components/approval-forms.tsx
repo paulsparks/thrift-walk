@@ -1,23 +1,29 @@
 "use client";
 
+import { IconCheck, IconCopy, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useActionState, useState } from "react";
 
+import { FormError, SubmitButton } from "@/app/(auth)/_components/fields";
 import {
     deleteApprovalCode,
     generateApprovalCode,
     submitApprovalCode,
 } from "@/lib/approval-actions";
 
+/** The invite code form on /approval, for a signed-in, unapproved account. */
 export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
     const [error, action, pending] = useActionState(
         submitApprovalCode.bind(null, redirectTo),
         "",
     );
     return (
-        <form action={action} className="grid gap-4">
-            <label className="fieldset">
-                <span className="fieldset-legend">Six-digit approval code</span>
+        <form action={action} className="flex flex-col gap-5">
+            <div className="flex flex-col gap-1.5">
+                <label htmlFor="approval-code" className="font-semibold">
+                    Invite code
+                </label>
                 <input
+                    id="approval-code"
                     name="code"
                     type="text"
                     inputMode="numeric"
@@ -25,97 +31,181 @@ export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
                     minLength={6}
                     maxLength={6}
                     autoComplete="one-time-code"
-                    className="input w-full"
+                    aria-describedby="approval-code-hint"
+                    className="input h-14 w-full border-base-content/70 text-center font-sign text-2xl tracking-[0.5em]"
                     required
                 />
-            </label>
-            {error && <p role="alert">{error}</p>}
-            <button
-                type="submit"
-                disabled={pending}
-                className="btn btn-primary"
-            >
-                Approve my account
-            </button>
+                <p id="approval-code-hint" className="text-sm opacity-80">
+                    Six digits.
+                </p>
+            </div>
+            <FormError message={error} />
+            <SubmitButton
+                busy={pending}
+                label="Approve my account"
+                busyLabel="Checking code…"
+            />
         </form>
     );
 }
 
-function ApprovalCodeRow({ code }: { code: string }) {
+function CopyButton({ code }: { code: string }) {
+    const [copied, setCopied] = useState(false);
     const [message, setMessage] = useState("");
-    const [error, remove, pending] = useActionState(
-        deleteApprovalCode.bind(null, code),
-        "",
-    );
     async function copy() {
         try {
             await navigator.clipboard.writeText(code);
-            setMessage("Copied");
+            setCopied(true);
+            setMessage(`Copied ${code}`);
+            setTimeout(() => setCopied(false), 2000);
         } catch {
             setMessage("Clipboard unavailable. Select the code to copy it.");
         }
     }
     return (
-        <li className="border-base-300 border-t py-2">
+        <>
+            <button
+                type="button"
+                className="btn btn-ghost-outline btn-sm border-base-content max-sm:h-11 max-sm:min-w-11"
+                onClick={copy}
+                aria-label={`Copy code ${code}`}
+            >
+                {copied ? (
+                    <IconCheck size={16} aria-hidden="true" />
+                ) : (
+                    <IconCopy size={16} aria-hidden="true" />
+                )}
+                <span className="max-sm:sr-only">
+                    {copied ? "Copied" : "Copy"}
+                </span>
+            </button>
+            <span role="status" className="sr-only">
+                {message}
+            </span>
+            {message && !copied && (
+                <span
+                    className="order-last basis-full text-sm"
+                    aria-hidden="true"
+                >
+                    {message}
+                </span>
+            )}
+        </>
+    );
+}
+
+function ApprovalCodeRow({ code, isNew }: { code: string; isNew: boolean }) {
+    const [error, remove, pending] = useActionState(
+        deleteApprovalCode.bind(null, code),
+        "",
+    );
+    return (
+        <li className="border-base-content/20 border-t-2 py-3 first:border-t-0">
             <form action={remove} className="flex flex-wrap items-center gap-2">
-                <code className="mr-auto select-all text-lg tabular-nums">
+                <code className="mr-auto select-all font-sign text-2xl font-bold tracking-[0.25em] tabular-nums">
                     {code}
                 </code>
-                <button
-                    type="button"
-                    className="btn btn-sm max-sm:h-11"
-                    onClick={copy}
-                    aria-label={`Copy code ${code}`}
-                >
-                    Copy
-                </button>
+                {isNew && (
+                    <span className="badge badge-secondary font-sign font-bold uppercase">
+                        New
+                    </span>
+                )}
+                <CopyButton code={code} />
                 <button
                     type="submit"
-                    className="btn btn-sm btn-error btn-outline max-sm:h-11"
+                    className="btn btn-ghost-outline btn-sm border-base-content hover:border-error hover:bg-error hover:text-error-content max-sm:h-11 max-sm:min-w-11"
                     disabled={pending}
                     aria-label={`Delete code ${code}`}
                 >
-                    Delete
+                    {pending ? (
+                        <span
+                            className="loading loading-spinner loading-xs"
+                            aria-hidden="true"
+                        />
+                    ) : (
+                        <IconTrash size={16} aria-hidden="true" />
+                    )}
+                    <span className="max-sm:sr-only">Delete</span>
                 </button>
             </form>
-            <span role="status" className="text-sm">
-                {message}
-            </span>
-            {error && <p role="alert">{error}</p>}
+            {error && (
+                <p role="alert" className="mt-2 text-sm font-semibold">
+                    {error}
+                </p>
+            )}
         </li>
     );
 }
 
+/** Admin tool on the profile page: issue, copy and delete unused codes. */
 export function ApprovalCodes({ codes }: { codes: string[] }) {
     const [result, action, pending] = useActionState(generateApprovalCode, {
         code: "",
         error: "",
     });
     return (
-        <section className="max-w-lg">
-            <h2 className="text-xl font-bold">Approval codes</h2>
-            <form action={action} className="my-3">
-                <button
-                    type="submit"
-                    className="btn btn-secondary"
-                    disabled={pending}
-                >
-                    Generate approval code
-                </button>
-            </form>
-            {result.error && <p role="alert">{result.error}</p>}
-            <p role="status" className="sr-only">
-                {result.code && `Generated code ${result.code}`}
-            </p>
-            {codes.length ? (
-                <ul>
-                    {codes.map((code) => (
-                        <ApprovalCodeRow key={code} code={code} />
-                    ))}
-                </ul>
-            ) : (
-                <p>No unused approval codes.</p>
-            )}
+        <section
+            aria-labelledby="approval-codes-title"
+            className="card card-border hard-shadow-sm max-w-2xl border-base-content bg-base-200"
+        >
+            <div className="card-body gap-5 text-base">
+                <div>
+                    <h2
+                        id="approval-codes-title"
+                        className="font-display text-2xl font-extrabold tracking-tight"
+                    >
+                        Approval codes
+                    </h2>
+                    <p className="mt-2 opacity-80">
+                        New accounts can&apos;t enter until they redeem one of
+                        these six-digit codes, which the sign-up and approval
+                        pages call an invite code. Each code approves one
+                        account and stays valid until it is used or deleted.
+                    </p>
+                </div>
+                <form action={action}>
+                    <button
+                        type="submit"
+                        className="btn btn-secondary max-sm:h-11 max-sm:w-full"
+                        disabled={pending}
+                    >
+                        {pending ? (
+                            <span
+                                className="loading loading-spinner loading-sm"
+                                aria-hidden="true"
+                            />
+                        ) : (
+                            <IconPlus size={18} aria-hidden="true" />
+                        )}
+                        Generate a code
+                    </button>
+                </form>
+                <FormError message={result.error} />
+                <p role="status" className="sr-only">
+                    {result.code && `Generated code ${result.code}`}
+                </p>
+                {codes.length ? (
+                    <div>
+                        <h3 className="font-sign text-sm font-bold uppercase tracking-[0.14em] opacity-80">
+                            Unused codes ({codes.length})
+                        </h3>
+                        <ul className="mt-2">
+                            {codes.map((code) => (
+                                <ApprovalCodeRow
+                                    key={code}
+                                    code={code}
+                                    isNew={code === result.code}
+                                />
+                            ))}
+                        </ul>
+                    </div>
+                ) : (
+                    <p className="rounded-box border-2 border-dashed border-base-content/40 p-4">
+                        No unused codes. Generate one when someone needs to get
+                        in.
+                    </p>
+                )}
+            </div>
         </section>
     );
 }

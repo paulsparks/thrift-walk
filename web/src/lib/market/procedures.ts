@@ -44,9 +44,14 @@ function user(client: Client) {
     return id;
 }
 
-export async function rate(client: Client, key: string, limit = 60) {
+/**
+ * Counts one more use of `key` and returns how many there have been in the
+ * current window, which starts with the first use after the last one ran
+ * out and lasts `windowMs` (a minute unless said otherwise).
+ */
+export async function hits(client: Client, key: string, windowMs = 60000) {
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    const expiresAt = new Date(Date.now() + windowMs).toISOString();
     const row = await client.$qb
         .insertInto("MarketRate")
         .values({ key, count: 1, expiresAt })
@@ -68,7 +73,16 @@ export async function rate(client: Client, key: string, limit = 60) {
         )
         .returning("count")
         .executeTakeFirstOrThrow();
-    if (row.count > limit)
+    return row.count;
+}
+
+export async function rate(
+    client: Client,
+    key: string,
+    limit = 60,
+    windowMs = 60000,
+) {
+    if ((await hits(client, key, windowMs)) > limit)
         fail(429, "RATE_LIMITED", "Too many requests. Try again shortly.");
 }
 
@@ -135,9 +149,15 @@ export async function identity(tx: Tx, sessionId: string) {
         fail(401, "SESSION_ENDED", "Your session ended. Sign in again.");
     return session.userId;
 }
-// Every change to what is in the world (placements and stall claims) takes
-// this lock first, so they happen one at a time and cannot interleave: for
-// example, an item cannot be placed in a stall while it is being given up.
+// Every change to what is in the world (placements and stall claims, and
+// editing or deleting items and stores, which can take items off display)
+// takes this lock first, so they happen one at a time and cannot interleave:
+// for example, an item cannot be placed in a stall while it is being given up.
+// Taking it before any item or placement row also keeps one lock order: the
+// world_revision triggers take it anyway, but only at the end of a statement,
+// and a writer holding item rows while it waits there can deadlock with a
+// stall being given up (releaseStall), which holds the world and then needs
+// those rows.
 async function lockWorld(tx: Tx) {
     await tx.$qb
         .selectFrom("WorldRevision")
@@ -379,6 +399,10 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:stores`);
         return write(client, uid, args.receipt, async (tx) => {
+            // Deleting the store takes its items, placements and stall off
+            // display, so take the world first, like every other change to
+            // what is on display (see lockWorld).
+            await lockWorld(tx);
             await owner(tx, uid, args.id);
             await tx.store.delete({ where: { id: args.id } });
             return { id: args.id };
@@ -407,6 +431,8 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:item`);
         return write(client, uid, args.receipt, async (tx) => {
+            // Changing an item can take it off display: world first.
+            if (args.id) await lockWorld(tx);
             await owner(tx, uid, args.storeId);
             if (
                 args.id &&
@@ -489,6 +515,7 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:item`);
         return write(client, uid, args.receipt, async (tx) => {
+            await lockWorld(tx);
             await owner(tx, uid, args.storeId);
             const removed = await tx.item.deleteMany({
                 where: { id: args.id, storeId: args.storeId },

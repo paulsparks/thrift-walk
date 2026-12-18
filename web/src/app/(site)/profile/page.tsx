@@ -1,111 +1,220 @@
 import {
+    IconBuildingStore,
     IconCamera,
-    IconCube,
+    IconDownload,
+    IconHeart,
+    IconLogout,
+    IconMail,
+    IconPencil,
     IconPlus,
-    IconUserFilled,
+    IconScan,
 } from "@tabler/icons-react";
 import { headers } from "next/headers";
-import Image from "next/image";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Fragment, type ReactNode } from "react";
 
 import { ApprovalCodes } from "@/components/approval-forms";
 import { ItemPrice } from "@/components/item-price";
+import { ItemThumbnail } from "@/components/item-thumbnail";
 import { LocalDate } from "@/components/local-date";
-import { ShareButton } from "@/components/share-button";
+import { SectionHeading, WallShapes } from "@/components/mall";
+import { ProfileAvatar } from "@/components/profile-avatar";
+import { ScanThumbnail } from "@/components/scan-thumbnail";
 import { WishlistRemoveButton } from "@/components/wishlist-remove-button";
 import { listCodes } from "@/lib/approval";
-import { itemThumbnailUrl } from "@/lib/format";
+import { XP_PER_SCAN, XP_PER_TOKEN } from "@/lib/level";
 import { getProfileData, type ProfileData } from "@/lib/profile";
-import { scanModelUrl, scanPreviewUrl } from "@/lib/scan-config";
+import { scanModelUrl } from "@/lib/scan-config";
 import { getSessionDb } from "@/lib/session-db";
+import { DAILY_GRANT } from "@/lib/tokens/procedures";
 
 export const metadata = {
-    title: "Profile | ThriftWalk",
+    title: "Profile",
     description: "Your inventory, wishlist, scans, and stores on ThriftWalk.",
 };
 
-function ItemPhoto({
-    name,
-    imageAssetId,
-    scanJobId,
+const number = (value: number) => value.toLocaleString("en-US");
+
+function plural(count: number, singular: string, plural: string) {
+    return count === 1 ? singular : plural;
+}
+
+/** An item card for the Inventory and Wishlist tabs. */
+function ItemCard({
+    item,
+    badge,
+    meta,
+    empty,
+    children,
 }: {
-    name: string;
-    imageAssetId: string | null;
-    scanJobId: string | null;
+    item: {
+        name: string;
+        details: string;
+        priceCents: number | null;
+        externalUrl: string | null;
+        imageAssetId: string | null;
+        scanJobId: string | null;
+    };
+    badge?: ReactNode;
+    meta?: ReactNode;
+    /** What the picture area says when the item has no photo or scan. */
+    empty: string;
+    children: ReactNode;
 }) {
-    return imageAssetId || scanJobId ? (
-        <Image
-            unoptimized
-            src={itemThumbnailUrl({ scanJobId, imageAssetId })}
-            alt={name}
-            fill
-            sizes="(max-width: 639px) 100vw, (max-width: 1023px) 50vw, 25vw"
-            className="object-contain p-4"
-        />
-    ) : (
-        <IconCube size={96} aria-label="No item photo" role="img" />
+    return (
+        <li className="card card-border hard-shadow-sm min-w-0 overflow-hidden border-base-content bg-base-200">
+            <ItemThumbnail
+                item={item}
+                sizes="(max-width: 639px) 100vw, (max-width: 1023px) 50vw, 33vw"
+                empty={empty}
+            >
+                {badge && (
+                    <span className="sign sign-cream absolute top-3 left-3 text-[0.65rem]">
+                        {badge}
+                    </span>
+                )}
+            </ItemThumbnail>
+            <div className="card-body gap-1 p-4">
+                <h3 className="font-display text-lg leading-tight font-extrabold break-words">
+                    {item.name}
+                </h3>
+                {meta}
+                {item.details && (
+                    <p className="line-clamp-3 text-sm break-words opacity-80">
+                        {item.details}
+                    </p>
+                )}
+                <p className="mt-2 font-sign text-lg font-bold">
+                    <ItemPrice
+                        priceCents={item.priceCents}
+                        externalUrl={item.externalUrl}
+                    />
+                </p>
+                <div className="mt-auto pt-2">{children}</div>
+            </div>
+        </li>
     );
 }
 
-type WishlistEntry = ProfileData["wishlist"][number];
-
-const wishlistTiles = [
-    "bg-secondary text-secondary-content",
-    "bg-accent text-accent-content",
-    "bg-info text-info-content",
-];
-
-function WishlistPanel({ entries }: { entries: WishlistEntry[] }) {
-    if (entries.length === 0) {
-        return (
-            <div className="rounded-box border-2 border-dashed border-base-content/40 p-12 text-center">
-                <p className="opacity-70">
-                    Items you save from the store will show up here.
-                </p>
-                <Link href="/play" className="btn btn-primary mt-6">
-                    Explore the market
-                </Link>
+/** The dashed box shown when a tab has nothing in it yet. */
+function EmptyState({
+    icon,
+    title,
+    children,
+    action,
+}: {
+    icon: ReactNode;
+    title: string;
+    children: ReactNode;
+    action: ReactNode;
+}) {
+    return (
+        <div className="rounded-box border-2 border-dashed border-base-content/50 bg-base-200 px-6 py-12 text-center">
+            <div className="mx-auto grid size-16 place-items-center rounded-full border-2 border-base-content bg-base-100">
+                {icon}
             </div>
+            <h3 className="mt-4 font-display text-2xl font-extrabold">
+                {title}
+            </h3>
+            <p className="mx-auto mt-2 max-w-md opacity-80">{children}</p>
+            <div className="mt-6">{action}</div>
+        </div>
+    );
+}
+
+function InventoryPanel({
+    inventory,
+}: {
+    inventory: ProfileData["inventory"];
+}) {
+    if (inventory.length === 0) {
+        return (
+            <EmptyState
+                icon={<IconBuildingStore size={32} aria-hidden="true" />}
+                title="No items yet"
+                action={
+                    <Link
+                        href="/my-store"
+                        className="btn btn-primary max-sm:h-11"
+                    >
+                        Add an item
+                    </Link>
+                }
+            >
+                Add an item to one of your stores: something new, something you
+                made, or a second-hand find. Give it a photo or a 3D scan and
+                the link to where you sell it. Then claim a stall in the mall
+                and put it on display.
+            </EmptyState>
         );
     }
-
     return (
-        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-            {entries.map(({ itemId, item }, index) => (
-                <li
-                    key={itemId}
-                    className="card card-border border-base-content bg-base-100"
+        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {inventory.map((item) => (
+                <ItemCard
+                    key={item.id}
+                    item={item}
+                    empty="No picture or scan yet. Manage the item to add one."
+                    badge={item.placement ? "On display" : "Not on display"}
+                    meta={
+                        <p className="font-sign text-xs tracking-wider break-words uppercase opacity-70">
+                            {item.storeName}
+                        </p>
+                    }
                 >
-                    <div
-                        className={`relative flex aspect-square items-center justify-center rounded-t-[calc(var(--radius-box)-2px)] border-b-2 border-base-content ${wishlistTiles[index % wishlistTiles.length]}`}
+                    <Link
+                        href={`/my-store?store=${encodeURIComponent(item.storeId)}`}
+                        className="btn btn-outline btn-sm btn-block max-sm:h-11"
                     >
-                        <ItemPhoto
-                            name={item.name}
-                            imageAssetId={item.imageAssetId}
-                            scanJobId={item.scanJobId}
-                        />
-                    </div>
-                    <div className="card-body gap-1 p-4">
-                        <div className="flex items-start justify-between gap-2">
-                            <h3 className="font-display font-extrabold leading-tight">
-                                {item.name}
-                            </h3>
-                            <span className="font-display font-extrabold">
-                                <ItemPrice
-                                    priceCents={item.priceCents}
-                                    externalUrl={item.externalUrl}
-                                />
-                            </span>
-                        </div>
-                        <p className="text-sm opacity-70">{item.details}</p>
-                        <WishlistRemoveButton
-                            itemId={itemId}
-                            name={item.name}
-                        />
-                    </div>
-                </li>
+                        Manage item
+                    </Link>
+                </ItemCard>
+            ))}
+            <li>
+                <Link
+                    href="/my-store"
+                    className="card flex h-full min-h-32 w-full sm:aspect-square flex-col items-center justify-center rounded-box border-2 border-dashed border-base-content/50 text-base-content/70 transition-colors hover:border-base-content hover:bg-base-200 hover:text-base-content"
+                >
+                    <IconPlus size={40} aria-hidden="true" />
+                    <span className="mt-2 font-sign text-sm font-bold tracking-widest uppercase">
+                        Add item
+                    </span>
+                </Link>
+            </li>
+        </ul>
+    );
+}
+
+function WishlistPanel({ entries }: { entries: ProfileData["wishlist"] }) {
+    if (entries.length === 0) {
+        return (
+            <EmptyState
+                icon={<IconHeart size={32} aria-hidden="true" />}
+                title="Your wishlist is empty"
+                action={
+                    // A plain link: /play is a route handler that redirects
+                    // to the game, not a page.
+                    <a href="/play" className="btn btn-secondary max-sm:h-11">
+                        Enter the mall
+                    </a>
+                }
+            >
+                Walk the mall, open an item on display and choose Add to
+                wishlist. It will be saved here so you can find it again.
+            </EmptyState>
+        );
+    }
+    return (
+        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {entries.map(({ itemId, item }) => (
+                <ItemCard
+                    key={itemId}
+                    item={item}
+                    empty="No picture or scan for this item."
+                >
+                    <WishlistRemoveButton itemId={itemId} name={item.name} />
+                </ItemCard>
             ))}
         </ul>
     );
@@ -121,23 +230,29 @@ function ScanHistoryPanel({
 }) {
     if (scans.length === 0) {
         return (
-            <div className="rounded-box border-2 border-dashed border-base-content/40 p-12 text-center">
-                <p className="opacity-70">
-                    Your finished 3D scans will show up here, ready to download.
-                </p>
-                <Link href="/my-store/upload" className="btn btn-primary mt-6">
-                    Scan an item
-                </Link>
-            </div>
+            <EmptyState
+                icon={<IconScan size={32} aria-hidden="true" />}
+                title="No 3D scans yet"
+                action={
+                    <Link
+                        href="/my-store/upload"
+                        className="btn btn-primary max-sm:h-11"
+                    >
+                        Scan an item
+                    </Link>
+                }
+            >
+                Your finished 3D scans will show up here, ready to download.
+            </EmptyState>
         );
     }
 
     return (
         <>
             {total > scans.length && (
-                <p className="mb-4 text-sm opacity-70">
+                <p className="mb-4 text-sm opacity-80">
                     Showing the {scans.length} most recent of your{" "}
-                    {total.toLocaleString("en-US")} scans.
+                    {number(total)} scans.
                 </p>
             )}
             <ul className="grid gap-4 lg:grid-cols-2">
@@ -147,26 +262,13 @@ function ScanHistoryPanel({
                     return (
                         <li
                             key={scan.id}
-                            className="card card-border min-w-0 flex-row flex-wrap items-center gap-4 border-base-content bg-base-100 p-4 sm:flex-nowrap sm:gap-5 sm:p-5"
+                            className="card card-border hard-shadow-sm min-w-0 flex-row flex-wrap items-center gap-4 border-base-content bg-base-200 p-4 sm:flex-nowrap sm:gap-5 sm:p-5"
                         >
-                            <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-lg border-2 border-base-content bg-base-200 sm:size-16">
-                                {scan.hasPreview ? (
-                                    <Image
-                                        unoptimized
-                                        src={scanPreviewUrl(scan.id)}
-                                        alt={`Preview of ${name}`}
-                                        width={64}
-                                        height={64}
-                                        className="object-contain"
-                                    />
-                                ) : (
-                                    <IconCube
-                                        size={32}
-                                        aria-label="No preview"
-                                        role="img"
-                                    />
-                                )}
-                            </div>
+                            <ScanThumbnail
+                                id={scan.id}
+                                name={name}
+                                hasPreview={scan.hasPreview}
+                            />
                             <div className="min-w-0 flex-1">
                                 <h3
                                     className="truncate font-display text-lg font-extrabold"
@@ -174,7 +276,7 @@ function ScanHistoryPanel({
                                 >
                                     {name}
                                 </h3>
-                                <p className="text-sm opacity-70">
+                                <p className="text-sm opacity-80">
                                     Completed{" "}
                                     <LocalDate
                                         iso={scan.completedAt.toISOString()}
@@ -184,9 +286,10 @@ function ScanHistoryPanel({
                             <a
                                 href={scanModelUrl(scan.id)}
                                 download
-                                className="btn btn-ghost-outline btn-sm max-sm:h-11 max-sm:w-full sm:shrink-0"
+                                className="btn btn-outline btn-sm max-sm:h-11 max-sm:w-full sm:shrink-0"
                                 aria-label={`Download ${name} as a .glb file`}
                             >
+                                <IconDownload size={16} aria-hidden="true" />
                                 Download .glb
                             </a>
                         </li>
@@ -194,6 +297,59 @@ function ScanHistoryPanel({
                 })}
             </ul>
         </>
+    );
+}
+
+function StoresPanel({ stores }: { stores: ProfileData["stores"] }) {
+    if (stores.length === 0) {
+        return (
+            <EmptyState
+                icon={<IconBuildingStore size={32} aria-hidden="true" />}
+                title="No stores yet"
+                action={
+                    <Link
+                        href="/my-store"
+                        className="btn btn-primary max-sm:h-11"
+                    >
+                        Create a store
+                    </Link>
+                }
+            >
+                A store holds the items you sell. You can have up to three.
+                Create one, add items, then open it in a stall in the mall.
+            </EmptyState>
+        );
+    }
+    return (
+        <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {stores.map((store) => (
+                <li
+                    key={store.id}
+                    className="card card-border hard-shadow-sm min-w-0 overflow-hidden border-base-content bg-base-200"
+                >
+                    <div className="border-b-2 border-secondary bg-[var(--sign-board)] px-5 py-3">
+                        <h3 className="line-clamp-2 font-sign text-lg break-words font-bold tracking-wider text-[var(--neon-coral)] uppercase [text-shadow:0_0_10px_rgb(255_75_75/0.55)]">
+                            {store.name}
+                        </h3>
+                    </div>
+                    <div className="card-body gap-3 p-5">
+                        <p>
+                            <span className="font-sign text-2xl font-bold">
+                                {number(store.items.length)}
+                            </span>{" "}
+                            {plural(store.items.length, "item", "items")}
+                        </p>
+                        <Link
+                            href={`/my-store?store=${encodeURIComponent(store.id)}`}
+                            className="btn btn-outline max-sm:h-11"
+                            aria-label={`Manage ${store.name}`}
+                        >
+                            Manage store
+                        </Link>
+                    </div>
+                </li>
+            ))}
+        </ul>
     );
 }
 
@@ -209,121 +365,92 @@ function buildTabs({
     return [
         {
             id: "inventory",
-            label: `Inventory (${inventory.length})`,
-            panel: (
-                <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
-                    {inventory.map((item) => (
-                        <li
-                            key={item.id}
-                            className="card card-border border-base-content bg-base-100"
-                        >
-                            <div
-                                className={`relative flex aspect-square flex-col items-center justify-center gap-2 rounded-t-[calc(var(--radius-box)-2px)] border-b-2 border-base-content ${wishlistTiles[0]}`}
-                            >
-                                <ItemPhoto
-                                    name={item.name}
-                                    imageAssetId={item.imageAssetId}
-                                    scanJobId={item.scanJobId}
-                                />
-                            </div>
-                            <div className="card-body gap-1 p-4">
-                                <span className="badge badge-outline badge-sm mb-2">
-                                    {item.placement
-                                        ? "On display"
-                                        : "Available"}
-                                </span>
-                                <h3 className="font-display font-extrabold">
-                                    {item.name}
-                                </h3>
-                                <p className="text-xs tracking-wide uppercase opacity-60">
-                                    {item.storeName}
-                                </p>
-                                <p className="text-sm opacity-70">
-                                    {item.details}
-                                </p>
-                                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                                    <p className="text-sm font-semibold">
-                                        <ItemPrice
-                                            priceCents={item.priceCents}
-                                            externalUrl={item.externalUrl}
-                                        />
-                                    </p>
-                                    <Link
-                                        href={`/my-store?store=${encodeURIComponent(item.storeId)}`}
-                                        className="btn btn-ghost-outline btn-sm max-sm:h-11"
-                                    >
-                                        Manage item
-                                    </Link>
-                                </div>
-                            </div>
-                        </li>
-                    ))}
-                    <li className="self-start">
-                        <Link
-                            href="/my-store"
-                            className="card aspect-square items-center justify-center border-2 border-dashed border-base-content/40 text-base-content/60 transition-colors hover:border-base-content hover:bg-base-200 hover:text-base-content"
-                        >
-                            <IconPlus size={40} aria-hidden="true" />
-                            <span className="mt-2 text-sm font-semibold tracking-widest uppercase">
-                                Add item
-                            </span>
-                        </Link>
-                    </li>
-                </ul>
-            ),
+            label: `Inventory (${number(inventory.length)})`,
+            panel: <InventoryPanel inventory={inventory} />,
         },
         {
             id: "wishlist",
-            label: `Wishlist (${wishlist.length})`,
+            label: `Wishlist (${number(wishlist.length)})`,
             panel: <WishlistPanel entries={wishlist} />,
         },
         {
             id: "scans",
-            label: `Scan History (${scanCount.toLocaleString("en-US")})`,
+            label: `Scan history (${number(scanCount)})`,
             panel: <ScanHistoryPanel scans={scans} total={scanCount} />,
         },
         {
             id: "stall",
-            label: `My Stores (${stores.length})`,
-            panel: stores.length ? (
-                <ul className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-                    {stores.map((store) => (
-                        <li
-                            key={store.id}
-                            className="card card-border border-base-content bg-base-100"
-                        >
-                            <div className="card-body">
-                                <h3 className="font-display text-xl font-extrabold break-words">
-                                    {store.name}
-                                </h3>
-                                <p>
-                                    {store.items.length}{" "}
-                                    {store.items.length === 1
-                                        ? "item"
-                                        : "items"}
-                                </p>
-                                <Link
-                                    href={`/my-store?store=${encodeURIComponent(store.id)}`}
-                                    className="btn btn-ghost-outline mt-3"
-                                >
-                                    Manage store
-                                </Link>
-                            </div>
-                        </li>
-                    ))}
-                </ul>
-            ) : (
-                <div className="rounded-box border-2 border-dashed border-base-content/40 p-12 text-center">
-                    <p className="opacity-70">
-                        You haven’t created a store yet.
-                    </p>
-                    <Link href="/my-store" className="btn btn-primary mt-6">
-                        Create a store
-                    </Link>
-                </div>
-            ),
+            label: `My stores (${number(stores.length)})`,
+            panel: <StoresPanel stores={stores} />,
         },
     ];
+}
+
+/** The admin tab's way to the mailing list page. */
+function MailingListCard() {
+    return (
+        <section
+            aria-labelledby="mailing-list-title"
+            className="card card-border hard-shadow-sm max-w-2xl border-base-content bg-base-200"
+        >
+            <div className="card-body gap-5 text-base">
+                <div>
+                    <h2
+                        id="mailing-list-title"
+                        className="font-display text-2xl font-extrabold tracking-tight"
+                    >
+                        Mailing list
+                    </h2>
+                    <p className="mt-2 opacity-80">
+                        The addresses people added with the “Join the market”
+                        form at the bottom of every page. Copy them or download
+                        them as a CSV file there.
+                    </p>
+                </div>
+                <div>
+                    <Link
+                        href="/admin/newsletter"
+                        className="btn btn-outline max-sm:h-11 max-sm:w-full"
+                    >
+                        <IconMail size={18} aria-hidden="true" />
+                        Open the mailing list
+                    </Link>
+                </div>
+            </div>
+        </section>
+    );
+}
+
+/** The coin the game draws beside the token count: teal with a cream ring. */
+function TokenCoin({ className = "" }: { className?: string }) {
+    return (
+        <svg viewBox="0 0 22 22" className={className} aria-hidden="true">
+            <circle cx="11" cy="11" r="11" fill="#00a896" />
+            <circle
+                cx="11"
+                cy="11"
+                r="6.5"
+                fill="none"
+                stroke="#f4f1de"
+                strokeWidth="2"
+            />
+        </svg>
+    );
+}
+
+/** The token counter, drawn like the one in the corner of the game. */
+function TokenCounter({ balance }: { balance: number }) {
+    return (
+        <p className="inline-flex items-center gap-2.5 rounded-lg border-2 border-base-content bg-[var(--sign-board)] py-2 pr-4 pl-3 text-[#f4f1de]">
+            <TokenCoin className="size-6 shrink-0" />
+            <span className="font-sign text-2xl leading-none font-bold">
+                {number(balance)}
+            </span>
+            <span className="text-sm opacity-80">
+                {plural(balance, "token", "tokens")}
+            </span>
+        </p>
+    );
 }
 
 export default async function Profile({
@@ -335,128 +462,252 @@ export default async function Profile({
     if (!session) redirect("/sign-in?redirect=/profile");
 
     const data = await getProfileData(session.db, session.user.id);
+    const { level, user } = data;
+    const nextLevel = number(level.level + 1);
+    const xpLeft = level.xpForNextLevel - level.xpIntoLevel;
     const stats = [
-        { value: data.inventory.length, label: "Items" },
         {
-            value: data.scanCount.toLocaleString("en-US"),
-            label: data.scanCount === 1 ? "3D scan" : "3D scans",
+            value: data.inventory.length,
+            label: plural(data.inventory.length, "Item", "Items"),
         },
         {
-            value: data.tokenBalance.toLocaleString("en-US"),
-            label: data.tokenBalance === 1 ? "Token" : "Tokens",
+            value: data.stores.length,
+            label: plural(data.stores.length, "Store", "Stores"),
+        },
+        {
+            value: data.scanCount,
+            label: plural(data.scanCount, "3D scan", "3D scans"),
+        },
+        {
+            value: data.wishlist.length,
+            label: "On wishlist",
         },
     ];
-    const { level } = data;
-    const nextLevel = (level.level + 1).toLocaleString("en-US");
+
     const tabs = buildTabs(data);
     if (session.user.role === "Admin") {
         const codes = await listCodes(await headers());
         tabs.push({
             id: "approval-codes",
-            label: "Approval Codes",
-            panel: <ApprovalCodes codes={codes} />,
+            label: "Admin",
+            panel: (
+                <div className="grid gap-6">
+                    <ApprovalCodes codes={codes} />
+                    <MailingListCard />
+                </div>
+            ),
         });
     }
     const { tab } = await searchParams;
     const activeTab = tabs.some((t) => t.id === tab) ? tab : "inventory";
 
     return (
-        <main className="py-12 lg:py-16">
-            <div className="mx-auto max-w-6xl px-6">
-                <section className="flex flex-wrap items-start gap-8 lg:flex-nowrap">
-                    <div className="relative shrink-0">
-                        <div className="grid size-32 place-items-center sm:size-40 overflow-hidden rounded-3xl border-2 border-base-content bg-base-200 shadow-[6px_6px_0_var(--color-base-content)]">
-                            {data.user.image ? (
-                                <Image
-                                    unoptimized
-                                    src={data.user.image}
-                                    alt={`${data.user.name}’s profile photo`}
-                                    width={160}
-                                    height={160}
-                                    className="size-full object-cover"
-                                />
-                            ) : (
-                                <IconUserFilled
-                                    size={112}
-                                    className="opacity-40"
-                                    role="img"
-                                    aria-label="Default profile picture"
-                                />
-                            )}
-                        </div>
-                        <Link
-                            href="/profile/edit"
-                            className="btn btn-primary btn-circle btn-sm absolute -right-2 -bottom-2 max-sm:size-11"
-                            aria-label="Change profile photo"
-                        >
-                            <IconCamera size={16} aria-hidden="true" />
-                        </Link>
-                    </div>
+        <main>
+            <section className="relative overflow-hidden bg-base-200">
+                <div className="relative mx-auto max-w-6xl px-6 py-12 lg:py-16">
+                    <WallShapes
+                        flip
+                        className="absolute top-3 right-6 hidden w-36 lg:block"
+                    />
+                    <p className="sign text-sm">Member card</p>
 
-                    <div className="min-w-0 flex-1 max-sm:basis-full">
-                        <div className="flex flex-wrap items-center gap-3">
-                            <h1 className="font-display text-4xl font-extrabold tracking-tight break-words sm:text-5xl">
-                                {data.user.name}
-                            </h1>
-                            <span className="badge badge-soft badge-lg font-semibold tracking-wide uppercase">
-                                Level {level.level.toLocaleString("en-US")}{" "}
-                                {level.title}
-                            </span>
-                        </div>
-                        <div className="mt-3 max-w-xs">
-                            <progress
-                                className="progress progress-secondary block w-full"
-                                value={level.xpIntoLevel}
-                                max={level.xpForNextLevel}
-                                aria-label={`Progress to level ${nextLevel}`}
-                            />
-                            <p className="mt-1.5 text-xs font-semibold tracking-wide opacity-60">
-                                {level.xpIntoLevel.toLocaleString("en-US")} /{" "}
-                                {level.xpForNextLevel.toLocaleString("en-US")}{" "}
-                                XP to level {nextLevel}
-                            </p>
-                        </div>
-                        {data.user.bio && (
-                            <p className="mt-4 max-w-xl whitespace-pre-wrap break-words opacity-80">
-                                {data.user.bio}
-                            </p>
-                        )}
-                        <dl className="mt-6 flex flex-wrap gap-x-8 gap-y-4 sm:gap-10">
-                            {stats.map((s) => (
-                                <div
-                                    key={s.label}
-                                    className="flex flex-col-reverse"
-                                >
-                                    <dt className="text-xs font-semibold tracking-widest uppercase opacity-60">
-                                        {s.label}
-                                    </dt>
-                                    <dd className="font-display text-3xl font-extrabold">
-                                        {s.value}
-                                    </dd>
+                    <div className="mt-6 grid gap-8 lg:grid-cols-[minmax(0,1fr)_16rem] lg:items-start">
+                        {/* The member card */}
+                        <article className="card hard-shadow overflow-hidden border-2 border-base-content bg-base-100">
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-base-content bg-[var(--sign-board)] px-5 py-3 sm:px-6">
+                                <p className="font-sign text-sm font-bold tracking-[0.2em] text-[var(--neon-coral)] uppercase [text-shadow:0_0_10px_rgb(255_75_75/0.55)]">
+                                    ThriftWalk{" "}
+                                    <span className="text-[var(--neon-teal)] [text-shadow:0_0_10px_rgb(0_168_150/0.6)]">
+                                        Mall
+                                    </span>
+                                </p>
+                                <p className="flex items-center gap-2 font-sign text-sm font-bold tracking-widest text-[#f4f1de] uppercase">
+                                    Level
+                                    <span className="stall-number">
+                                        {number(level.level)}
+                                    </span>
+                                </p>
+                            </div>
+
+                            <div className="flex flex-col gap-6 p-5 sm:flex-row sm:p-8">
+                                <div className="relative size-32 shrink-0 self-start sm:size-40">
+                                    <div className="size-full overflow-hidden rounded-2xl border-2 border-base-content">
+                                        <ProfileAvatar
+                                            src={user.image}
+                                            alt={`${user.name}’s profile photo`}
+                                        />
+                                    </div>
+                                    <Link
+                                        href="/profile/edit"
+                                        className="btn btn-secondary btn-circle absolute -right-3 -bottom-3 size-11"
+                                        aria-label="Change profile photo"
+                                        title="Change profile photo"
+                                    >
+                                        <IconCamera
+                                            size={20}
+                                            aria-hidden="true"
+                                        />
+                                    </Link>
                                 </div>
-                            ))}
-                        </dl>
+
+                                <div className="min-w-0 flex-1">
+                                    <h1 className="font-display text-4xl leading-tight font-extrabold tracking-tight break-words sm:text-5xl">
+                                        {user.name}
+                                    </h1>
+                                    <p className="mt-2 font-sign text-sm font-bold tracking-widest text-base-content uppercase night:text-[var(--neon-teal)]">
+                                        Level {number(level.level)} ·{" "}
+                                        {level.title}
+                                    </p>
+                                    {user.bio ? (
+                                        <p className="mt-4 max-w-xl whitespace-pre-wrap break-words opacity-90">
+                                            {user.bio}
+                                        </p>
+                                    ) : (
+                                        <p className="mt-4 max-w-xl opacity-70">
+                                            No bio yet.{" "}
+                                            <Link
+                                                href="/profile/edit"
+                                                className="link font-semibold"
+                                            >
+                                                Add one
+                                            </Link>
+                                        </p>
+                                    )}
+
+                                    <div className="mt-6 max-w-md">
+                                        <div className="flex items-baseline justify-between gap-3 font-sign text-sm font-bold">
+                                            <span>
+                                                {number(level.xpIntoLevel)} /{" "}
+                                                {number(level.xpForNextLevel)}{" "}
+                                                XP
+                                            </span>
+                                            <span className="opacity-80">
+                                                {number(xpLeft)} to level{" "}
+                                                {nextLevel}
+                                            </span>
+                                        </div>
+                                        <progress
+                                            className="progress progress-secondary mt-2 block h-4 w-full rounded-full border-2 border-base-content"
+                                            value={level.xpIntoLevel}
+                                            max={level.xpForNextLevel}
+                                            aria-label={`Progress to level ${nextLevel}`}
+                                        />
+                                        <p className="mt-2 text-sm opacity-80">
+                                            {XP_PER_SCAN} XP for each 3D scan
+                                            you finish, {XP_PER_TOKEN} XP for
+                                            each token you earn.
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-5 gap-y-3 border-t-2 border-base-content bg-base-200 px-5 py-4 sm:px-8">
+                                <TokenCounter balance={data.tokenBalance} />
+                                <p className="max-w-sm text-sm opacity-80">
+                                    {DAILY_GRANT} free tokens the first time you
+                                    enter the mall each day. Play with them in
+                                    the casino.
+                                </p>
+                            </div>
+                        </article>
+
+                        {/* Actions */}
+                        <nav aria-label="Profile actions">
+                            <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1">
+                                <li>
+                                    <Link
+                                        href="/profile/edit"
+                                        className="btn btn-primary btn-block h-12"
+                                    >
+                                        <IconPencil
+                                            size={18}
+                                            aria-hidden="true"
+                                        />
+                                        Edit profile
+                                    </Link>
+                                </li>
+                                <li>
+                                    <Link
+                                        href="/my-store"
+                                        className="btn btn-secondary btn-block h-12"
+                                    >
+                                        <IconBuildingStore
+                                            size={18}
+                                            aria-hidden="true"
+                                        />
+                                        Open My Stores
+                                    </Link>
+                                </li>
+                                <li>
+                                    <Link
+                                        href="/my-store/upload"
+                                        className="btn btn-outline btn-block h-12"
+                                    >
+                                        <IconScan
+                                            size={18}
+                                            aria-hidden="true"
+                                        />
+                                        Scan an item
+                                    </Link>
+                                </li>
+                                <li>
+                                    {/* A POST: the proxy signs out only on a
+                                        same-site POST to /sign-out. */}
+                                    <form method="post" action="/sign-out">
+                                        <button
+                                            type="submit"
+                                            className="btn btn-outline btn-block h-12"
+                                        >
+                                            <IconLogout
+                                                size={18}
+                                                aria-hidden="true"
+                                            />
+                                            Sign out
+                                        </button>
+                                    </form>
+                                </li>
+                            </ul>
+                        </nav>
                     </div>
 
-                    <div className="flex items-center gap-4 max-lg:basis-full lg:self-end">
-                        <Link
-                            href="/profile/edit"
-                            className="btn btn-primary btn-lg"
-                        >
-                            Edit profile
-                        </Link>
-                        <ShareButton />
-                    </div>
-                </section>
+                    <dl className="mt-10 grid grid-cols-2 gap-4 md:grid-cols-4">
+                        {stats.map((s) => (
+                            <div
+                                key={s.label}
+                                className="card card-border hard-shadow-sm flex flex-col-reverse border-base-content bg-base-100 px-5 py-4"
+                            >
+                                <dt className="font-sign text-xs font-bold tracking-widest uppercase opacity-80">
+                                    {s.label}
+                                </dt>
+                                <dd className="font-sign text-4xl font-bold">
+                                    {number(s.value)}
+                                </dd>
+                            </div>
+                        ))}
+                    </dl>
+                </div>
+                <div className="wall-stripes" aria-hidden="true" />
+                <div className="border-b-2 border-base-content" />
+            </section>
 
-                <section className="mt-14">
-                    <div role="tablist" className="tabs tabs-border tabs-lg">
+            <section className="bg-base-100 py-14 lg:py-20">
+                <div className="mx-auto max-w-6xl px-6">
+                    <SectionHeading
+                        eyebrow="Your shelf"
+                        title="Items, saves and scans"
+                        lead="Everything you sell, save and scan on ThriftWalk."
+                    />
+                    <div
+                        role="tablist"
+                        aria-label="Profile sections"
+                        className="tabs tabs-border mt-10"
+                    >
                         {tabs.map((t) => (
                             <Fragment key={t.id}>
                                 <input
                                     type="radio"
                                     name="profile_tabs"
-                                    className="tab"
+                                    className="tab h-12 font-sign text-sm font-bold tracking-wider uppercase not-checked:text-base-content/75 hover:text-base-content sm:text-base"
                                     aria-label={t.label}
                                     defaultChecked={t.id === activeTab}
                                 />
@@ -466,8 +717,8 @@ export default async function Profile({
                             </Fragment>
                         ))}
                     </div>
-                </section>
-            </div>
+                </div>
+            </section>
         </main>
     );
 }

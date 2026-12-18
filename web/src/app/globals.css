@@ -4,11 +4,21 @@
     themes: false;
 }
 
+/*
+ * Two themes, both drawn from the game and both built on the five mall
+ * colours (#1E222A, #00A896, #FF4B4B, #F4F1DE, #457B9D):
+ *
+ *   thriftwalk        the mall by day: cream walls, dark signs.
+ *   thriftwalk-night  the casino: navy walls, the same teal and coral.
+ *
+ * <html data-theme> picks one (see components/theme-script.tsx). With no
+ * attribute, the visitor's system setting decides.
+ */
 @plugin "daisyui/theme" {
     name: "thriftwalk";
     default: true;
     color-scheme: light;
-    --color-base-100: #f4f1de; /* Oatmeal */
+    --color-base-100: #f4f1de; /* Oatmeal: the mall's walls */
     --color-base-200: #eae6cc;
     --color-base-300: #d9d4b4;
     --color-base-content: #1e222a;
@@ -38,48 +48,281 @@
     --noise: 0;
 }
 
-@theme {
-    --font-display: "Bricolage Grotesque", "Arial Black", Impact, sans-serif;
+@plugin "daisyui/theme" {
+    name: "thriftwalk-night";
+    prefersdark: true;
+    color-scheme: dark;
+    --color-base-100: #1e222a; /* the casino's walls */
+    --color-base-200: #272c37;
+    --color-base-300: #343a47;
+    --color-base-content: #f4f1de;
+    --color-primary: #f4f1de;
+    --color-primary-content: #1e222a;
+    --color-secondary: #00a896;
+    --color-secondary-content: #1e222a;
+    --color-accent: #ff4b4b;
+    --color-accent-content: #1e222a;
+    --color-neutral: #14171c; /* the ceiling */
+    --color-neutral-content: #f4f1de;
+    --color-info: #457b9d;
+    --color-info-content: #f4f1de;
+    --color-success: #00a896;
+    --color-success-content: #1e222a;
+    --color-warning: #e9b44c;
+    --color-warning-content: #1e222a;
+    --color-error: #ff4b4b;
+    --color-error-content: #1e222a;
+    --radius-selector: 1rem;
+    --radius-field: 2rem;
+    --radius-box: 1.25rem;
+    --size-selector: 0.25rem;
+    --size-field: 0.25rem;
+    --border: 2px;
+    --depth: 0;
+    --noise: 0;
+}
+
+/* `night:` styles apply in the night theme only, however it was chosen. */
+@custom-variant night {
+    &:where(
+        [data-theme="thriftwalk-night"],
+        [data-theme="thriftwalk-night"] *
+    ) {
+        @slot;
+    }
+    @media (prefers-color-scheme: dark) {
+        &:where(:root:not([data-theme]), :root:not([data-theme]) *) {
+            @slot;
+        }
+    }
+}
+
+@theme inline {
+    --font-display: var(--font-bricolage), "Arial Black", Impact, sans-serif;
     --font-sans:
-        "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+        var(--font-instrument), system-ui, -apple-system, "Segoe UI", sans-serif;
+    /* SimplyMono is the font on every sign in the mall. */
+    --font-sign:
+        var(--font-simply-mono), ui-monospace, "Courier New", monospace;
+    --font-mono:
+        var(--font-simply-mono), ui-monospace, "Courier New", monospace;
 }
 
-/* Hard offset shadow used on buttons */
-.btn {
-    box-shadow: 3px 3px 0 var(--color-base-content);
-    transition:
-        transform 0.12s,
-        box-shadow 0.12s;
+:root {
+    /* The sign boards and neon tubes keep their colours in both themes. */
+    --sign-board: #14171c;
+    --neon-coral: #ff6b6b;
+    --neon-teal: #2fe0cb;
+    /* Offset "hard" shadow colour: ink by day, teal neon at night. */
+    --hard-shadow: var(--color-base-content);
+    /* Floor tiles. */
+    --tile-a: #f4f1de;
+    --tile-b: #457b9d;
 }
-.btn:hover {
-    transform: translate(2px, 2px);
-    box-shadow: 1px 1px 0 var(--color-base-content);
+[data-theme="thriftwalk-night"] {
+    --hard-shadow: #00a896;
+    --tile-a: #272c37;
+    --tile-b: #457b9d;
 }
-.btn-ghost-outline {
-    background: transparent;
-    border-color: var(--color-base-content);
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+        --hard-shadow: #00a896;
+        --tile-a: #272c37;
+        --tile-b: #457b9d;
+    }
 }
 
-@keyframes sway {
-    0% {
-        transform: rotate(-14deg);
+html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 5rem;
+}
+
+/*
+ * Two rings: teal outside, and the text colour (ink by day, cream at night)
+ * in the gap between it and the control. Teal alone is too faint on the day
+ * theme's cream; the inner ring stands out there, and the teal one on the
+ * dark sign boards and at night. A button keeps its hard shadow.
+ */
+:focus-visible {
+    outline: 3px solid var(--color-secondary);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--color-base-content);
+}
+.btn:not(.btn-ghost, .shadow-none):focus-visible {
+    box-shadow:
+        0 0 0 2px var(--color-base-content),
+        3px 3px 0 var(--hard-shadow);
+}
+.btn:not(.btn-ghost, .shadow-none):hover:focus-visible {
+    box-shadow:
+        0 0 0 2px var(--color-base-content),
+        1px 1px 0 var(--hard-shadow);
+}
+
+::selection {
+    background: var(--color-secondary);
+    color: #1e222a;
+}
+
+/*
+ * daisyUI puts its components in the utilities layer, so these go there too
+ * (later in the file, so they win over daisyUI's own .btn). A button marked
+ * btn-ghost or shadow-none is left without the offset shadow.
+ */
+@layer utilities {
+    /* Hard offset shadow used on buttons */
+    .btn:not(.btn-ghost, .shadow-none) {
+        box-shadow: 3px 3px 0 var(--hard-shadow);
+        transition:
+            transform 0.12s,
+            box-shadow 0.12s;
     }
-    35% {
-        transform: rotate(9deg);
+    .btn:not(.btn-ghost, .shadow-none):hover {
+        transform: translate(2px, 2px);
+        box-shadow: 1px 1px 0 var(--hard-shadow);
     }
-    65% {
-        transform: rotate(-4deg);
+    .btn:disabled,
+    .btn[disabled] {
+        box-shadow: none;
+        transform: none;
     }
+    /* daisyUI draws a button's fill and border from these two variables. */
+    .btn-ghost-outline {
+        --btn-bg: transparent;
+        --btn-border: var(--color-base-content);
+        --btn-fg: var(--color-base-content);
+        background-color: transparent;
+        border-color: var(--color-base-content);
+        color: var(--color-base-content);
+    }
+
+    /* A panel with the same offset shadow: cards that should stand off the wall. */
+    .hard-shadow {
+        box-shadow: 6px 6px 0 var(--hard-shadow);
+    }
+    .hard-shadow-sm {
+        box-shadow: 4px 4px 0 var(--hard-shadow);
+    }
+
+    /*
+     * Sign board: the black boards with neon lettering over every stall and door
+     * in the mall. Use for eyebrows, labels and small headings, not body text.
+     */
+    .sign {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+        background: var(--sign-board);
+        color: var(--neon-coral);
+        font-family: var(--font-sign);
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        line-height: 1.2;
+        padding: 0.35rem 0.8rem;
+        border-radius: 0.375rem;
+        border: 2px solid #00a896;
+        text-shadow: 0 0 10px rgb(255 75 75 / 0.55);
+    }
+    .sign-teal {
+        color: var(--neon-teal);
+        border-color: #ff4b4b;
+        text-shadow: 0 0 10px rgb(0 168 150 / 0.6);
+    }
+    .sign-cream {
+        color: #f4f1de;
+        text-shadow: none;
+    }
+
+    /* The coral number plate beside each stall's sign ("04"). */
+    .stall-number {
+        display: inline-grid;
+        place-items: center;
+        min-width: 2.25rem;
+        height: 2.25rem;
+        padding: 0 0.4rem;
+        background: #ff4b4b;
+        /* Ink, not cream: cream on coral is too faint to read (2.9:1). */
+        color: #1e222a;
+        font-family: var(--font-sign);
+        font-weight: 700;
+        border-radius: 0.3rem;
+        border: 2px solid #1e222a;
+    }
+
+    /* Checkered floor tile, as a thin band between sections. */
+    .tile-band {
+        height: 1.5rem;
+        background-color: var(--tile-a);
+        background-image: conic-gradient(
+            var(--tile-b) 25%,
+            transparent 0 50%,
+            var(--tile-b) 0 75%,
+            transparent 0
+        );
+        background-size: 1.5rem 1.5rem;
+        border-block: 2px solid var(--color-base-content);
+    }
+    .tile-band-lg {
+        height: 3rem;
+    }
+
+    /* The teal and coral rails that run along every wall above the wainscot. */
+    .wall-stripes {
+        height: 14px;
+        background: linear-gradient(
+            to bottom,
+            #00a896 0 5px,
+            transparent 5px 9px,
+            #ff4b4b 9px 14px
+        );
+    }
+
+    /* A dark section: sign-board black in both themes. */
+    .section-dark {
+        background: var(--color-neutral);
+        color: var(--color-neutral-content);
+    }
+
+    /* Screenshot of the game in a frame. */
+    .shot {
+        overflow: hidden;
+        border-radius: var(--radius-box);
+        border: 2px solid var(--color-base-content);
+        background: var(--sign-board);
+        box-shadow: 8px 8px 0 var(--hard-shadow);
+    }
+    .shot img {
+        display: block;
+        width: 100%;
+        height: auto;
+    }
+}
+
+/* The neon in the mall stutters now and then. */
+@keyframes neon-flicker {
+    0%,
+    18%,
+    22%,
+    62%,
+    64%,
     100% {
-        transform: rotate(0);
+        opacity: 1;
+    }
+    20%,
+    63% {
+        opacity: 0.55;
     }
 }
-.tag-sway {
-    transform-origin: 260px 60px;
-    animation: sway 1.6s ease-out 1;
+.neon-flicker {
+    animation: neon-flicker 6s linear infinite;
 }
+
 @media (prefers-reduced-motion: reduce) {
-    .tag-sway {
+    html {
+        scroll-behavior: auto;
+    }
+    .neon-flicker {
         animation: none;
     }
     .btn {

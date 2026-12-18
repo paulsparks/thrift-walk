@@ -53,6 +53,13 @@ func _ready() -> void:
 		"model centered on item"
 	)
 	check(absf(bounds.position.y) < 0.001, "model base rests on tabletop")
+	# A scan's front is its +Z (see worker/pipeline.py, front_turn): loading
+	# scales and moves it but must not turn it.
+	for child: MeshInstance3D in model.get_children():
+		check(
+			child.transform.basis.orthonormalized().is_equal_approx(Basis(Vector3.UP, 0.4)),
+			"loading keeps the model's front"
+		)
 	var packed := PackedScene.new()
 	check(packed.pack(model) == OK, "cache model")
 	model.free()
@@ -181,6 +188,40 @@ func _ready() -> void:
 		frame.global_position.is_equal_approx(Vector3(6.45, 0.9, -3)),
 		"saved placement follows moved table"
 	)
+	# Unturned, a model shows its front (+Z) the way its table faces (into the
+	# stall: stall_smoke), and the ghost agrees with the placed model.
+	check(
+		frame.global_basis.z.is_equal_approx(Market.surface_transform(table).basis.z),
+		"unturned model faces the way its table does"
+	)
+	Market.begin({"id": "test-item", "scanJobId": "fixture"})
+	await get_tree().process_frame
+	Market._surface_xf = Market.surface_transform(table)
+	Market._position = tabletop
+	Market.rotate_preview(1.0)
+	Market.rotate_preview(-1.0)
+	check(
+		Market._preview.global_transform.is_equal_approx(frame.global_transform),
+		"placement ghost faces the way the placed model will"
+	)
+	# The hint on show is what the next one is compared with: after a refusal,
+	# aiming at a good spot again has to bring back "Click to place".
+	var hints: Array[String] = []
+	var listen := func(message: String) -> void: hints.append(message)
+	Market.preview_changed.connect(listen)
+	Market._preview_message = "Click to place · Scroll to rotate"
+	Market._pending = true
+	Market._request_id = "refused"
+	Market._result(
+		{"requestId": "refused", "status": 409, "data": {"message": "That space is occupied"}}
+	)
+	check(hints == ["That space is occupied"], "a refused placement says why")
+	check(
+		Market._preview_message == "That space is occupied",
+		"and the next hint is compared with that, not with the one before"
+	)
+	Market.preview_changed.disconnect(listen)
+	Market.cancel()
 	frame.queue_free()
 	await get_tree().process_frame
 	print("SCAN_MODEL_SMOKE_PASS" if not _failed else "SCAN_MODEL_SMOKE_FAIL")

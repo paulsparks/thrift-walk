@@ -31,9 +31,13 @@ def checked_url(value):
 
 def transfer(method, url, **kwargs):
     # Never follow redirects with signed URLs, and never log their secrets.
-    response = requests.request(
-        method, checked_url(url), allow_redirects=False, timeout=(15, 120), **kwargs
-    )
+    try:
+        response = requests.request(
+            method, checked_url(url), allow_redirects=False, timeout=(15, 120), **kwargs
+        )
+    except requests.RequestException as exc:
+        # Their messages quote the URL, token included, and Runpod logs them.
+        raise RuntimeError(f"File transfer failed ({type(exc).__name__})") from None
     if not 200 <= response.status_code < 300:
         response.close()
         raise RuntimeError(f"File transfer returned HTTP {response.status_code}")

@@ -49,6 +49,22 @@ RESET_EMAIL_WEBHOOK_URL=
 RESET_EMAIL_WEBHOOK_SECRET=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
+
+# Optional: the site's own email (mailing list welcome email, and password
+# reset links when no webhook is set). Empty SMTP_HOST sends nothing. For the
+# team's Gmail account fill in SMTP_PASS with a Google app password; see
+# deploy/README.md.
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASS=
+EMAIL_FROM='ThriftWalk <thriftwalkcap@gmail.com>'
+EMAIL_DAILY_LIMIT=
+
+# Contact details shown on the website (footer, Contact page, Terms, Privacy).
+# Leave one empty to hide it.
+SITE_DISCORD_URL=https://discord.gg/YkCgY5xQFj
+SITE_CONTACT_EMAIL=thriftwalkcap@gmail.com
 ENV
     echo "Created $deploy_dir/.env.production (mode 600). Keep it private and backed up."
 fi

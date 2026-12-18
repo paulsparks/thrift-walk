@@ -21,6 +21,20 @@ func _ready() -> void:
 		var first := AppUI._start_loading()
 		await settle()
 		check(panel.get_global_rect() == bounds, "spinner preserves menu bounds")
+		var overlay := AppUI.get("_loading_overlay") as Control
+		var spinner := overlay.get_child(1) as Control
+		check(
+			(
+				spinner.size == Vector2(40, 40)
+				and (
+					spinner.get_global_rect().get_center().distance_to(
+						overlay.get_global_rect().get_center()
+					)
+					< 1.0
+				)
+			),
+			"spinner is centred in the menu"
+		)
 		var second := AppUI._start_loading()
 		AppUI._finish_loading(first)
 		check(

@@ -25,8 +25,11 @@ signal granted(amount: int)
 
 ## `balance` before the server has said what this player holds.
 const UNKNOWN := -1
+const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
 # A call to the backend that could not be reached is made this many times.
 const ATTEMPTS := 3
+# A player's join is asked again while they stay, with waits doubling up to this.
+const JOIN_RETRY_MAX_SECONDS := 60.0
 
 ## Tokens this player can spend, or UNKNOWN.
 var balance := UNKNOWN
@@ -142,7 +145,9 @@ func credit(
 ## Server only. Calls off the bet made with `request_id`: if the backend has
 ## it as open, the player gets its tokens back. For a bet whose `debit` could
 ## not be confirmed. Returns what `debit` returns plus {"refunded": int},
-## which is 0 when no such bet was open (its tokens were never taken).
+## which is 0 when no such bet was open (its tokens were never taken). The
+## backend then remembers the ID: a debit with it that arrives later is refused
+## with code BET_VOIDED.
 func void_bet(user_id: String, request_id: String) -> Dictionary:
 	var result := await _backend(
 		user_id, "casino-void", {"playerId": user_id, "requestId": request_id}
@@ -232,20 +237,37 @@ func _backend(user_id: String, op: String, body: Dictionary) -> Dictionary:
 
 
 ## A player has entered the mall: the backend gives them the day's free tokens
-## if they have not had them yet, and says what they hold.
+## if they have not had them yet, and says what they hold. If it cannot be
+## reached, it is asked again for as long as the player stays on this
+## connection: until then they have no balance and no grant. Asking twice in a
+## day grants nothing more.
 func _player_entered(id: int) -> void:
 	var user_id := Server.user_of(id)
-	var result := await _backend(user_id, "token-join", {"sessionId": Server.session_of(id)})
-	if (result.status as int) != 200:
+	var session := Server.session_of(id)
+	if user_id.is_empty() or session.is_empty():
 		return
-	var data: Dictionary = result.data
-	_tell(user_id, data, data.get("granted", 0) as int)
+	var wait := retry_seconds
+	while true:
+		var result := await _backend(user_id, "token-join", {"sessionId": session})
+		var status := result.status as int
+		if status == 200:
+			var data: Dictionary = result.data
+			_tell(user_id, data, data.get("granted", 0) as int)
+			return
+		if not Api.is_outage(status):
+			return
+		await get_tree().create_timer(wait).timeout
+		wait = minf(wait * 2.0, JOIN_RETRY_MAX_SECONDS)
+		if Server.session_of(id) != session or Server.user_of(id) != user_id:
+			return
 
 
-## Tells an account's client what it holds, if it is in the mall.
+## Tells an account's client what it holds, if it is in the mall. Also while
+## its session is being checked again (CasinoPeers.present): the news is about
+## its own account, and a grant announced then would otherwise be lost.
 func _tell(user_id: String, data: Dictionary, daily: int) -> void:
 	var id := Server.peer_of(user_id)
-	if id != 0 and Server.in_world(id):
+	if id != 0 and CasinoPeers.present(id):
 		_update.rpc_id(
 			id, data.get("balance", 0) as int, data.get("lifetimeEarned", 0) as int, daily
 		)

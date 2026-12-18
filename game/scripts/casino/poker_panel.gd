@@ -255,8 +255,9 @@ func _told(message: String) -> void:
 func _process(_delta: float) -> void:
 	_tick()
 	if _waiting and Time.get_ticks_msec() - _asked > 20000:
-		# No answer. Nothing is lost: tokens taken for chips that were never
-		# given are returned.
+		# No answer yet. Nothing is lost: tokens taken for chips that were
+		# never given are returned, and a late answer is still shown (the
+		# table arrives as `changed`).
 		_waiting = false
-		_notice = "The table did not answer. Try again."
+		_notice = "The table is slow to answer. If that went through, it shows here."
 		_refresh()

@@ -23,6 +23,8 @@ signal changed
 ## Client: the answer to this player's own request. {"ok", "message"}.
 signal answered(reply: Dictionary)
 
+const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
+
 # A player must stand this close to the middle of the table to play.
 const REACH := 4.5
 
@@ -248,7 +250,7 @@ func _answer(request: Callable) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not Server.in_world(id):
+	if not CasinoPeers.hears(id, func(answer: Dictionary) -> void: _reply.rpc_id(id, answer)):
 		return
 	var reply := Casino.refusal(Casino.TOO_FAST)
 	if Casino.allowed(id):
@@ -256,7 +258,7 @@ func _answer(request: Callable) -> void:
 			reply = await request.call(id)
 		else:
 			reply = Casino.refusal("Walk up to the blackjack table to play.")
-	if Server.in_world(id):
+	if CasinoPeers.present(id):
 		_reply.rpc_id(id, reply)
 
 
@@ -432,7 +434,7 @@ func _finish(game: Deal) -> void:
 ## the hand has just ended.
 func _send(game: Deal, fresh: bool = false) -> void:
 	var id := Server.peer_of(game.user_id)
-	if id != 0 and Server.in_world(id):
+	if CasinoPeers.present(id):
 		_state.rpc_id(id, message(game, fresh))
 
 

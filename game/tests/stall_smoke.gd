@@ -100,6 +100,13 @@ func _check_access(stalls: Dictionary[int, Stall]) -> void:
 		for side in SIDES:
 			var table := stall.get_node("Tables/" + side.capitalize()) as Node3D
 			var table_id := "%s-table-%s" % [stall.stall_id, side]
+			# A scan placed unturned shows its front (+Z) the way its table
+			# faces, which must be into the stall, where shoppers stand.
+			var inside := xf * Vector3(0, 0, -3.0) - table.global_position
+			check(
+				inside.dot(Market.surface_transform(table).basis.z) > 1.0,
+				"%s faces into the stall" % table_id
+			)
 			var eye := Market.surface_transform(table) * Vector3(0, EYE, 1.0)
 			var reason := Market.validate_position(Vector3(0, 0.9, 0), eye, null, true, table_id)
 			check(reason.is_empty(), "%s usable: %s" % [table_id, reason])
@@ -243,33 +250,26 @@ func _check_placement_rules() -> void:
 	Market.stalls.clear()
 
 
-## The game server knows who holds each stall; players only learn their own.
+## A player's view of the world (GET /api/market/world) names their own stall.
 func _check_snapshots() -> void:
 	var data := {
 		"revision": 7,
 		"placements": [],
 		"stalls":
 		[
-			{"stallId": "stall-1", "storeName": "A", "userId": "user-a", "storeId": "store-a"},
-			{"stallId": "stall-2", "storeName": "B", "userId": "user-b", "storeId": "store-b"},
+			{"stallId": "stall-1", "storeName": "A", "mine": true, "storeId": "store-a"},
+			{"stallId": "stall-2", "storeName": "B", "mine": false, "storeId": null},
 		]
 	}
-	var personal := Server.snapshot_for(data, "user-a")
-	var claims: Array = personal.stalls
-	check((personal.revision as int) == 7, "snapshot keeps the rest of the world")
-	check(claims.size() == 2, "snapshot keeps every claim")
-	check(
-		(claims[0].mine as bool) and str(claims[0].storeId) == "store-a",
-		"holder sees their stall and store"
-	)
-	check(
-		not (claims[1].mine as bool) and claims[1].storeId == null, "others' store ids are hidden"
-	)
-	for claim: Dictionary in claims:
-		check(not claim.has("userId"), "player ids never reach clients")
-	check(((data.stalls as Array)[0] as Dictionary).has("userId"), "server copy is left untouched")
-	check(Market.apply_snapshot(personal), "personal snapshot applies")
+	check(Market.apply_snapshot(data), "a player's snapshot applies")
 	check(str(Market.my_stall().get("storeId", "")) == "store-a", "claim read from snapshot")
+	check(Market.stalls.size() == 2, "every claim is kept")
+	check(not Market.apply_snapshot(data), "the same revision again changes nothing")
+	data.revision = 5
+	data.stalls = []
+	check(not Market.apply_snapshot(data), "an older fetch's snapshot changes nothing")
+	check(Market.apply_snapshot(data, true), "but the newest one does, though its count is lower")
+	check(Market.revision == 5 and Market.stalls.is_empty(), "the backend's count went back")
 	Market.clear()
 
 

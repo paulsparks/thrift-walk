@@ -654,6 +654,16 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                     replayed: false,
                 },
             );
+            // ...and asking for it to count is refused, changing nothing.
+            await rejects(
+                () => credit(b.id, 5, { reason: "casino_refund", earned: 5 }),
+                422,
+                "INVALID_AMOUNT",
+            );
+            assert.deepEqual(await getTokenSummary(b.id), {
+                balance: 40,
+                lifetimeEarned: DAILY_GRANT + 19,
+            });
             // A player keeps what they won even if they have left: Dee's session
             // ended above.
             const held = (await getTokenSummary(d.id)).balance;
@@ -1736,7 +1746,9 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             true,
         );
         await rejects(() => credit(a.id, 12, { round }), 409, "BET_NOT_OPEN");
-        // A bet that was never taken: nothing to give back, nothing created.
+        // A bet that was never taken: nothing to give back. A player with no
+        // account is given an empty one (the void holds it while it marks
+        // the bet as called off), with nothing in it and nothing recorded.
         assert.deepEqual(await voidBet(a.id, randomUUID()), {
             refunded: 0,
             ...before,
@@ -1746,15 +1758,11 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             balance: 0,
             lifetimeEarned: 0,
         });
-        assert.equal(
-            (
-                await pool.query(
-                    `SELECT 1 FROM token_account WHERE "userId"=$1`,
-                    [c.id],
-                )
-            ).rowCount,
-            0,
-        );
+        assert.deepEqual(await ledger(c.id), []);
+        assert.deepEqual(await getTokenSummary(c.id), {
+            balance: 0,
+            lifetimeEarned: 0,
+        });
         await rejects(() => voidBet("no-such-player", randomUUID()), 404);
         await rejects(() => voidBet(a.id, ""), 422);
         await rejects(() => voidBet(a.id, "k".repeat(94)), 422);
@@ -1767,6 +1775,54 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.deepEqual(voids.map((r) => r.refunded).sort(), [0, 0, 0, 9]);
         assert.equal((await refundsOf(a.id, raced)).length, 1);
         assert.deepEqual(await getTokenSummary(a.id), before);
+        // A debit still being written when the void arrives (it holds the
+        // account, its bet not yet committed) is waited for, and its bet is
+        // given back rather than reported as never taken.
+        const inFlight = randomUUID();
+        const writing = await pool.connect();
+        try {
+            await writing.query("BEGIN");
+            const { balance } = (
+                await writing.query(
+                    `UPDATE token_account SET balance = balance - 4
+                     WHERE "userId"=$1 RETURNING balance`,
+                    [a.id],
+                )
+            ).rows[0];
+            await writing.query(
+                `INSERT INTO token_ledger(id,"userId",amount,reason,"balanceAfter","requestKey","createdAt")
+                 VALUES($1,$2,-4,'casino_bet',$3,$4,timezone('utc',now()))`,
+                [randomUUID(), a.id, balance, inFlight],
+            );
+            await writing.query(
+                `INSERT INTO casino_bet("userId","requestKey",amount,round,"createdAt")
+                 VALUES($1,$2,4,$3,timezone('utc',now()))`,
+                [a.id, inFlight, round],
+            );
+            const pid = (await writing.query("SELECT pg_backend_pid()")).rows[0]
+                .pg_backend_pid;
+            const voiding = voidBet(a.id, inFlight);
+            voiding.catch(() => undefined);
+            for (let i = 0; ; i++) {
+                const blocked = await pool.query(
+                    `SELECT 1 FROM pg_stat_activity
+                     WHERE $1 = ANY(pg_blocking_pids(pid))`,
+                    [pid],
+                );
+                if (blocked.rowCount) break;
+                assert.ok(i < 200, "The void did not wait for the debit");
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            await writing.query("COMMIT");
+            assert.deepEqual(await voiding, { refunded: 4, ...before });
+        } finally {
+            await writing.query("ROLLBACK").catch(() => undefined);
+            writing.release();
+        }
+        assert.deepEqual(await refundsOf(a.id, inFlight), [
+            { amount: 4, earned: 0, reason: "casino_refund" },
+        ]);
+        assert.deepEqual(await getTokenSummary(a.id), before);
         // Alice's bet on the later spin was not touched by any of this.
         assert.deepEqual(
             (await openBets()).map((bet) => bet.requestKey),
@@ -1774,6 +1830,100 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         );
         await consistent(a.id);
     });
+
+    await t.test(
+        "a bet called off before its debit arrives is never taken",
+        async () => {
+            // The game server gave up waiting for a debit and called the bet
+            // off, while the debit was still on its way (waiting for a
+            // connection or behind an earlier lock on the account).
+            const before = await getTokenSummary(a.id);
+            const round = `sl-${randomUUID()}`;
+            const late = randomUUID();
+            assert.deepEqual(await voidBet(a.id, late), {
+                refunded: 0,
+                ...before,
+            });
+            await rejects(
+                () => debit(a.sessionId, 5, { requestId: late, round }),
+                409,
+                "BET_VOIDED",
+            );
+            // Not with a different amount or without a round either.
+            await rejects(
+                () => debit(a.sessionId, 1, { requestId: late }),
+                409,
+                "BET_VOIDED",
+            );
+            assert.deepEqual(await getTokenSummary(a.id), before);
+            assert.deepEqual(
+                (await openBets()).filter((bet) => bet.requestKey === late),
+                [],
+            );
+            assert.equal(
+                (await ledger(a.id)).filter((row) => row.requestKey === late)
+                    .length,
+                0,
+            );
+            // Calling it off again changes nothing.
+            assert.equal((await voidBet(a.id, late)).refunded, 0);
+            // The mark is the player's own: another player's key is theirs.
+            await credit(b.id, 1, { earned: 0 });
+            const bobBefore = await getTokenSummary(b.id);
+            assert.equal(
+                (await debit(b.sessionId, 1, { requestId: late, round }))
+                    .balance,
+                bobBefore.balance - 1,
+            );
+            await closeRound(round);
+            // A debit that was taken before the void, and whose bet was
+            // settled, is still recognised as taken when it is sent again.
+            const settled = randomUUID();
+            const lost = `sl-${randomUUID()}`;
+            await debit(a.sessionId, 2, { requestId: settled, round: lost });
+            await closeRound(lost);
+            assert.equal((await voidBet(a.id, settled)).refunded, 0);
+            assert.equal(
+                (
+                    await debit(a.sessionId, 2, {
+                        requestId: settled,
+                        round: lost,
+                    })
+                ).replayed,
+                true,
+            );
+            // The cleanup job forgets marks after a day.
+            const old = randomUUID();
+            await pool.query(
+                `INSERT INTO casino_void("userId","requestKey","createdAt")
+                 VALUES($1,$2,timezone('utc',now())-interval '25 hours')`,
+                [a.id, old],
+            );
+            const { cleanupMedia } = await import("@/lib/market/media");
+            const previousRoot = process.env.MEDIA_ROOT;
+            const mediaRoot = await mkdtemp(
+                path.join(tmpdir(), "thrift-void-test-"),
+            );
+            process.env.MEDIA_ROOT = mediaRoot;
+            try {
+                await cleanupMedia();
+            } finally {
+                if (previousRoot === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = previousRoot;
+                await rm(mediaRoot, { recursive: true, force: true });
+            }
+            const marks = (
+                await pool.query(
+                    `SELECT "requestKey" FROM casino_void WHERE "userId"=$1`,
+                    [a.id],
+                )
+            ).rows.map((row) => row.requestKey);
+            assert.ok(!marks.includes(old));
+            assert.ok(marks.includes(late));
+            await consistent(a.id);
+            await consistent(b.id);
+        },
+    );
 
     await t.test("a round that is not played out is refunded", async () => {
         const before = await getTokenSummary(a.id);

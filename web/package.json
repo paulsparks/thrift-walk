@@ -17,6 +17,9 @@
         "test:market-http": "tsx scripts/market-http-smoke.ts",
         "test:tokens": "tsx --test scripts/tokens-integration.test.ts",
         "test:level": "tsx --test scripts/level.test.ts",
+        "test:newsletter": "tsx --test scripts/newsletter.test.ts",
+        "test:leaderboards": "tsx --test scripts/leaderboards.test.ts",
+        "test:auth": "tsx --test scripts/auth-security.test.ts",
         "media:cleanup": "tsx scripts/cleanup-media.ts"
     },
     "dependencies": {
@@ -31,6 +34,7 @@
         "better-auth": "^1.7.7",
         "ioredis": "^5.4.1",
         "next": "16.3.8",
+        "nodemailer": "^10.6.7",
         "pg": "^8.23.1",
         "react": "19.2.8",
         "react-dom": "19.2.8",

@@ -41,6 +41,10 @@ var rake := 0
 var results: Array[Dictionary] = []
 ## Whether the hands left at the end were shown.
 var shown := false
+## Moves made so far in the hand. A client sends it back with a move, so
+## that one meant for a turn that has since passed (it ran out of time) is
+## not taken for the next.
+var moves := 0
 
 # The five cards for the table, face up or not.
 var _cards := PackedInt32Array()
@@ -161,6 +165,7 @@ func act(seat: int, action: int) -> bool:
 		_:
 			return false
 	_acted[seat] = true
+	moves += 1
 	if _count_live() == 1:
 		_finish()
 	else:

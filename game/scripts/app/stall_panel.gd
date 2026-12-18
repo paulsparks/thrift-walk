@@ -6,6 +6,9 @@ extends RefCounted
 ## Claims go through the game server (Server.submit_placement), which checks
 ## the player is standing at the sign and asks the backend; the backend decides.
 
+## How long a claim or release waits for the game server before the panel
+## stops waiting (a late answer is still taken).
+var answer_seconds := 15.0
 var _stall_id := ""
 var _stores: Array = []
 var _stores_loading := false
@@ -15,6 +18,8 @@ var _stores_known := false
 var _stores_failed := false
 var _load_serial := 0
 var _command: Dictionary = {}
+# The stall whose sign `_command` was sent from. A release does not name it.
+var _command_stall := ""
 var _serial := 0
 var _busy := false
 var _confirm := false
@@ -47,6 +52,7 @@ func clear() -> void:
 	_stores_known = false
 	_stores_failed = false
 	_command.clear()
+	_command_stall = ""
 	_serial += 1
 	_busy = false
 	_confirm = false
@@ -64,17 +70,23 @@ func handle_result(result: Dictionary) -> bool:
 	if _command.is_empty() or result.get("requestId") != _command.get("requestId"):
 		return false
 	var claiming := str(_command.get("op", "")) == "claim"
+	# A late answer can come once another sign is open: its refusal is not about that stall.
+	var here := _command_stall == _stall_id
 	_serial += 1
 	_busy = false
 	_command.clear()
+	_command_stall = ""
 	_confirm = false
 	_restored = 0
 	if (result.status as int) == 200:
+		# An answer that came after the wait ran out replaces its notice.
+		if here:
+			_error = ""
 		# Show the change now; the next snapshot confirms it for everyone.
 		Market.set_my_stall(result.data as Dictionary if claiming else {})
 		if claiming:
 			_restored = (result.data as Dictionary).get("restored", 0) as int
-	else:
+	elif here:
 		# For example, someone else claimed the stall first.
 		_error = Api.message(result)
 	Market.poll_world()
@@ -251,19 +263,22 @@ func _send(command: Dictionary) -> void:
 	_busy = true
 	_error = ""
 	_command = command
+	_command_stall = _stall_id
 	_serial += 1
 	var serial := _serial
 	_render()
 	Server.submit_placement(command)
-	await AppUI.get_tree().create_timer(15).timeout
+	await AppUI.get_tree().create_timer(answer_seconds).timeout
 	if not _busy or serial != _serial:
 		return
-	# No answer. The request may still have gone through, so show what the
-	# world says now rather than guessing.
+	# No answer yet. The request may still go through: the command is kept, so
+	# a late answer is still shown (handle_result), and the world is asked now.
 	_serial += 1
 	_busy = false
-	_command.clear()
-	_error = "The mall did not answer. Check the stall and try again."
+	_error = (
+		"No answer yet. %s may still go through, and this panel will show it if it does."
+		% ("Your claim" if str(command.get("op", "")) == "claim" else "Giving up the stall")
+	)
 	Market.poll_world()
 	if _showing():
 		_render()

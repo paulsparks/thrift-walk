@@ -277,9 +277,10 @@ func _tick() -> void:
 func _process(_delta: float) -> void:
 	_tick()
 	if _asking > 0 and Time.get_ticks_msec() - _asked > 20000:
-		# No answer. Nothing is lost: an unanswered bet is returned.
+		# No answer yet. Nothing is lost: an unanswered bet is returned, and a
+		# late answer is still shown.
 		_asking = 0
-		_say("The table did not answer. Check your bets and try again.", WARNING)
+		_say("The table is slow to answer. If your bets went through, they show here.", WARNING)
 
 
 func _say(text: String, color: Color = MarketTheme.INK) -> void:

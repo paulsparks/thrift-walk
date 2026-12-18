@@ -5,6 +5,11 @@ extends Node
 var _failed := false
 var _changes := 0
 var _grants: Array[int] = []
+# The stand-in backend for the join checks: what it has been asked for, and
+# how many requests it answers with 503 before it answers at all.
+var _backend: TCPServer
+var _joins := 0
+var _down_for := 0
 
 
 func _ready() -> void:
@@ -17,6 +22,7 @@ func _ready() -> void:
 	_check_forgetting()
 	_check_touch_layout()
 	await _check_server_calls()
+	await _check_join_retry()
 	print("TOKENS_SMOKE_PASS" if not _failed else "TOKENS_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
 
@@ -180,6 +186,94 @@ func _check_server_calls() -> void:
 		await get_tree().create_timer(0.05).timeout
 	check(answers.size() == 2, "calls for one account all finish")
 	check(Tokens.balance == Tokens.UNKNOWN, "a failed call tells no client anything")
+
+
+## A player who enters while the backend is down is still given the day's
+## tokens once it is back, and is not asked about once they have gone.
+func _check_join_retry() -> void:
+	var base_url := Api.base_url
+	Tokens.retry_seconds = 0.05
+	_backend = TCPServer.new()
+	var port := int(OS.get_environment("TOKENS_TEST_BACKEND_PORT"))
+	if port == 0:
+		port = 18299
+	check(_backend.listen(port, "127.0.0.1") == OK, "the stand-in backend starts")
+	Api.base_url = "http://127.0.0.1:%d" % port
+	_serve()
+	# Down for longer than one call's attempts, then back.
+	_down_for = Tokens.ATTEMPTS + 1
+	Server._identities[7] = {"sessionId": "s7", "userId": "user-7", "ready": true}
+	Tokens._player_entered(7)
+	await _until(func() -> bool: return _joins > Tokens.ATTEMPTS + 1, 10000)
+	check(
+		_joins == Tokens.ATTEMPTS + 2, "a join the backend missed is asked again until it answers"
+	)
+	await get_tree().create_timer(0.5).timeout
+	check(_joins == Tokens.ATTEMPTS + 2, "and not after it has answered")
+	# Down for good, and the player leaves.
+	_joins = 0
+	_down_for = 1000
+	Server._identities[8] = {"sessionId": "s8", "userId": "user-8", "ready": true}
+	Tokens._player_entered(8)
+	await _until(func() -> bool: return _joins > Tokens.ATTEMPTS, 10000)
+	check(_joins > Tokens.ATTEMPTS, "the backend is asked again while it is down")
+	Server._identities.erase(8)
+	await _until(func() -> bool: return (Tokens.get("_calling") as Dictionary).is_empty(), 3000)
+	var asked := _joins
+	await get_tree().create_timer(1.0).timeout
+	check(_joins == asked, "a player who has gone is not asked about")
+	Server._identities.erase(7)
+	_backend.stop()
+	_backend = null
+	Api.base_url = base_url
+
+
+func _serve() -> void:
+	while _backend != null:
+		if _backend.is_connection_available():
+			_answer(_backend.take_connection())
+		await get_tree().process_frame
+
+
+func _answer(connection: StreamPeerTCP) -> void:
+	var received := ""
+	for frame in 300:
+		connection.poll()
+		if connection.get_available_bytes() > 0:
+			received += connection.get_utf8_string(connection.get_available_bytes())
+		var head := received.find("\r\n\r\n")
+		if head >= 0 and received.length() - head - 4 >= _content_length(received.left(head)):
+			break
+		await get_tree().process_frame
+	var status := "404 Not Found"
+	var body := '{"message":"No."}'
+	if received.begins_with("POST /api/market/server/token-join "):
+		_joins += 1
+		status = "503 Service Unavailable"
+		if _joins > _down_for:
+			status = "200 OK"
+			body = '{"balance":10,"lifetimeEarned":10,"granted":10}'
+	var response := "HTTP/1.1 %s\r\nContent-Type: application/json\r\n" % status
+	response += "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % [body.length(), body]
+	connection.put_data(response.to_utf8_buffer())
+	for frame in 30:
+		await get_tree().process_frame
+	connection.disconnect_from_host()
+
+
+func _content_length(head: String) -> int:
+	for line in head.split("\r\n"):
+		if line.to_lower().begins_with("content-length:"):
+			return line.substr(15).strip_edges().to_int()
+	return 0
+
+
+func _until(done: Callable, ms: int) -> void:
+	var end := Time.get_ticks_msec() + ms
+	while Time.get_ticks_msec() < end:
+		if done.call():
+			return
+		await get_tree().process_frame
 
 
 func check(ok: bool, description: String) -> void:

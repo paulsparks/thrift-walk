@@ -77,7 +77,7 @@ static func attach(field: LineEdit, action: String, cancelled: Callable = Callab
 	field.gui_input.connect(
 		func(event: InputEvent) -> void: _tapped(field, event, action, cancelled)
 	)
-	field.tree_exiting.connect(func() -> void: _close(field))
+	field.tree_exiting.connect(func() -> void: close(field))
 
 
 static func _tapped(
@@ -109,7 +109,9 @@ static func open(field: LineEdit, action: String, cancelled: Callable = Callable
 	_bridge.call("show", field.text, field.placeholder_text, field.max_length, action, _callback)
 
 
-static func _close(field: LineEdit) -> void:
+## Takes the HTML text field away if it is open for `field`, without calling
+## anything back.
+static func close(field: LineEdit) -> void:
 	if _field == field:
 		_field = null
 		_bridge.call("hide")

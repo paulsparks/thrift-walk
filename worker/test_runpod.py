@@ -42,6 +42,16 @@ class Transfers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 worker.checked_url(url)
 
+    def test_transfer_errors_do_not_quote_the_signed_url(self):
+        url = "https://app.example.com/api/scan-transfer/a/b.jpg?expires=1&token=secret-token"
+        failure = requests.ConnectionError(f"Max retries exceeded with url: {url}")
+        with patch.object(worker.requests, "request", side_effect=failure):
+            with self.assertRaises(RuntimeError) as raised:
+                worker.transfer("GET", url)
+        self.assertNotIn("secret-token", str(raised.exception))
+        # Nor does the traceback, which would print the original as context.
+        self.assertTrue(raised.exception.__suppress_context__)
+
     def test_valid_signature_vector(self):
         url = dispatch.signed_url("s" * 32, "GET", "scan-1", "01.jpg", 2000000000)
         self.assertIn("token=", url)

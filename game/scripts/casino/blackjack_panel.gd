@@ -185,7 +185,8 @@ func _process(_delta: float) -> void:
 	var left := ceili(BlackjackGame.turn_left() / 1000.0)
 	_clock.text = "You stand in %d" % left if BlackjackGame.playing() and left > 0 else ""
 	if _waiting and Time.get_ticks_msec() - _asked > 20000:
-		# No answer. Nothing is lost: an unanswered bet is returned.
+		# No answer yet. Nothing is lost: an unanswered bet is returned, and a
+		# late answer is still shown (the hand arrives as `changed`).
 		_waiting = false
-		_refusal = "The table did not answer. Try again."
+		_refusal = "The table is slow to answer. If that went through, it shows here."
 		_refresh()

@@ -5,6 +5,15 @@ import { type SubmitEvent, useState } from "react";
 
 import { signUp } from "@/lib/auth-client";
 
+import {
+    FormError,
+    PasswordField,
+    SubmitButton,
+    TextField,
+} from "../_components/fields";
+
+const MIN_PASSWORD = 8;
+
 export function SignUpForm({ redirectTo }: { redirectTo: string }) {
     const router = useRouter();
     const [loading, setLoading] = useState(false);
@@ -12,9 +21,18 @@ export function SignUpForm({ redirectTo }: { redirectTo: string }) {
 
     async function onSubmit(e: SubmitEvent<HTMLFormElement>) {
         e.preventDefault();
+        if (loading) return;
         const data = new FormData(e.currentTarget);
         const password = String(data.get("password"));
 
+        // The browser checks this box too (it is `required`); this covers
+        // browsers that skip form validation.
+        if (!data.get("agree")) {
+            setError(
+                "Please confirm you are 18 or older and agree to the Terms of service and Privacy policy.",
+            );
+            return;
+        }
         if (password !== String(data.get("confirmPassword"))) {
             setError("Passwords do not match.");
             return;
@@ -45,68 +63,83 @@ export function SignUpForm({ redirectTo }: { redirectTo: string }) {
     }
 
     return (
-        <form onSubmit={onSubmit} className="flex flex-col gap-3">
-            <label className="fieldset">
-                <span className="fieldset-legend">Full name</span>
+        <form onSubmit={onSubmit} className="flex flex-col gap-5">
+            <TextField
+                id="sign-up-name"
+                label="Name"
+                name="name"
+                autoComplete="name"
+                maxLength={120}
+                hint="Other members see this name, for example on the leaderboards."
+                required
+            />
+            <TextField
+                id="sign-up-email"
+                label="Email"
+                type="email"
+                name="email"
+                autoComplete="email"
+                inputMode="email"
+                required
+            />
+            <PasswordField
+                id="sign-up-password"
+                label="Password"
+                name="password"
+                autoComplete="new-password"
+                minLength={MIN_PASSWORD}
+                hint={`At least ${MIN_PASSWORD} characters.`}
+                required
+            />
+            <PasswordField
+                id="sign-up-confirm"
+                label="Confirm password"
+                name="confirmPassword"
+                autoComplete="new-password"
+                minLength={MIN_PASSWORD}
+                required
+            />
+
+            <label className="flex cursor-pointer items-start gap-3">
                 <input
-                    type="text"
-                    name="name"
-                    placeholder="Full name"
-                    autoComplete="name"
-                    className="input input-neutral w-full"
+                    type="checkbox"
+                    name="agree"
+                    value="yes"
                     required
+                    className="checkbox mt-0.5 shrink-0 border-base-content/70"
                 />
-            </label>
-            <label className="fieldset">
-                <span className="fieldset-legend">Email</span>
-                <input
-                    type="email"
-                    name="email"
-                    placeholder="your@email.com"
-                    autoComplete="email"
-                    className="input input-neutral w-full"
-                    required
-                />
-            </label>
-            <label className="fieldset">
-                <span className="fieldset-legend">Password</span>
-                <input
-                    type="password"
-                    name="password"
-                    placeholder="At least 8 characters"
-                    autoComplete="new-password"
-                    minLength={8}
-                    className="input input-neutral w-full"
-                    required
-                />
-            </label>
-            <label className="fieldset">
-                <span className="fieldset-legend">Confirm password</span>
-                <input
-                    type="password"
-                    name="confirmPassword"
-                    placeholder="Confirm password"
-                    autoComplete="new-password"
-                    minLength={8}
-                    className="input input-neutral w-full"
-                    required
-                />
+                <span>
+                    I am 18 or older and agree to the{" "}
+                    <a
+                        href="/terms"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="link font-semibold"
+                    >
+                        Terms of service
+                        <span className="sr-only"> (opens in a new tab)</span>
+                    </a>{" "}
+                    and{" "}
+                    <a
+                        href="/privacy"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="link font-semibold"
+                    >
+                        Privacy policy
+                        <span className="sr-only"> (opens in a new tab)</span>
+                    </a>
+                    .
+                </span>
             </label>
 
-            {error && (
-                <div role="alert" className="alert alert-error">
-                    <span>{error}</span>
-                </div>
-            )}
+            <FormError message={error} />
 
-            <button
-                type="submit"
-                className="btn btn-primary mt-2"
-                disabled={loading}
-            >
-                {loading && <span className="loading loading-spinner" />}
-                Create account
-            </button>
+            <SubmitButton
+                busy={loading}
+                label="Create account"
+                busyLabel="Creating account…"
+            />
         </form>
     );
 }

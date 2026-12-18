@@ -10,14 +10,32 @@ export class MarketError extends Error {
 export function fail(status: number, code: string, message: string): never {
     throw new MarketError(status, code, message);
 }
+/**
+ * A required piece of text, trimmed, of 1 to `max` characters. Characters are
+ * counted as code points, as the game's text fields and the database's
+ * length() checks count them, so an emoji is one character, not two.
+ */
 export function text(value: unknown, field: string, max = 120): string {
-    if (typeof value !== "string" || !value.trim() || value.trim().length > max)
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (
+        !trimmed ||
+        // A code point is at most two UTF-16 units: skip counting the obvious.
+        trimmed.length > max * 2 ||
+        (trimmed.length > max && [...trimmed].length > max)
+    )
         fail(
             422,
             "INVALID_INPUT",
             `${field} must contain 1–${max} characters.`,
         );
-    return value.trim();
+    // The database cannot store a NUL character in text.
+    if (trimmed.includes("\0"))
+        fail(
+            422,
+            "INVALID_INPUT",
+            `${field} contains a character that is not allowed.`,
+        );
+    return trimmed;
 }
 export function listingUrl(value: unknown): string {
     const raw = text(value, "Listing URL", 2048);
@@ -48,7 +66,9 @@ export const WORLD_ID = "retro_mall";
 //      kept open on the backend until settled: casino-* calls).
 //   8: the casino's baccarat, blackjack and poker tables, and taking chips
 //      back off a bet (new messages between the game and its server).
-export const GAME_PROTOCOL = 8;
+//   9: the game server tells players only the world's revision; they fetch
+//      the world over HTTP (a WebSocket message over 64 KiB is dropped).
+export const GAME_PROTOCOL = 9;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))

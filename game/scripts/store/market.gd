@@ -1,6 +1,13 @@
 extends Node
 signal refreshed
 signal preview_changed(message: String)
+# A media download finished, so one that is waiting may start.
+signal download_finished
+# A picture or model download ended, so anyone waiting for the same one may
+# look in the cache (see _take_turn).
+signal media_settled
+# How a media download went (see _download).
+enum Fetch { OK, TEMPORARY, PERMANENT, CANCELLED }
 const FRAME := preload("res://scenes/objects/store/product_frame.tscn")
 const ROTATION_STEP := PI / 12.0
 # Placements are stored in their surface's local space: a node in the
@@ -18,10 +25,30 @@ const TABLE_REACH := 2.0
 const WALL_REACH := 3.5
 const AIM_REACH := 4.0
 # How often the world is fetched from the backend. The game server asks every
-# SERVER_POLL_MS and passes any change straight on to its players, so a client
-# only asks for itself now and then, in case one of those messages went astray.
+# SERVER_POLL_MS and tells its players the new revision whenever it changes
+# (Server.world_changed); each player then fetches the world over HTTP. A
+# client also asks now and then on its own, in case one of those messages went
+# astray.
 const SERVER_POLL_MS := 2000
 const CLIENT_POLL_MS := 10000
+# Every player hears of a change at the same moment. Each waits a random time
+# up to this long before fetching, so they do not all reach the backend at once.
+const CHANGE_SPREAD_MS := 800
+# Longest side of a picture on a frame. A frame is about half a meter wide, so
+# this is plenty; a phone photo at full size would take tens of MB per frame.
+const MAX_TEXTURE_SIZE := 1024
+# Media downloads running at once. The rest wait their turn, and a download's
+# time limit only starts when it does. Thumbnails do not wait.
+const MAX_DOWNLOADS := 4
+# Time limits for the first try. Each try after a failure gets one more of
+# these, so a big file on a slow line can still arrive.
+const IMAGE_TIMEOUT := 30.0
+const MODEL_TIMEOUT := 30.0
+# After this many failed downloads of the same picture or model, the mall's
+# frames stop asking for it (see gave_up). One that can never work (refused,
+# missing, too big, or not a picture or model the game can read) counts as all
+# of them at once.
+const MAX_ATTEMPTS := 4
 var placements: Dictionary = {}
 # Claimed stalls from the latest snapshot, keyed by stall id (see stall.gd).
 # Each is {stallId, storeName, mine, storeId}; a stall that is not listed is
@@ -32,9 +59,23 @@ var frames: Dictionary[String, ProductFrame] = {}
 var revision := -1
 var _world: Node
 var _polling := false
+# Something asked for the world while a fetch was under way, and that fetch may
+# have been answered before the change: fetch once more when it ends.
+var _poll_again := false
+# The newest revision the game server has announced that this client has not
+# fetched yet, or -1.
+var _wanted_revision := -1
+var _change_pending := false
 var _next_poll := 0
+var _downloads := 0
 var _textures: Dictionary[String, Texture2D] = {}
 var _models: Dictionary[String, PackedScene] = {}
+# Failed downloads by media key (see _media_key): how many in a row, or
+# MAX_ATTEMPTS once one can never work.
+var _failures: Dictionary[String, int] = {}
+# Media being downloaded now, by key. Anyone else asking for it waits for that
+# download instead of starting their own.
+var _loading: Dictionary[String, bool] = {}
 var _preview_material: StandardMaterial3D
 var _preview_elapsed := 0.0
 var _preview_message := ""
@@ -69,6 +110,7 @@ func clear() -> void:
 	stalls.clear()
 	_textures.clear()
 	_models.clear()
+	_failures.clear()
 	revision = -1
 
 
@@ -92,6 +134,7 @@ func _physics_process(delta: float) -> void:
 
 func poll_world() -> void:
 	if _polling:
+		_poll_again = true
 		return
 	_polling = true
 	_next_poll = (
@@ -110,13 +153,53 @@ func poll_world() -> void:
 		and epoch == Api.generation
 		and (result.status as int) == 200
 	):
-		if apply_snapshot(result.data as Dictionary) and Server.is_dedicated():
-			Server.broadcast_snapshot(result.data as Dictionary)
+		# These fetches never overlap, so this is the newest world there is.
+		if apply_snapshot(result.data as Dictionary, true) and Server.is_dedicated():
+			Server.broadcast_world_changed(revision)
 	_polling = false
+	# Fetch once more if a change may have been missed. The flags are cleared
+	# first, so a backend that is down is not asked again and again.
+	var again := _poll_again or (_wanted_revision >= 0 and _wanted_revision != revision)
+	_poll_again = false
+	_wanted_revision = -1
+	if again:
+		poll_world()
 
 
-## Returns true when the snapshot was newer than the current revision and was applied.
-func apply_snapshot(data: Dictionary) -> bool:
+## The game server says the world is now at revision `next`. Fetches it, unless
+## this client has it already, after a short random wait (CHANGE_SPREAD_MS).
+## A revision below this client's is fetched too: the backend's count went back
+## (a database restored from a backup, say), and the world with it.
+func world_changed(next: int) -> void:
+	if next == revision:
+		return
+	# The game server announces in order, so the last announcement is the newest.
+	_wanted_revision = next
+	if _change_pending:
+		return
+	_change_pending = true
+	var epoch := Api.generation
+	var world := Server.current_world()
+	await get_tree().create_timer(randf() * CHANGE_SPREAD_MS / 1000.0).timeout
+	_change_pending = false
+	var target := _wanted_revision if _wanted_revision >= 0 else next
+	if epoch != Api.generation or world == null or world != Server.current_world():
+		return
+	if target == revision:
+		return
+	if _polling:
+		# The fetch under way fetches again when it ends if it falls short.
+		_wanted_revision = target
+	else:
+		poll_world()
+
+
+## Returns true when the snapshot was newer than the current revision and was
+## applied. With `latest`, the caller knows no newer snapshot has been applied
+## (poll_world's fetches never overlap), so one with a lower revision is applied
+## too: the backend's count went back, after a restore from a backup, say. Left
+## out, the mall would ignore every change until the count passed the old one.
+func apply_snapshot(data: Dictionary, latest: bool = false) -> bool:
 	var world := Server.current_world()
 	if world == null:
 		return false
@@ -124,7 +207,7 @@ func apply_snapshot(data: Dictionary) -> bool:
 		clear()
 		_world = world
 	var next := str(data.get("revision", -1)).to_int()
-	if next <= revision:
+	if next < 0 or next == revision or (next < revision and not latest):
 		return false
 	revision = next
 	var seen: Dictionary = {}
@@ -178,69 +261,190 @@ func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture
 		return _textures[key]
 	if id.is_empty():
 		return null
+	if not await _take_turn(key):
+		return _textures.get(key)
 	var url := Api.base_url + "/api/media/"
 	url += (
 		"models/" + id.uri_encode() + "?preview=1"
 		if scan
 		else id.uri_encode() + ("?thumb=1" if thumbnail else "")
 	)
-	var body := await _download(url, 10, 10 * 1024 * 1024)
-	if body.is_empty():
-		return null
-	var image := Image.new()
-	var error := image.load_png_from_buffer(body) if scan else image.load_webp_from_buffer(body)
-	if error != OK:
-		return null
-	var loaded := ImageTexture.create_from_image(image)
-	# Bound the cache; world nodes keep their own texture references.
-	if _textures.size() >= 128:
-		_textures.clear()
-	_textures[key] = loaded
+	var fetched := await _download(
+		url, _timeout(IMAGE_TIMEOUT, key), 10 * 1024 * 1024, not thumbnail
+	)
+	var outcome: Fetch = fetched.outcome
+	var loaded: Texture2D = null
+	if outcome == Fetch.OK:
+		loaded = picture_texture(fetched.body as PackedByteArray, scan)
+		if loaded == null:
+			outcome = Fetch.PERMANENT
+		else:
+			# Bound the cache; world nodes keep their own texture references.
+			if _textures.size() >= 64:
+				_textures.clear()
+			_textures[key] = loaded
+	_settle(key, outcome)
 	return loaded
 
 
-func model(id: String) -> Node3D:
+## Whether the mall's frames have stopped asking for this scan's model, or this
+## full-size picture: its downloads failed MAX_ATTEMPTS times in a row, or it
+## can never work. Forgotten when the world is cleared.
+func gave_up(id: String, is_model: bool) -> bool:
+	return (_failures.get(_model_key(id) if is_model else id, 0) as int) >= MAX_ATTEMPTS
+
+
+## A downloaded picture (WebP, or PNG if `png`) as a texture at most
+## MAX_TEXTURE_SIZE on its longest side, with mipmaps for viewing from afar.
+## Null if it does not decode.
+static func picture_texture(body: PackedByteArray, png: bool = false) -> Texture2D:
+	var image := Image.new()
+	var error := image.load_png_from_buffer(body) if png else image.load_webp_from_buffer(body)
+	if error != OK or image.is_empty():
+		return null
+	if maxi(image.get_width(), image.get_height()) > MAX_TEXTURE_SIZE:
+		# Halve first: one big resampling step would skip most of the pixels.
+		while maxi(image.get_width(), image.get_height()) >= MAX_TEXTURE_SIZE * 2:
+			image.shrink_x2()
+		var factor := float(MAX_TEXTURE_SIZE) / maxi(image.get_width(), image.get_height())
+		image.resize(
+			maxi(1, roundi(image.get_width() * factor)),
+			maxi(1, roundi(image.get_height() * factor)),
+			Image.INTERPOLATE_CUBIC
+		)
+	image.generate_mipmaps()
+	return ImageTexture.create_from_image(image)
+
+
+## A finished scan's model, ready to instantiate, or null if it is unavailable.
+## A scene rather than a node: whoever asked may be gone by the time the
+## download ends, and a node that nobody takes is never freed.
+func model_scene(id: String) -> PackedScene:
 	if _models.has(id):
-		return _models[id].instantiate() as Node3D
+		return _models[id]
 	if id.is_empty():
 		return null
-	var body := await _download(
-		Api.base_url + "/api/media/models/" + id.uri_encode(), 30, 32 * 1024 * 1024
+	var key := _model_key(id)
+	if not await _take_turn(key):
+		return _models.get(id)
+	var fetched := await _download(
+		Api.base_url + "/api/media/models/" + id.uri_encode(),
+		_timeout(MODEL_TIMEOUT, key),
+		32 * 1024 * 1024
 	)
-	if body.is_empty():
-		return null
+	var outcome: Fetch = fetched.outcome
+	var packed: PackedScene = null
+	if outcome == Fetch.OK:
+		packed = _pack_model(fetched.body as PackedByteArray)
+		if packed == null:
+			outcome = Fetch.PERMANENT
+		else:
+			if _models.size() >= 16:
+				_models.clear()
+			_models[id] = packed
+	_settle(key, outcome)
+	return packed
+
+
+static func _pack_model(body: PackedByteArray) -> PackedScene:
 	var loaded := ScanModel.from_glb(body)
 	if loaded == null:
 		return null
 	var packed := PackedScene.new()
-	if packed.pack(loaded) == OK:
-		if _models.size() >= 16:
-			_models.clear()
-		_models[id] = packed
-	return loaded
+	var error := packed.pack(loaded)
+	loaded.free()
+	return packed if error == OK else null
 
 
-## GETs an authenticated media URL. Empty on any failure or if the session
-## generation changed while the request was in flight.
-func _download(url: String, timeout: float, limit: int) -> PackedByteArray:
+static func _model_key(id: String) -> String:
+	return "model:" + id
+
+
+## Whether this caller should download `key` itself. If someone else is already
+## downloading it, waits for them and says no: what they got, if anything, is
+## in the cache by then.
+func _take_turn(key: String) -> bool:
+	if not _loading.has(key):
+		_loading[key] = true
+		return true
+	while _loading.has(key):
+		await media_settled
+	return false
+
+
+## Notes how a download of `key` went, and lets anyone waiting for it go on.
+func _settle(key: String, outcome: Fetch) -> void:
+	_loading.erase(key)
+	match outcome:
+		Fetch.OK:
+			_failures.erase(key)
+		Fetch.TEMPORARY:
+			_failures[key] = (_failures.get(key, 0) as int) + 1
+		Fetch.PERMANENT:
+			_failures[key] = MAX_ATTEMPTS
+	media_settled.emit()
+
+
+## The time limit for the next download of `key`: one more `base` for each
+## time it has failed, as a big file on a slow line needs longer.
+func _timeout(base: float, key: String) -> float:
+	return base * (1 + mini(_failures.get(key, 0) as int, MAX_ATTEMPTS - 1))
+
+
+## A new copy of a scan's model, or null. Only for callers that are never freed
+## while they wait (see model_scene).
+func model(id: String) -> Node3D:
+	var packed := await model_scene(id)
+	return packed.instantiate() as Node3D if packed != null else null
+
+
+## GETs an authenticated media URL: {outcome: Fetch, body}. The body is empty
+## unless the outcome is OK. CANCELLED if the session generation changed while
+## the request was in flight. A `queued` download waits while MAX_DOWNLOADS
+## others are running.
+func _download(url: String, timeout: float, limit: int, queued: bool = true) -> Dictionary:
 	var epoch := Api.generation
+	var empty := PackedByteArray()
+	if queued:
+		while _downloads >= MAX_DOWNLOADS:
+			await download_finished
+			if epoch != Api.generation:
+				return {"outcome": Fetch.CANCELLED, "body": empty}
+		_downloads += 1
 	var http := HTTPRequest.new()
 	http.timeout = timeout
 	http.body_size_limit = limit
 	add_child(http)
 	http.max_redirects = 0
-	if http.request(url, Api.cookie_headers()) != OK:
-		http.queue_free()
-		return PackedByteArray()
-	var result: Array = await http.request_completed
+	var result: Array = [HTTPRequest.RESULT_CANT_CONNECT, 0, [], PackedByteArray()]
+	if http.request(url, Api.cookie_headers()) == OK:
+		result = await http.request_completed
 	http.queue_free()
-	if (
-		epoch != Api.generation
-		or (result[0] as int) != HTTPRequest.RESULT_SUCCESS
-		or (result[1] as int) != 200
-	):
-		return PackedByteArray()
-	return result[3] as PackedByteArray
+	if queued:
+		_downloads -= 1
+		# Deferred, so a waiting download never starts inside this one's call.
+		download_finished.emit.call_deferred()
+	if epoch != Api.generation:
+		return {"outcome": Fetch.CANCELLED, "body": empty}
+	var outcome := _outcome(result[0] as int, result[1] as int)
+	return {"outcome": outcome, "body": result[3] if outcome == Fetch.OK else empty}
+
+
+## Whether a download that ended with this HTTPRequest result and HTTP status
+## worked, may work if tried again, or never will. A time limit or a dropped
+## connection is worth another try; a refusal, a missing file or one over the
+## size limit is not. 401 and 408 and 429 say to come back later.
+static func _outcome(result: int, status: int) -> Fetch:
+	var outcome := Fetch.TEMPORARY
+	if result == HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED:
+		outcome = Fetch.PERMANENT
+	elif result != HTTPRequest.RESULT_SUCCESS:
+		outcome = Fetch.TEMPORARY
+	elif status == 200:
+		outcome = Fetch.OK
+	elif status >= 400 and status < 500 and status not in [401, 408, 429]:
+		outcome = Fetch.PERMANENT
+	return outcome
 
 
 func find_surface(surface_id: String) -> Node3D:
@@ -348,7 +552,7 @@ func begin(item: Dictionary) -> void:
 	InputMode.set_mode(InputMode.Mode.PLACING)
 	if item.get("scanJobId") != null:
 		_preview.mesh = null
-		preview_changed.emit("Loading model…")
+		_say("Loading model…")
 		_preview_model(str(item.scanJobId), _preview)
 
 
@@ -359,7 +563,7 @@ func _preview_model(id: String, target: MeshInstance3D) -> void:
 			loaded.free()
 		return
 	if loaded == null:
-		preview_changed.emit("Model unavailable. %s to return to inventory" % _back_control())
+		_say("Model unavailable. %s to return to inventory" % _back_control())
 		return
 	for mesh: MeshInstance3D in loaded.get_children():
 		mesh.material_override = _preview_material
@@ -404,7 +608,7 @@ func validate_position(
 		return "Invalid item position"
 	if not is_finite(yaw) or absf(yaw) > PI + 0.00001 or (not table and yaw != 0.0):
 		return "Invalid item rotation"
-	var half := footprint_half(yaw)
+	var half := _footprint_half(yaw)
 	if table:
 		if (
 			absf(pos.x) > TABLE_HALF_X - half
@@ -451,7 +655,7 @@ func validate_position(
 			absf((entry.z as float) - pos.z) if table else absf((entry.y as float) - pos.y)
 		)
 		var other_yaw := entry.get("yaw", 0.0) as float
-		var separation := half + footprint_half(other_yaw) + 0.01
+		var separation := half + _footprint_half(other_yaw) + 0.01
 		if (
 			check_overlap
 			and str(entry.get("surfaceId", "")) == surface_id
@@ -476,7 +680,7 @@ func _stall_problem(surface: Node3D) -> String:
 
 
 ## Half the axis-aligned width of a 0.6 m square footprint rotated by yaw.
-func footprint_half(yaw: float) -> float:
+func _footprint_half(yaw: float) -> float:
 	return 0.3 * (absf(cos(yaw)) + absf(sin(yaw)))
 
 
@@ -495,8 +699,7 @@ func _update_preview() -> void:
 		_valid = false
 		var missing := "Aim at a table" if table else "Choose a display wall"
 		if missing != _preview_message:
-			_preview_message = missing
-			preview_changed.emit(missing)
+			_say(missing)
 		return
 	var surface_id := str(surface.get_meta("surface_id"))
 	# Intersect the aim ray with the surface plane in the surface's local space.
@@ -543,8 +746,7 @@ func _update_preview() -> void:
 			else reason
 		)
 	if message != _preview_message:
-		_preview_message = message
-		preview_changed.emit(message)
+		_say(message)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -564,6 +766,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		confirm_placement()
 
 
+## Shows `message` under the placement preview. Every hint goes through here:
+## _update_preview only speaks when its hint differs from the last one shown.
+func _say(message: String) -> void:
+	_preview_message = message
+	preview_changed.emit(message)
+
+
 ## What the player uses to leave placement: a key, or a touch button.
 func _back_control() -> String:
 	return "Cancel" if InputMode.touch else "Esc"
@@ -574,8 +783,10 @@ func preview_rotates() -> bool:
 	return InputMode.mode == InputMode.Mode.PLACING and _wanted_kind() == "table"
 
 
-## Turns the model being placed by one step, clockwise for a positive
-## `direction`. Returns false if there is nothing to turn.
+## Turns the model being placed by one step, counterclockwise seen from above
+## for a positive `direction` (its front swings to the right of a player
+## facing it). Unturned, a model's front (+Z) faces the way its table does.
+## Returns false if there is nothing to turn.
 func rotate_preview(direction: float) -> bool:
 	if not preview_rotates() or not _preview_ready or _pending:
 		return false
@@ -605,16 +816,14 @@ func confirm_placement() -> void:
 		"yaw": _yaw
 	}
 	Server.submit_placement(_last_command)
-	preview_changed.emit("Saving…")
+	_say("Saving…")
 	_retry_pending(_request_id)
 
 
 func _retry_pending(id: String) -> void:
 	await get_tree().create_timer(15).timeout
 	if _pending and id == _request_id:
-		preview_changed.emit(
-			"Connection interrupted. Reconciling… %s to return to inventory" % _back_control()
-		)
+		_say("Connection interrupted. Reconciling… %s to return to inventory" % _back_control())
 		poll_world()
 		Server.submit_placement(_last_command)
 		_retry_pending(id)
@@ -626,9 +835,7 @@ func _result(result: Dictionary) -> void:
 	if (result.status as int) == 0 or (result.status as int) >= 500:
 		# The commit may have succeeded. Keep the exact command pending; its
 		# existing retry timer reconciles and reuses the same idempotency key.
-		preview_changed.emit(
-			"Connection interrupted. Reconciling… %s to return to inventory" % _back_control()
-		)
+		_say("Connection interrupted. Reconciling… %s to return to inventory" % _back_control())
 		poll_world()
 		return
 	_pending = false
@@ -637,7 +844,7 @@ func _result(result: Dictionary) -> void:
 		poll_world()
 		InputMode.set_mode(InputMode.Mode.PLAYING)
 	else:
-		preview_changed.emit(Api.message(result))
+		_say(Api.message(result))
 		# Preserve the error until the user deliberately chooses a new position.
 		_valid = false
 		_failed_position = _position

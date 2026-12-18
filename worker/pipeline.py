@@ -122,6 +122,17 @@ MISPLACED_OUTLINE = 0.4
 MISPLACED_KEPT = 0.1
 MISPLACED_GROW = 2
 MISPLACED_SAMPLE = 60_000
+# The model's front is the side its first photo shows (see front_turn). A
+# footprint (the item seen from straight above) that fills at least this share
+# of the smallest rectangle around it is a box, and its front is squared to its
+# nearest side. A round one fills pi/4 (0.79); the scanned tissue boxes and oil
+# bottle fill 0.93 to 0.98, a jug with a handle and the cannon 0.73 to 0.82.
+FRONT_BOX_FILL = 0.88
+# A first photo whose position lies less than this share of its distance from
+# the item off to the side was taken from nearly straight above (within about
+# 15 degrees). The bottom edge of the picture, where the photographer stood,
+# then says which side it shows.
+FRONT_STEEP = 0.25
 
 # Called with a 0-100 percentage as the pipeline advances.
 ProgressFn = Callable[[int], None]
@@ -291,9 +302,16 @@ def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
     work_dir.mkdir(parents=True, exist_ok=True)
     prepared: list[str] = []
     for index, path in enumerate(image_paths, start=1):
-        with Image.open(path) as source:
-            # Phones store rotation in EXIF; bake it in so all views agree.
-            upright = ImageOps.exif_transpose(source).convert("RGB")
+        try:
+            with Image.open(path) as source:
+                # Phones store rotation in EXIF; bake it in so all views agree.
+                upright = ImageOps.exif_transpose(source).convert("RGB")
+        except (OSError, Image.DecompressionBombError) as exc:
+            # Pillow's own message names the file's path on the server.
+            log.warning("Could not read photo %d: %s", index, exc)
+            raise ValueError(
+                f"Photo {index} could not be read. Please retake it and try again."
+            ) from None
         upright.thumbnail((1600, 1600))  # plenty for a 512px model
         out_path = work_dir / f"{index:02d}.jpg"
         upright.save(out_path, "JPEG", quality=95)
@@ -352,7 +370,6 @@ def load_model(device: str):
     return _model
 
 
-@timed("reconstruction", cuda=True)
 def _restore_hierarchy_distance() -> None:
     """Let MASt3R's alignment find SciPy's distance functions where it looks.
 
@@ -370,6 +387,7 @@ def _restore_hierarchy_distance() -> None:
         hierarchy.distance = scipy.spatial.distance
 
 
+@timed("reconstruction", cuda=True)
 def reconstruct_point_cloud(
     image_files: list[str],
     cache_dir: Path,
@@ -1368,15 +1386,247 @@ def _finish_mesh(mesh, support, dense, report, photo_views=None):
     if dense is not None:
         # Camera poses refer to reconstruction space, before game orientation.
         dense["projection_vertices"] = vertices.copy()
-    # Bottom down, resting on y=0, centred in x/z.
-    vertices = _stand_on_bottom(
-        np.asarray(vertices),
-        support,
-        dense["vertices"] if dense is not None else None,
-        photo_views,
-    )
+    # Bottom down, resting on y=0, centred in x/z. The first photo's camera
+    # goes along, to tell which side is the item's front.
+    camera = _first_camera(photo_views) if dense is not None else None
+    carried = None
+    if dense is not None:
+        parts = [dense["vertices"]] + ([camera] if camera is not None else [])
+        carried = np.concatenate(parts)
+    vertices = _stand_on_bottom(np.asarray(vertices), support, carried, photo_views)
+    if dense is not None:
+        dense["vertices"] = carried[: len(dense["vertices"])]
+    if camera is not None:
+        eye, down, forward = carried[-3:]
+        # Applied to the written model (build_textured_model): turning the
+        # mesh before Blender lays out its texture would change that layout.
+        dense["turn"] = front_turn(vertices, eye, down - eye, forward - eye)
+        log.info(
+            "The first photo shows the item's front; turning it %.0f degrees",
+            np.degrees(dense["turn"]),
+        )
     report(85)
     return vertices, triangles, vertex_colours
+
+
+def _first_camera(photo_views) -> np.ndarray | None:
+    """The first photo's camera as three points, or None without photos.
+
+    The points are its position and one unit along its picture-down (+y) and
+    viewing (+z) axes, so that moving them with the model moves the camera.
+    """
+    if not photo_views:
+        return None
+    pose = np.linalg.inv(np.asarray(photo_views[0]["world_to_camera"], np.float64))
+    eye = pose[:3, 3]
+    return np.stack([eye, eye + pose[:3, 1], eye + pose[:3, 2]])
+
+
+# --------------------------------------------------------------------------
+# Which way the model faces
+# --------------------------------------------------------------------------
+#
+# Models are Y-up glTF resting on y=0, and their front is +z: glTF, Godot and
+# the preview renderer all treat +z as the side that faces the viewer. The
+# website preview looks at it from the front right and a little above
+# (render_preview.py), and a model placed in the game before any turning shows
+# +z to the aisle side of its table (game/scripts/store/market.gd).
+#
+# A new scan's front is the side its first photo shows, since people start
+# from the front (the first photo kept: one left out as misplaced cannot say).
+# When the item's footprint is about a rectangle, the front is squared to the
+# nearest of its sides, so a box faces the shopper flat on rather than corner
+# first. The turn is applied to the written GLB, after Blender laid out the
+# texture, so it changes nothing else. orient.py turns finished scans by hand.
+
+
+def _turn_matrix(angle: float) -> np.ndarray:
+    """Rotation by `angle` radians about +y, as Godot's Basis(Vector3.UP, angle)."""
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def _toward_photographer(centre, eye, down, forward) -> np.ndarray | None:
+    """Unit (x, z) direction from the item towards where a photo was taken.
+
+    `eye` is the camera's position, `down` and `forward` its picture-down
+    (+y) and viewing (+z) axes, all in the model's Y-up space.
+    """
+    offset = np.asarray(eye, np.float64) - centre
+    flat = offset[[0, 2]]
+    if np.linalg.norm(flat) >= FRONT_STEEP * np.linalg.norm(offset) > 0:
+        return flat / np.linalg.norm(flat)
+    # From nearly straight above. Tilting the phone up from looking down
+    # moves its forward axis away from the photographer and its picture-down
+    # axis towards them; the difference points to them at any tilt.
+    flat = (np.asarray(down, np.float64) - np.asarray(forward, np.float64))[[0, 2]]
+    length = float(np.linalg.norm(flat))
+    return flat / length if length > 1e-6 else None
+
+
+def _box_sides(footprint: np.ndarray) -> float | None:
+    """Heading of the sides of a box-like footprint, or None if it is not one.
+
+    `footprint` is the item's (x, z) points. A heading is the angle from +z
+    towards +x. The result is that of one side of the smallest rectangle
+    around the points, in [0, pi/2); the other sides are quarter turns from
+    it. None when the points fill less than FRONT_BOX_FILL of the rectangle.
+    """
+    from scipy.spatial import ConvexHull, QhullError
+
+    try:
+        hull = ConvexHull(np.asarray(footprint, np.float64))
+    except (QhullError, ValueError):
+        return None
+    corners = hull.points[hull.vertices]
+    edges = np.roll(corners, -1, axis=0) - corners
+    # The smallest rectangle has a side along one of the hull's edges.
+    best, best_area = None, np.inf
+    for angle in np.arctan2(edges[:, 0], edges[:, 1]) % (np.pi / 2):
+        along = corners @ np.array([np.sin(angle), np.cos(angle)])
+        across = corners @ np.array([np.cos(angle), -np.sin(angle)])
+        area = float(np.ptp(along) * np.ptp(across))
+        if area < best_area:
+            best, best_area = float(angle), area
+    if best is None or best_area <= 0 or hull.volume < FRONT_BOX_FILL * best_area:
+        return None
+    return best
+
+
+def front_turn(vertices, eye, down, forward) -> float:
+    """Turn about +y (radians) that brings the side a photo shows to +z.
+
+    `vertices` is the model standing Y-up; the photo's camera is given as in
+    _toward_photographer. A box-like model is squared to its nearest side.
+    """
+    vertices = np.asarray(vertices, np.float64)
+    centre = (vertices.min(axis=0) + vertices.max(axis=0)) / 2
+    direction = _toward_photographer(centre, eye, down, forward)
+    if direction is None:
+        return 0.0
+    front = float(np.arctan2(direction[0], direction[1]))
+    sides = _box_sides(vertices[:, [0, 2]])
+    if sides is not None:
+        quarter = np.pi / 2
+        front = sides + round((front - sides) / quarter) * quarter
+    return float(np.remainder(-front + np.pi, 2 * np.pi) - np.pi)
+
+
+def square_turn(vertices) -> float:
+    """Smallest turn about +y that squares a box-like model to the axes, else 0."""
+    sides = _box_sides(np.asarray(vertices, np.float64)[:, [0, 2]])
+    if sides is None:
+        return 0.0
+    return -(sides if sides <= np.pi / 4 else sides - np.pi / 2)
+
+
+def _glb_vec3(document: dict, binary: bytearray, index: int) -> np.ndarray:
+    """Writable view of a float VEC3 accessor's values inside `binary`."""
+    accessor = document["accessors"][index]
+    view = document["bufferViews"][accessor["bufferView"]]
+    if (
+        accessor.get("componentType") != 5126  # float
+        or accessor.get("type") != "VEC3"
+        or "sparse" in accessor
+        or view.get("byteStride", 12) != 12
+        or view.get("buffer", 0) != 0
+    ):
+        raise ValueError("Unsupported vertex layout in the model")
+    start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+    count = int(accessor["count"])
+    return np.frombuffer(binary, "<f4", count * 3, start).reshape(count, 3)
+
+
+def _read_glb(path: Path) -> tuple[dict, bytearray]:
+    import json
+    import struct
+
+    raw = Path(path).read_bytes()
+    magic, version, _total = struct.unpack_from("<4sII", raw, 0)
+    size, kind = struct.unpack_from("<I4s", raw, 12)
+    if magic != b"glTF" or version != 2 or kind != b"JSON":
+        raise ValueError(f"{path} is not a binary glTF 2.0 file")
+    document = json.loads(raw[20 : 20 + size])
+    binary_size, binary_kind = struct.unpack_from("<I4s", raw, 20 + size)
+    if binary_kind != b"BIN\0":
+        raise ValueError(f"{path} has no binary chunk")
+    return document, bytearray(raw[28 + size : 28 + size + binary_size])
+
+
+def glb_positions(path: Path) -> np.ndarray:
+    """Every vertex position of a GLB the worker wrote."""
+    document, binary = _read_glb(path)
+    return np.concatenate(
+        [
+            _glb_vec3(document, binary, primitive["attributes"]["POSITION"]).copy()
+            for mesh in document["meshes"]
+            for primitive in mesh["primitives"]
+        ]
+    )
+
+
+def turn_glb(path: Path, rotation) -> None:
+    """Turn a GLB's mesh by `rotation`: an angle about +y in radians, or 3x3.
+
+    Afterwards the model rests on y=0 and is centred in x and z, as the
+    pipeline leaves it. Only vertex positions and normals change: indices,
+    UVs, texture and material stay byte for byte as they were.
+    """
+    import json
+    import struct
+
+    matrix = (
+        _turn_matrix(rotation)
+        if np.ndim(rotation) == 0
+        else np.asarray(rotation, np.float64)
+    )
+    document, binary = _read_glb(path)
+    if any(
+        key in node
+        for node in document.get("nodes", [])
+        for key in ("matrix", "rotation", "translation", "scale")
+    ):
+        raise ValueError("Models with node transforms are not supported")
+    positions, normals = set(), set()
+    for mesh in document.get("meshes", []):
+        for primitive in mesh["primitives"]:
+            attributes = primitive["attributes"]
+            if "TANGENT" in attributes or primitive.get("targets"):
+                raise ValueError(
+                    "Models with tangents or morph targets are not supported"
+                )
+            positions.add(attributes["POSITION"])
+            if "NORMAL" in attributes:
+                normals.add(attributes["NORMAL"])
+    if not positions:
+        raise ValueError(f"{path} has no mesh")
+
+    turned = {
+        index: _glb_vec3(document, binary, index).astype(np.float64) @ matrix.T
+        for index in positions
+    }
+    everything = np.concatenate(list(turned.values()))
+    low, high = everything.min(axis=0), everything.max(axis=0)
+    shift = np.array([(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2])
+    for index, values in turned.items():
+        stored = _glb_vec3(document, binary, index)
+        stored[:] = values - shift
+        document["accessors"][index]["min"] = stored.min(axis=0).tolist()
+        document["accessors"][index]["max"] = stored.max(axis=0).tolist()
+    for index in normals:
+        stored = _glb_vec3(document, binary, index)
+        stored[:] = stored.astype(np.float64) @ matrix.T
+
+    text = json.dumps(document, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 4)
+    temporary = Path(path).with_name(Path(path).name + ".tmp")
+    with open(temporary, "wb") as file:
+        file.write(struct.pack("<4sII", b"glTF", 2, 28 + len(text) + len(binary)))
+        file.write(struct.pack("<I4s", len(text), b"JSON"))
+        file.write(text)
+        file.write(struct.pack("<I4s", len(binary), b"BIN\0"))
+        file.write(binary)
+    os.replace(temporary, path)
 
 
 # --------------------------------------------------------------------------
@@ -1421,6 +1671,8 @@ def build_textured_model(
         photo_views=photo_views,
         device=device,
     )
+    if dense.get("turn"):
+        turn_glb(output, dense["turn"])
 
 
 # --------------------------------------------------------------------------
@@ -1447,7 +1699,10 @@ def run_pipeline(
         POISSON_DEPTH,
         POISSON_THREADS,
     )
-    work_dir = output_glb.parent / "work"
+    # A folder of this run's own: a re-run of the same scan (or one a killed
+    # run left behind) must not share or delete it.
+    output_glb.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="work-", dir=output_glb.parent))
     try:
         report(3)
         files = prepare_images(image_paths, work_dir / "images")

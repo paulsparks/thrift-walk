@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { removeScanFiles } from "@/lib/scan-storage";
 
 // The failures this file writes. Each one moves the job's updatedAt, so they
 // must not be read back as the worker having done something. (The dispatcher
@@ -8,6 +9,8 @@ const EXPIRED =
 const NEVER_STARTED =
     "The scanner did not start within 3 minutes. Please try a new scan.";
 const STOPPED = "The scanner stopped responding. Please try a new scan.";
+/** Twice Node's 5-minute limit on receiving a request, for slow disks. */
+const ABANDONED_UPLOAD_MS = 10 * 60_000;
 
 /** A stopped dispatcher must not leave scans active indefinitely. */
 export async function expireScans(ownerId: string) {
@@ -68,6 +71,34 @@ export async function expireScans(ownerId: string) {
         where: { status: "Processing", updatedAt: { lt: stale } },
         data: stopped,
     });
+    // An upload whose photos never arrived (the web server stopped between
+    // creating the job and saving them) would wait forever: neither backend
+    // takes a job without photos. Until then it counts towards the member's
+    // scans in progress, although their scan list does not show it. Remove
+    // those once they are older than any upload can take: Node ends a request
+    // whose body has not arrived within 5 minutes (server.requestTimeout).
+    // (The local worker also removes them, after an hour: expire_stale in
+    // worker/run_worker.py.) An upload still saving finds its job gone and
+    // backs out (POST /api/scan).
+    const abandoned = await db.$qb
+        .deleteFrom("ScanJob")
+        .where("status", "=", "Pending")
+        // A new job's imagePaths is NULL (the column has no default).
+        .where((eb) =>
+            eb.or([
+                eb("imagePaths", "is", null),
+                eb(eb.fn("cardinality", ["imagePaths"]), "=", 0),
+            ]),
+        )
+        .where(
+            "createdAt",
+            "<",
+            new Date(now - ABANDONED_UPLOAD_MS).toISOString(),
+        )
+        .returning("id")
+        .execute();
+    // Along with any photos it had saved before it stopped.
+    for (const { id } of abandoned) await removeScanFiles(id);
     // A Pending job's updatedAt does not move while it waits its turn, so a
     // long wait behind a busy worker is not a failure. Only expire waiting
     // jobs when the worker has not claimed, advanced, finished or failed

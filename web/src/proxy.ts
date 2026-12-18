@@ -12,6 +12,7 @@ const PUBLIC_PAGES = new Set([
     "/reset-password",
     "/terms",
     "/privacy",
+    "/api/newsletter/unsubscribe", // the link in every newsletter email
     "/api/auth/sign-in/email",
     "/api/auth/sign-up/email",
     "/api/auth/sign-in/social",
@@ -29,6 +30,7 @@ const PUBLIC_FILES = new Set([
     "/game.webmanifest",
     "/game-icon-192.png",
     "/game-icon-512.png",
+    "/apple-icon.png", // the home-screen icon for the site itself
 ]);
 
 function isPublic(pathname: string) {
@@ -73,8 +75,26 @@ function rememberVerified(cookie: string) {
     verifiedSessions.set(cookie, Date.now() + VERIFIED_TTL_MS);
 }
 
+/**
+ * Whether a POST came from one of this site's own pages. Browsers send Origin
+ * with every POST; an older one may leave it out but send Sec-Fetch-Site.
+ * A request with neither is refused.
+ */
+function fromThisSite(request: NextRequest) {
+    const origin = request.headers.get("origin");
+    if (!origin) return request.headers.get("sec-fetch-site") === "same-origin";
+    const allowed = new Set([request.nextUrl.origin]);
+    if (process.env.BETTER_AUTH_URL)
+        allowed.add(new URL(process.env.BETTER_AUTH_URL).origin);
+    return allowed.has(origin);
+}
+
 async function signOut(request: NextRequest) {
-    const response = NextResponse.redirect(new URL("/sign-in", request.url));
+    // 303: the browser follows a redirect after a POST with a GET.
+    const response = NextResponse.redirect(
+        new URL("/sign-in", request.url),
+        303,
+    );
 
     try {
         // Invalidates the session in the DB and returns the Set-Cookie headers that clear it.
@@ -96,11 +116,33 @@ export default async function proxy(request: NextRequest) {
     const { pathname, search } = request.nextUrl;
     const cookie = getSessionCookie(request);
 
-    if (pathname === "/sign-out" || pathname === "/api/auth/sign-out") {
-        if (cookie) verifiedSessions.delete(cookie);
-    }
+    if (pathname === "/api/auth/sign-out" && cookie)
+        verifiedSessions.delete(cookie);
+    // Signing out takes a POST from one of this site's pages, so another site
+    // cannot sign a member out with a link, an image or a redirect. A GET
+    // shows a page with a Sign out button (app/(auth)/sign-out), so the
+    // plain links to /sign-out still lead somewhere useful.
     if (pathname === "/sign-out") {
-        return signOut(request);
+        if (request.method === "POST") {
+            if (!fromThisSite(request))
+                return new NextResponse(
+                    "To sign out, use the Sign out button on ThriftWalk.",
+                    {
+                        status: 403,
+                        headers: { "Cache-Control": "no-store" },
+                    },
+                );
+            if (cookie) verifiedSessions.delete(cookie);
+            return signOut(request);
+        }
+        if (request.method !== "GET" && request.method !== "HEAD")
+            return new NextResponse(null, {
+                status: 405,
+                headers: { Allow: "GET, HEAD, POST" },
+            });
+        if (!cookie)
+            return NextResponse.redirect(new URL("/sign-in", request.url));
+        return NextResponse.next();
     }
 
     if (
@@ -162,5 +204,13 @@ export default async function proxy(request: NextRequest) {
 }
 
 export const config = {
-    matcher: ["/((?!_next/static/|favicon\\.ico$).*)"],
+    // Next reads the whole body of every non-GET request the proxy sees into
+    // memory before the route runs (up to proxyClientMaxBodySize in
+    // next.config.ts, 1 MB). The three large uploads skip the proxy so they
+    // can stream: POST /api/scan and POST /api/market/upload check the
+    // session and approval themselves before reading the body, and
+    // /api/scan-transfer/* checks its signed token first.
+    matcher: [
+        "/((?!_next/static/|favicon\\.ico$|api/scan$|api/scan-transfer/|api/market/upload$).*)",
+    ],
 };

@@ -10,10 +10,12 @@ extends Node
 ##   told, who is paid what, and what the backend holds for each player
 ##   after every hand (which is what a stopped server would refund).
 ## - A player who does not move, one who gets up in the middle of a hand,
-##   and one who leaves the mall.
+##   and one who leaves the mall. A move meant for a turn whose time ran out
+##   is not taken for the next.
 ## - The house's player: it sits in with a player who is alone, costs the
 ##   bank nothing, and leaves for a second player.
-## - A backend out of reach, slow, or refusing.
+## - A backend out of reach, slow, or refusing, and chips it took after all
+##   when they could not be bought back after a hand.
 ## - Hundreds of hands played by chance between three players: every token
 ##   is accounted for.
 ##
@@ -33,6 +35,8 @@ class Bank:
 	var failing_debits := 0
 	## This many credits are refused for good: there is no asking again.
 	var refused_credits := 0
+	## The next debit from this account is made, but its answer is lost.
+	var lose_debit_for := ""
 
 	func debit(
 		id: int, amount: int, reason: String, request_id: String, round_id: String = ""
@@ -41,7 +45,11 @@ class Bank:
 			failing_debits -= 1
 			calls.append("refused " + request_id)
 			return _refusal(503, "UNAVAILABLE")
-		return await super(id, amount, reason, request_id, round_id)
+		var answer: Dictionary = await super(id, amount, reason, request_id, round_id)
+		if lose_debit_for != "" and users.get(id, "") == lose_debit_for:
+			lose_debit_for = ""
+			return _refusal(0, "UNREACHABLE")
+		return answer
 
 	func credit(
 		user_id: String,
@@ -86,6 +94,8 @@ func _ready() -> void:
 	await _check_races()
 	await _check_all_in()
 	await _check_books()
+	await _check_late_moves()
+	await _check_kept_chips()
 	await _check_stopped()
 	print("HOLDEM_SMOKE_PASS" if not _failed else "HOLDEM_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
@@ -729,6 +739,63 @@ func _check_books() -> void:
 
 ## If the game server stops, the backend refunds the bets left open: each
 ## player has what they held after the last hand that finished.
+## A move meant for a turn that has passed (its time ran out, and the play
+## came round to the player again) is not taken for the turn that is on now.
+func _check_late_moves() -> void:
+	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
+	await _sit("alice", 20)
+	await _sit("bob", 20)
+	var number := _number() + 1
+	check(await _until(_dealt(number)), "a hand for late moves")
+	var hand := _round()
+	var first := _place(hand.turn).user_id
+	var seen := PokerGame.public_state()
+	check((seen.moves as int) == 0 and (seen.hand as int) == number, "the table says which turn")
+	check(
+		(PokerGame.checked_state(seen).get("moves", -1) as int) == 0,
+		"and a client keeps it to send with a move"
+	)
+	check(PokerGame.play(first, CALL, number, 0).ok as bool, "a move for the turn that is on")
+	var second := _place(hand.turn).user_id
+	check(
+		_refused(PokerGame.play(second, RAISE, number, 0), "That turn is over"),
+		"one for a turn that has passed is refused"
+	)
+	check(
+		_refused(PokerGame.play(second, RAISE, number - 1, 1), "That turn is over"),
+		"as is one from the last hand"
+	)
+	check(hand.moves == 1 and hand.street == Poker.Street.PREFLOP, "and changes nothing")
+	check(PokerGame.play(second, CALL, number, 1).ok as bool, "the right turn is taken")
+	check(PokerGame.play(_place(hand.turn).user_id, FOLD).ok as bool, "as is a move sent without")
+	check(await _until(_paid_out), "the hand is paid")
+	check(PokerGame.leave_seat("alice").ok as bool and PokerGame.leave_seat("bob").ok as bool, "up")
+	check(await _until(func() -> bool: return _settled() and _round() == null), "table cleared")
+	check(_held("alice") + _held("bob") == 200, "no token is lost")
+
+
+## Chips that cannot be bought back after a hand, when the backend took the
+## tokens after all (its answer was lost) and will not call them off: they
+## are given back once the player is up, not left open until a restart.
+func _check_kept_chips() -> void:
+	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
+	await _sit("alice", 20)
+	await _sit("bob", 20)
+	var number := _number() + 1
+	check(await _until(_dealt(number)), "a hand for kept chips")
+	_bank.lose_debit_for = "alice"
+	_bank.refused_voids = 1
+	check(PokerGame.play(_place(_round().turn).user_id, FOLD).ok as bool, "a fold")
+	check(await _until(_paid_out), "the hand is paid")
+	check(_seat("alice").gone and _bank.lose_debit_for == "", "alice's chips are refused: up")
+	check(await _until(func() -> bool: return _bank.refused_voids == 0), "the bank keeps them")
+	check(await _until(func() -> bool: return _open("alice") == 0), "and then gives them back")
+	check(_held("alice") + _held("bob") + _open("bob") == 200, "every token is someone's")
+	check(PokerGame.leave_seat("bob").ok as bool, "bob gets up")
+	check(await _until(func() -> bool: return _settled() and _round() == null), "table cleared")
+	check(_held("alice") + _held("bob") == 200, "and all 200 are back with them")
+
+
 func _check_stopped() -> void:
 	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
 	await _sit("alice", 20)

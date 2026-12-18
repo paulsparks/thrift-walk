@@ -207,6 +207,7 @@ func _check_placing() -> void:
 	check(buttons.has("place") and buttons.has("cancel"), "placing has Place and Cancel")
 	check(not buttons.has("jump"), "placing swaps out the jump button")
 	check(not buttons.has("turn_left"), "pictures cannot be turned")
+	check(not buttons.has("chat"), "no chat button while placing, where chat cannot open")
 	Market.set("_item", {"id": "model", "scanJobId": "scan"})
 	_controls.call("_layout")
 	check((_controls.get("_buttons") as Dictionary).has("turn_right"), "models get turn buttons")
@@ -255,7 +256,7 @@ func _check_layout() -> void:
 						"buttons do not overlap on a %s screen" % shape
 					)
 	check(
-		(_controls.get("_buttons") as Dictionary).size() == 8, "all placing buttons were laid out"
+		(_controls.get("_buttons") as Dictionary).size() == 7, "all placing buttons were laid out"
 	)
 	Market.cancel()
 	InputMode.set_mode(InputMode.Mode.PLAYING)

@@ -224,6 +224,18 @@ export class SchemaType implements SchemaDef {
                     array: true,
                     relation: { opposite: "user" },
                 },
+                casinoVoids: {
+                    name: "casinoVoids",
+                    type: "CasinoVoidMarker",
+                    array: true,
+                    relation: { opposite: "user" },
+                },
+                newsletterSignups: {
+                    name: "newsletterSignups",
+                    type: "NewsletterSubscriber",
+                    array: true,
+                    relation: { opposite: "user" },
+                },
             },
             attributes: [
                 {
@@ -288,6 +300,141 @@ export class SchemaType implements SchemaDef {
             idFields: ["code"],
             uniqueFields: {
                 code: { type: "String" },
+            },
+        },
+        NewsletterSubscriber: {
+            name: "NewsletterSubscriber",
+            fields: {
+                id: {
+                    name: "id",
+                    type: "String",
+                    id: true,
+                    attributes: [
+                        { name: "@id" },
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("cuid"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("cuid") as FieldDefault,
+                },
+                email: {
+                    name: "email",
+                    type: "String",
+                    unique: true,
+                    attributes: [
+                        { name: "@unique" },
+                    ] as readonly AttributeApplication[],
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+                unsubscribedAt: {
+                    name: "unsubscribedAt",
+                    type: "DateTime",
+                    optional: true,
+                },
+                welcomeSentAt: {
+                    name: "welcomeSentAt",
+                    type: "DateTime",
+                    optional: true,
+                },
+                unsubscribeToken: {
+                    name: "unsubscribeToken",
+                    type: "String",
+                    unique: true,
+                    attributes: [
+                        { name: "@unique" },
+                    ] as readonly AttributeApplication[],
+                },
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    optional: true,
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    optional: true,
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("SetNull"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "newsletterSignups",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "SetNull",
+                    },
+                },
+            },
+            attributes: [
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal(
+                                "newsletter_subscriber",
+                            ),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["id"],
+            uniqueFields: {
+                id: { type: "String" },
+                email: { type: "String" },
+                unsubscribeToken: { type: "String" },
             },
         },
         Session: {
@@ -836,6 +983,17 @@ export class SchemaType implements SchemaDef {
                     ],
                 },
                 {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("storeId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
                     name: "@@map",
                     args: [
                         {
@@ -1008,6 +1166,17 @@ export class SchemaType implements SchemaDef {
                             name: "fields",
                             value: ExpressionUtils.array("String", [
                                 ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("itemId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
                                 ExpressionUtils.field("itemId"),
                             ]),
                         },
@@ -2460,6 +2629,112 @@ export class SchemaType implements SchemaDef {
                         {
                             name: "name",
                             value: ExpressionUtils.literal("casino_bet"),
+                        },
+                    ],
+                },
+            ] as readonly AttributeApplication[],
+            idFields: ["userId", "requestKey"],
+            uniqueFields: {
+                userId_requestKey: {
+                    userId: { type: "String" },
+                    requestKey: { type: "String" },
+                },
+            },
+        },
+        CasinoVoidMarker: {
+            name: "CasinoVoidMarker",
+            fields: {
+                userId: {
+                    name: "userId",
+                    type: "String",
+                    id: true,
+                    foreignKeyFor: ["user"] as readonly string[],
+                },
+                user: {
+                    name: "user",
+                    type: "User",
+                    attributes: [
+                        {
+                            name: "@relation",
+                            args: [
+                                {
+                                    name: "fields",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("userId"),
+                                    ]),
+                                },
+                                {
+                                    name: "references",
+                                    value: ExpressionUtils.array("String", [
+                                        ExpressionUtils.field("id"),
+                                    ]),
+                                },
+                                {
+                                    name: "onDelete",
+                                    value: ExpressionUtils.literal("Cascade"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    relation: {
+                        opposite: "casinoVoids",
+                        fields: ["userId"],
+                        references: ["id"],
+                        onDelete: "Cascade",
+                    },
+                },
+                requestKey: {
+                    name: "requestKey",
+                    type: "String",
+                    id: true,
+                },
+                createdAt: {
+                    name: "createdAt",
+                    type: "DateTime",
+                    attributes: [
+                        {
+                            name: "@default",
+                            args: [
+                                {
+                                    name: "value",
+                                    value: ExpressionUtils.call("now"),
+                                },
+                            ],
+                        },
+                    ] as readonly AttributeApplication[],
+                    default: ExpressionUtils.call("now") as FieldDefault,
+                },
+            },
+            attributes: [
+                {
+                    name: "@@id",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("userId"),
+                                ExpressionUtils.field("requestKey"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("DateTime", [
+                                ExpressionUtils.field("createdAt"),
+                            ]),
+                        },
+                    ],
+                },
+                {
+                    name: "@@map",
+                    args: [
+                        {
+                            name: "name",
+                            value: ExpressionUtils.literal("casino_void"),
                         },
                     ],
                 },

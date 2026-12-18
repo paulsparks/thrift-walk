@@ -6,6 +6,7 @@ signal player_entered(id: int)
 signal placement_result(result: Dictionary)
 const PORT := 8080
 const PLAYER_SCENE := preload("res://scenes/objects/player/player.tscn")
+const PacketGuard := preload("res://scripts/server/packet_guard.gd")
 const PLAYER_NODE_PREFIX := "Player_"
 const WORLD_SCENE := "res://scenes/maps/retro_mall.tscn"
 # Must match WORLD_ID in web/src/lib/market/validation.ts.
@@ -69,6 +70,10 @@ var _world_ready := false
 var _stall_deadlines: Dictionary = {}
 var _releasing: Dictionary = {}
 var _next_stall_check := 0
+# Dedicated server only: the backend stopped answering and has not been heard
+# from since. Nobody can join while it is away, so no stall's grace runs out.
+var _backend_away := false
+var _probing := false
 # Dedicated server only: this tick's player states by peer id, what was last
 # sent to everyone, and whether the next snapshot must carry every player.
 var _tick_states: Dictionary[int, PlayerState] = {}
@@ -113,21 +118,27 @@ func _start_server() -> void:
 		return
 	get_tree().change_scene_to_file(WORLD_SCENE)
 	await get_tree().process_frame
-	var peer := WebSocketMultiplayerPeer.new()
-	if (
-		peer.create_server(
-			(
-				int(OS.get_environment("GAME_PORT"))
-				if not OS.get_environment("GAME_PORT").is_empty()
-				else PORT
-			)
-		)
-		!= OK
-	):
+	var port := OS.get_environment("GAME_PORT")
+	if listen(int(port) if not port.is_empty() else PORT) != OK:
 		get_tree().quit(1)
 		return
-	multiplayer.multiplayer_peer = peer
 	_world_ready = true
+
+
+## Dedicated server: starts taking connections on `port`. Every packet passes
+## PacketGuard first, which cuts off a connection that sends far more than a
+## player would (see packet_guard.gd).
+func listen(port: int, address := "*") -> Error:
+	var guard := PacketGuard.new()
+	var error := guard.transport.create_server(port, address)
+	if error != OK:
+		return error
+	# Players only ever talk to the server. Left on, the engine would tell every
+	# connection about every other one, admitted or not, and pass packets
+	# between them.
+	(multiplayer as SceneMultiplayer).server_relay = false
+	multiplayer.multiplayer_peer = guard
+	return OK
 
 
 func connect_game() -> void:
@@ -207,8 +218,10 @@ func _peer_disconnected(id: int) -> void:
 	_commands.erase(id)
 	_validated_commands.erase(id)
 	_despawn_player_local(id)
+	# By connection, not admitted(): a session check running late must not leave
+	# this player's body standing in everyone else's mall.
 	for other: int in _identities:
-		if admitted(other):
+		if _open(other):
 			_despawn_player.rpc_id(other, id)
 
 
@@ -226,6 +239,8 @@ func _open(id: int) -> bool:
 	if not multiplayer.has_multiplayer_peer() or not id in multiplayer.get_peers():
 		return false
 	var transport := multiplayer.multiplayer_peer as WebSocketMultiplayerPeer
+	if multiplayer.multiplayer_peer is PacketGuard:
+		transport = (multiplayer.multiplayer_peer as PacketGuard).transport
 	var socket := transport.get_peer(id) if transport != null else null
 	return socket != null and socket.get_ready_state() == WebSocketPeer.STATE_OPEN
 
@@ -455,6 +470,8 @@ func _admit(ticket: String) -> void:
 		"heard": Time.get_ticks_msec(),
 		"ready": false
 	}
+	if multiplayer.multiplayer_peer is PacketGuard:
+		(multiplayer.multiplayer_peer as PacketGuard).admit(id)
 	_admission_accepted.rpc_id(id, user_id)
 
 
@@ -495,7 +512,9 @@ func _client_ready() -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not admitted(id) or (_identities[id].ready as bool):
+	# Not admitted(): a session check that is running late would leave this
+	# player on the loading screen. One that fails disconnects them anyway.
+	if not _identities.has(id) or not _open(id) or (_identities[id].ready as bool):
 		return
 	heard(id)
 	_identities[id].ready = true
@@ -507,8 +526,11 @@ func _client_ready() -> void:
 		)
 	var spawn := _choose_spawn()
 	_spawn_player_local(id, spawn, str(_identities[id].name))
-	for other in ready_peers():
-		_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
+	# Everyone in the mall, the newcomer included, by connection as in
+	# _peer_disconnected.
+	for other: int in _identities:
+		if (_identities[other].ready as bool) and _open(other):
+			_spawn_player.rpc_id(other, id, spawn, str(_identities[id].name))
 	_entered.rpc_id(id)
 	player_entered.emit(id)
 
@@ -595,6 +617,8 @@ func _validate_peer(id: int) -> void:
 	elif _rides_out(id, status, now):
 		_next_check = mini(_next_check, now + SESSION_RETRY_MS)
 	else:
+		if Api.is_outage(status):
+			_backend_away = true
 		_identities[id].checked = -SESSION_WINDOW_MS
 		_session_failed.rpc_id(id, status == 401)
 		multiplayer.multiplayer_peer.disconnect_peer(id)
@@ -648,6 +672,10 @@ func _command(command: Dictionary) -> void:
 	result["requestId"] = command.get("requestId")
 	if _identities.has(id) and str(_identities[id].sessionId) == sid:
 		_command_result.rpc_id(id, result)
+		# Kept only while the outcome is unknown, for the client's retry. Once the
+		# backend has answered, a resend is checked against the world again.
+		if not Api.is_outage(result.status as int):
+			_validated_commands.erase(id)
 	_commands.erase(id)
 	if (result.status as int) == 200:
 		Market.poll_world()
@@ -730,35 +758,22 @@ func _command_result(result: Dictionary) -> void:
 	placement_result.emit(result)
 
 
+## The world has changed: it is now at `revision`. Only the number comes this
+## way, and the player fetches the world itself (Market.world_changed), as it
+## views it (GET /api/market/world). A WebSocket drops any message over 64 KiB,
+## and a mall with a dozen long item descriptions is bigger than that.
 @rpc("authority", "reliable")
-func world_snapshot(data: Dictionary) -> void:
+func world_changed(revision: int) -> void:
 	if _world_ready:
-		Market.apply_snapshot(data)
+		Market.world_changed(revision)
 
 
-func broadcast_snapshot(data: Dictionary) -> void:
-	for id in ready_peers():
-		world_snapshot.rpc_id(id, snapshot_for(data, str(_identities[id].userId)))
-
-
-## The world as one player sees it. Who holds each stall stays private: a
-## client only learns which stall is its own (and which store it chose for it).
-## This matches what GET /api/market/world returns to that player.
-func snapshot_for(data: Dictionary, user_id: String) -> Dictionary:
-	var stalls: Array[Dictionary] = []
-	for claim: Dictionary in data.get("stalls", []):
-		var mine := str(claim.get("userId", "")) == user_id
-		stalls.append(
-			{
-				"stallId": claim.get("stallId"),
-				"storeName": claim.get("storeName"),
-				"mine": mine,
-				"storeId": claim.get("storeId") if mine else null
-			}
-		)
-	var personal := data.duplicate()
-	personal["stalls"] = stalls
-	return personal
+## Tells every player in the mall the world's new revision. By connection, as in
+## _client_ready: a session check running late must not leave anyone behind.
+func broadcast_world_changed(revision: int) -> void:
+	for id: int in _identities:
+		if (_identities[id].ready as bool) and _open(id):
+			world_changed.rpc_id(id, revision)
 
 
 func find_stall(stall_id: String) -> Stall:
@@ -776,11 +791,16 @@ func _within_claim_reach(stall: Stall, player: PlayerController) -> bool:
 ## A stall is released when its holder has been gone from the mall for
 ## STALL_GRACE_MS. This runs from the world snapshot rather than from the
 ## disconnect itself, so it also covers a server restart (nobody is connected
-## afterwards) and a release request that failed and has to be retried.
+## afterwards) and a release request that failed and has to be retried. Time
+## the backend is away does not count (see _await_backend).
 func _reconcile_stalls() -> void:
 	var now := Time.get_ticks_msec()
 	_next_stall_check = now + 1000
 	if current_world() == null:
+		return
+	if _backend_away:
+		_next_stall_check = now + SESSION_RETRY_MS
+		_await_backend()
 		return
 	var present: Dictionary = {}
 	for id: int in _identities:
@@ -820,6 +840,33 @@ func _release_absent(user_id: String) -> void:
 	else:
 		# Leave the claim in place and try again shortly.
 		_stall_deadlines[user_id] = Time.get_ticks_msec() + 10000
+		# One release with no answer may just be slow. The backend only counts
+		# as away if it does not answer the probe either (see _await_backend).
+		if Api.is_outage(result.status as int) and not _backend_away:
+			_await_backend()
+
+
+## Asks the backend for the world, to see whether it is there: now and then
+## while it is away, and after a release it did not answer. With no answer it
+## counts as away. Once it answers again, every absent holder gets the whole
+## grace period again, counted from now: they could not join while it was away.
+func _await_backend() -> void:
+	if _probing:
+		return
+	_probing = true
+	var result := await Api.request("/api/market/server/world", "POST", {}, true)
+	_probing = false
+	if Api.is_outage(result.status as int):
+		_backend_away = true
+	elif _backend_away:
+		_backend_back()
+
+
+func _backend_back() -> void:
+	_backend_away = false
+	var deadline := Time.get_ticks_msec() + stall_grace_ms()
+	for user_id: String in _stall_deadlines:
+		_stall_deadlines[user_id] = deadline
 
 
 @rpc("authority", "reliable")

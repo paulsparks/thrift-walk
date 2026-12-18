@@ -190,17 +190,24 @@ func _pull() -> void:
 
 
 func _answered(reply: Dictionary) -> void:
-	if not _waiting or (reply.get("machine", _machine) as int) != _machine:
+	if (reply.get("machine", _machine) as int) != _machine:
+		return
+	var ok := reply.get("ok", false) as bool
+	# A spin that went through after the panel stopped waiting is still shown:
+	# the bet was taken and the server pays it.
+	if not _waiting and (not ok or _reels.turning()):
 		return
 	_waiting = false
-	if not (reply.get("ok", false) as bool):
-		_say(str(reply.get("message", "That spin did not go through.")), Color("96502f"))
+	# Refreshed before the message is set, so that "not enough tokens" does
+	# not replace it.
+	if not ok:
 		_refresh()
+		_say(str(reply.get("message", "That spin did not go through.")), Color("96502f"))
 		return
 	var stops := reply.get("stops", PackedInt32Array()) as PackedInt32Array
 	if not Slots.valid(stops):
-		_say("That spin did not go through.", Color("96502f"))
 		_refresh()
+		_say("That spin did not go through.", Color("96502f"))
 		return
 	_result = reply
 	_reels.start(stops)
@@ -214,19 +221,28 @@ func _process(_delta: float) -> void:
 		_window.queue_redraw()
 	_drawn_turning = turning
 	if _waiting and Time.get_ticks_msec() - _asked > 20000:
-		# No answer. Nothing is lost: an unanswered bet is returned.
+		# No answer yet. The server may still play the spin (it then shows
+		# here, see _answered); if it does not, nothing is lost.
 		_waiting = false
-		_say("The machine did not answer. Try again.", Color("96502f"))
 		_refresh()
+		_say(
+			"The machine is slow to answer. If your spin goes through, it shows here.",
+			Color("96502f")
+		)
 	if _result.is_empty() or _reels.turning():
 		return
 	var payout := _result.get("payout", 0) as int
 	var stake := _result.get("bet", 0) as int
 	_result = {}
+	# Refreshed first: a win is paid a moment after the reels stop, so until
+	# then Spin may be off for want of tokens, and that must not replace the
+	# result.
+	_refresh()
 	if payout > stake:
 		_say("You win %s tokens!" % TokenHud.amount_text(payout), Color("41624e"))
 	elif payout > 0:
 		_say("Your bet comes back.")
+	elif _spin.disabled:
+		_say("No win this time. You do not have enough tokens for that bet.")
 	else:
 		_say("No win this time.")
-	_refresh()

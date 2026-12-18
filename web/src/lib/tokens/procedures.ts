@@ -289,6 +289,17 @@ async function change(
             );
         return { ...account, amount: entry.amount, replayed: true };
     }
+    // A bet the game server has already called off (casinoVoid found nothing
+    // to give back) must not be taken now. The account is held, and the void
+    // held it too while it wrote its marker, so the marker is seen here.
+    if (
+        entry.amount < 0 &&
+        (await tx.casinoVoidMarker.findUnique({
+            where: { userId_requestKey: { userId, requestKey } },
+            select: { userId: true },
+        }))
+    )
+        fail(409, "BET_VOIDED", "That bet was called off before it was taken.");
     if (earnCap) {
         const { start, end } = easternDayBounds(earnCap.now);
         const today = await tx.tokenLedgerEntry.aggregate({
@@ -450,6 +461,13 @@ export const tokenProcedures = {
             args.earned ?? (CREDIT_REASONS[reason].earns ? amount : 0),
             amount,
         );
+        // A refund is the player's own tokens: it never counts as earned.
+        if (!CREDIT_REASONS[reason].earns && earned !== 0)
+            fail(
+                422,
+                "INVALID_AMOUNT",
+                "Tokens given back are not earned: send earned 0 or leave it out.",
+            );
         const userId = text(args.userId, "Player ID");
         const settle = args.round == null ? undefined : casinoRound(args.round);
         return client.$transaction(async (tx) => {
@@ -470,31 +488,42 @@ export const tokenProcedures = {
     // Calls one bet off: if it is open, the player gets its tokens back.
     // `refunded` is how many that was, 0 when there is no such open bet
     // (it was never taken, or has been settled). The game server asks this
-    // when it could not learn whether a bet's tokens were taken.
+    // when it could not learn whether a bet's tokens were taken. With no open
+    // bet, the key is marked as called off (CasinoVoidMarker): a debit with it
+    // that arrives later is refused with BET_VOIDED rather than taken.
     casinoVoid: async ({ client, args }) => {
         const userId = text(args.userId, "Player ID");
         const requestKey = betKey(args.requestKey);
         const where = { userId_requestKey: { userId, requestKey } };
-        // Looked up before taking the account, so that asking about a bet
-        // which was never made creates nothing.
-        if (!(await client.casinoBet.findUnique({ where }))) {
-            const player = await client.user.findUnique({
+        return client.$transaction(async (tx) => {
+            const player = await tx.user.findUnique({
                 where: { id: userId },
                 select: { id: true },
             });
             if (!player) fail(404, "NOT_FOUND", "Player not found.");
-            return { refunded: 0, ...(await tokenBalance(client, userId)) };
-        }
-        return client.$transaction(async (tx) => {
+            // Take the account before looking for the bet, so a debit that
+            // already holds it (its bet not yet committed) is waited for and
+            // its bet given back. A debit still on its way (not yet holding
+            // the account) finds the marker written below and is refused, so
+            // "nothing to give back" stays true. The account is created if
+            // need be (balance 0), so that even a player's first debit takes
+            // turns with this.
             const account = await lockAccount(tx, userId);
-            // Again now that nothing else can settle it.
             const bet = await tx.casinoBet.findUnique({ where });
-            if (!bet)
+            if (!bet) {
+                await tx.$qb
+                    .insertInto("CasinoVoidMarker")
+                    .values({ userId, requestKey })
+                    .onConflict((oc) =>
+                        oc.columns(["userId", "requestKey"]).doNothing(),
+                    )
+                    .execute();
                 return {
                     refunded: 0,
                     balance: account.balance,
                     lifetimeEarned: account.lifetimeEarned,
                 };
+            }
             return {
                 refunded: bet.amount,
                 ...(await refundBets(tx, userId, [bet])),

@@ -32,6 +32,8 @@ enum Phase {
 	RESULT
 }
 
+const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
+
 # A player must stand this close to the middle of the table to bet.
 const REACH := 4.5
 # Results kept to show which way the table has been running.
@@ -278,7 +280,10 @@ func _ask(spot: int, request: Callable) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not Server.in_world(id):
+	var refused := func(answer: Dictionary) -> void:
+		answer["spot"] = spot
+		_reply.rpc_id(id, answer)
+	if not CasinoPeers.hears(id, refused):
 		return
 	var reply := {"ok": false, "spot": spot, "message": Casino.TOO_FAST}
 	if Casino.allowed(id):
@@ -286,7 +291,7 @@ func _ask(spot: int, request: Callable) -> void:
 			reply.merge(await request.call(id) as Dictionary, true)
 		else:
 			reply.message = "Walk up to the baccarat table to bet."
-	if Server.in_world(id):
+	if CasinoPeers.present(id):
 		_reply.rpc_id(id, reply)
 
 
@@ -363,7 +368,7 @@ func _lay(user_id: String, spot: int, bet_id: String, amount: int) -> int:
 	_bets[user_id] = placed
 	_slips.add(user_id, spot, bet_id, amount)
 	table[spot] += amount
-	for peer: int in Server.ready_peers():
+	for peer: int in CasinoPeers.audience():
 		_chips.rpc_id(peer, spot, table[spot])
 	if phase == Phase.OPEN:
 		_enter(Phase.BETTING, bet_ms)
@@ -393,7 +398,7 @@ func take_back_bet(user_id: String, spot: int) -> Dictionary:
 	if placed.is_empty():
 		_bets.erase(user_id)
 	table[spot] -= amount
-	for peer: int in Server.ready_peers():
+	for peer: int in CasinoPeers.audience():
 		_chips.rpc_id(peer, spot, table[spot])
 	if _bets.is_empty() and phase == Phase.BETTING:
 		# Nobody has a bet down any more: the table waits again.
@@ -439,7 +444,7 @@ func _restore(
 	var id := Server.peer_of(user_id)
 	if round_id == _round:
 		_lay(user_id, spot, bet_id, amount)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_send(true, id)
 	else:
 		var placed: Dictionary = bets.get(user_id, {})
@@ -523,7 +528,7 @@ func _settle(
 	for user_id: String in bets:
 		var placed: Dictionary = bets[user_id]
 		var id := Server.peer_of(user_id)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_outcome.rpc_id(
 				id,
 				{
@@ -553,7 +558,7 @@ func abort_round() -> void:
 	_new_round()
 	for user_id: String in bets:
 		var id := Server.peer_of(user_id)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_outcome.rpc_id(
 				id, {"cancelled": true, "staked": Baccarat.staked(bets[user_id] as Dictionary)}
 			)
@@ -579,7 +584,7 @@ func _send(full: bool = false, only: int = 0) -> void:
 		"length": _deadline - _began
 	}
 	var peers: Array[int] = [only]
-	for peer: int in peers if only != 0 else Server.ready_peers():
+	for peer: int in peers if only != 0 else CasinoPeers.audience():
 		var message := state
 		if full:
 			message = state.duplicate()

@@ -54,6 +54,13 @@ export async function clientOperation(
 ) {
     const s = await session(req);
     const procs = db.$setAuth(authContext(s)).$procs;
+    // Answers that depend on who is signed in say whose they are, so the
+    // game notices when another tab has switched the shared cookie to a
+    // different account before it uses them (Api.request in api.gd).
+    const mine = async <T extends object>(answer: T | Promise<T>) => ({
+        ...(await answer),
+        accountId: s.user.id,
+    });
     switch (op) {
         case "stores": {
             if (req.method === "GET") return procs.marketStores();
@@ -109,29 +116,31 @@ export async function clientOperation(
         case "wishlist": {
             const itemId = text(b.itemId, "Item ID");
             if (req.method === "GET")
-                return procs.marketWishlist({ args: { itemId } });
+                return mine(procs.marketWishlist({ args: { itemId } }));
             if (typeof b.saved !== "boolean")
                 fail(
                     422,
                     "INVALID_INPUT",
                     "Specify the desired wishlist state.",
                 );
-            return procs.marketSetWishlist({
-                args: {
-                    itemId,
-                    saved: b.saved,
-                    receipt: receipt(b.requestId, {
-                        op,
+            return mine(
+                procs.marketSetWishlist({
+                    args: {
                         itemId,
                         saved: b.saved,
-                    }),
-                },
-            });
+                        receipt: receipt(b.requestId, {
+                            op,
+                            itemId,
+                            saved: b.saved,
+                        }),
+                    },
+                }),
+            );
         }
         case "ticket":
             return procs.marketIssueTicket();
         case "world":
-            return procs.marketWorld();
+            return mine(procs.marketWorld());
         default:
             return fail(404, "NOT_FOUND", "Operation not found.");
     }
@@ -205,7 +214,12 @@ export async function serverOperation(
                 args: { userId: text(b.playerId, "Player ID") },
             });
         case "remove": {
-            if (typeof b.revision !== "number" || !Number.isInteger(b.revision))
+            // A placement's revision is a 32-bit integer column.
+            if (
+                typeof b.revision !== "number" ||
+                !Number.isInteger(b.revision) ||
+                Math.abs(b.revision) > 2_147_483_647
+            )
                 fail(422, "INVALID_INPUT", "Invalid placement revision.");
             return procs.marketRemove({
                 args: {

@@ -71,10 +71,77 @@ once a second and whenever someone walks in.
 `godot --headless --path game res://tests/snapshot_smoke.tscn` checks it.
 
 After signing in, users enter a six-digit approval code to unlock their account.
-Approved admins can generate, copy, and delete unused codes in **Profile → Approval Codes**. Codes stay valid until
+Approved admins can generate, copy, and delete unused codes in **Profile → Admin**. Codes stay valid until
 redeemed, and each code approves one account. The approval migration enables
 existing admins. On a fresh database, sign up first, then have the database
 operator set that specific account’s role to Admin and its approved flag to true.
+
+##### Mailing list
+
+The footer's **Join the market** form adds an address to a mailing list for
+product updates. Only signed-in, approved members can use it (on the signed-out
+Terms and Privacy pages it asks them to sign in). It POSTs `{ email }` as JSON
+to `/api/newsletter` (`web/src/app/api/newsletter/route.ts`), which checks the
+Origin like `/api/market` does, takes JSON only (up to 2 KB) and answers the
+same "you're on the list" message whether or not the address was already there.
+Addresses are trimmed, lower-cased and checked against a deliberately plain
+pattern (at most 254 characters). Signing up is limited to 5 a minute per
+account and 20 a minute per IP address. Signing up an address that
+unsubscribed puts it back on the list with its old unsubscribe link. The code
+is in `web/src/lib/newsletter.ts`; rows are `NewsletterSubscriber`
+(`newsletter_subscriber`, migration `20261218000000_newsletter`), with no access
+through `/api/model`, and they go with the account of the member who added them.
+
+Each address gets one welcome email, the first time it joins: what ThriftWalk
+is, links to `/play`, `/my-store` and `/my-store/upload`, what the list is for,
+the contact details from `SITE_DISCORD_URL` / `SITE_CONTACT_EMAIL`, and its
+unsubscribe link, in the body and as `List-Unsubscribe` /
+`List-Unsubscribe-Post` headers. The email is in
+`web/src/lib/newsletter-welcome.ts` (HTML built from table cells with no
+images, since the site's pictures need a session, plus a plain-text part).
+`sendWelcome` in `newsletter.ts` runs after the response (Next's `after`), so a
+slow mail server never holds up the signup and the answer takes as long
+whether the address was new or not. It claims the send by setting
+`welcomeSentAt` (migration `20261218010000_newsletter_welcome`) only while it
+is empty, so an address is welcomed at most once ever: signing up again, also
+after unsubscribing, sends nothing, and two signups at once send one email.
+That also means a member who types someone else's address can cause one
+email to it, never more. If sending fails the claim is cleared and the next
+signup of that address tries again; if email isn't set up at all the address
+is not claimed.
+
+All of the site's email goes through `sendEmail` in `web/src/lib/email.ts`,
+which reads its settings on every send: with `SMTP_HOST` set it sends by SMTP
+(`SMTP_PORT`, default 587, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`,
+`EMAIL_FROM`; it gives up after 10 s without a connection or 20 s of
+silence), otherwise with
+`EMAIL_OUTBOX_DIR` set it writes each message as a `.eml` file there
+(development default `storage/outbox`, from the repository root; open one in
+any mail app), and with neither it sends nothing and says so to the caller.
+Password reset links use it too when `RESET_EMAIL_WEBHOOK_URL` is empty, and
+the sign-in page offers **Forgot password?** when either route works. The
+[deployment guide](deploy/README.md) explains how to send through the team's
+Gmail account with an app password.
+
+Admins see the list at **/admin/newsletter** (everyone else gets a 404): a
+count, each address with the date it joined, when its welcome email went out
+and its unsubscribe link, **Copy all** and **Download CSV** (with a
+`welcome_sent_utc` column). **Send me a test** sends the welcome email, marked
+as a test, to the admin's own account address only (twice a minute at most)
+and doesn't change the list. Other emails to the list are sent by hand, and
+each must carry that address's own link, `/api/newsletter/unsubscribe?token=...`, which works
+signed out. Opening it changes nothing (mail scanners fetch links); it shows a
+page with an **Unsubscribe** button that POSTs back. Mail clients can
+unsubscribe in one click (RFC 8058) if the email has the headers
+`List-Unsubscribe: <link>` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`.
+Tokens are 32 random bytes and are looked up by their SHA-256.
+
+```sh
+# Needs a disposable Postgres server on a 554xx port (the test creates and
+# drops its own database there). It also covers the welcome email and the
+# password reset email, through a temporary outbox folder.
+cd web && DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?schema=public" pnpm test:newsletter
+```
 
 #### Worker (3D scanning)
 
@@ -304,8 +371,10 @@ In **My Stores → Add item** (or **Edit**), choose **3D scan model** and select
 one of your completed scans. Image items still use a picture frame; scan items
 use the model itself, including during placement, with the same item inspection
 and listing controls. Models rest on the tables in your stall; image frames go
-on its walls. While placing a model, scroll the mouse wheel to rotate it in
-15° steps, then click to place. Models retain their proportions. Changing media type returns
+on its walls. A new scan faces the way its first photo saw it (squared to its
+sides when it is box-shaped). Placed without turning, a model shows that front
+to the aisle side of its table; scroll or TURN L/TURN R turns it in 15° steps,
+then click to place. Models retain their proportions. Changing media type returns
 an already-placed item to inventory so it can be placed on the correct surface. A scan attached to an item cannot be deleted until
 the item is changed or removed.
 
@@ -323,11 +392,28 @@ Each scan stores `<id>/model.glb` and `<id>/preview.png`. The PNG is used in the
 store, scan picker, profile, and game inventory/details. To backfill an existing
 model without rerunning reconstruction, run from `worker/`:
 `python -c 'from pathlib import Path; from preview import generate_preview; generate_preview(Path("/path/to/scan/model.glb"))'`.
+Scans made before new scans faced their first photo keep whatever turn they
+had; `python orient.py` in `worker/` turns them by hand and renders their
+previews again (see the docstring in `worker/orient.py`). It needs the worker's
+packages and Blender, so for a scan on a server, run it here on a copy of the
+scan's folder ("Turn an older scan" in `deploy/README.md`).
+
+An account can upload at most 200 images in 24 hours (`DAILY_UPLOAD_LIMIT` in
+`web/src/lib/market/media.ts`). The cleanup job (`pnpm media:cleanup` in
+`web/`, `dc run --rm cleanup` in a deployment) removes old unattached images,
+expired rate-limit buckets, and request receipts older than a day; a retry
+comes within minutes, so a day-old receipt is no longer needed. A Pending scan
+that never got its photos (the web server stopped while saving them) is
+removed after an hour (`web/src/lib/scan-lifecycle.ts`).
 
 Regression checks: the `test:market` script requires `DATABASE_URL` to point
-to a disposable PostgreSQL service on port 55432. The model/interaction and
-mall/stall, chat, touch-control, scenery-merging, movement-snapshot, casino,
-roulette-wheel, card-table and poker smoke tests run without a backend:
+to a disposable PostgreSQL service on a 554xx port (55432 by habit); the
+`test:tokens`, `test:newsletter`, `test:leaderboards` and `test:auth` scripts
+need the same. The model/interaction and
+mall/stall, chat, touch-control, scenery-merging, movement-snapshot,
+game-server, packet-limit, item-media, menu-flow, casino, roulette-wheel,
+card-table and poker smoke tests run without a backend (some start a small
+stand-in backend of their own on a local port in the 18xxx range):
 `godot --headless --path game res://tests/scan_model_smoke.tscn`,
 `godot --headless --path game res://tests/stall_smoke.tscn`,
 `godot --headless --path game res://tests/chat_smoke.tscn`,
@@ -335,6 +421,10 @@ roulette-wheel, card-table and poker smoke tests run without a backend:
 `godot --headless --path game res://tests/touch_fingers_smoke.tscn`,
 `godot --headless --path game res://tests/batch_smoke.tscn`,
 `godot --headless --path game res://tests/snapshot_smoke.tscn`,
+`godot --headless --path game res://tests/server_smoke.tscn`,
+`godot --headless --path game res://tests/guard_smoke.tscn`,
+`godot --headless --path game res://tests/media_smoke.tscn`,
+`godot --headless --path game res://tests/ui_flow_smoke.tscn`,
 `godot --headless --path game res://tests/casino_smoke.tscn`,
 `godot --headless --path game res://tests/wheel_smoke.tscn`,
 `godot --headless --path game res://tests/cards_smoke.tscn`,
@@ -640,8 +730,11 @@ lost.
   the round as lost (`Tokens.close_round`), calls off one bet
   (`Tokens.void_bet`) or refunds the round (`Tokens.refund_round`). A refund
   gives the stake back with the reason `casino_refund` and adds nothing to the
-  lifetime total. A win on a round with no open bet of that player's is
-  refused (`BET_NOT_OPEN`), so a round can't be both refunded and paid. The
+  lifetime total; a refund credit that claims an earned amount is refused
+  (`INVALID_AMOUNT`). A win on a round with no open bet of that player's is
+  refused (`BET_NOT_OPEN`), so a round can't be both refunded and paid. A bet
+  called off before its debit reached the backend is remembered for a day, and
+  the late debit is refused (`BET_VOIDED`), so it can't be taken afterwards. The
   calls are `/api/market/server/casino-void`, `casino-close` and
   `casino-refund`.
 - **Winnings and the lifetime total:** casino winnings count towards a
@@ -855,7 +948,8 @@ are chips the others lost.
 - **Time.** A player has 30 seconds for a move (`turn_ms`), shown in the
   prompt. One who lets it run out checks if they can and folds if they can't,
   so a hand always ends; twice running (`idle_limit`) and they are stood up
-  at the end of the hand. A finished hand stays on the table for 6 seconds
+  at the end of the hand. A move sent for a turn whose time has run out is
+  refused, not taken for the next one. A finished hand stays on the table for 6 seconds
   (`pause_ms`), with the cards that were shown and who won what, and then
   the next is dealt.
 - **Getting up.** Pressing "Stand up", closing the prompt, walking away from
@@ -1059,7 +1153,10 @@ sends or how it reads responses (for example, version 2 moved placements to
 surface-local coordinates, version 3 added the mall's stalls and claims,
 version 4 added text chat, version 5 changed how the game server tells
 clients where players are, version 6 added tokens, version 7 added the
-casino, and version 8 added its card tables and taking chips back).
+casino, version 8 added its card tables and taking chips back, and version 9
+made the game server announce a world change by its revision number instead of
+sending each player the whole world; each player then fetches
+`/api/market/world` itself).
 Deploy the web app and the dedicated game server together: the old game server
 can't reach the API once the web app is updated, and restarting it is what
 disconnects open tabs so they see the reload message.

@@ -57,6 +57,8 @@ enum Phase {
 	RESULT
 }
 
+const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
+const Allowance := preload("res://scripts/server/allowance.gd")
 # A player may send BURST requests at once, then one every REFILL_SECONDS.
 const BURST := 12
 const REFILL_SECONDS := 0.4
@@ -120,8 +122,9 @@ var _voiding: Dictionary[String, int] = {}
 var _serving := false
 # Whether left-over bets have been refunded, so new ones may be taken.
 var _open := false
-# peer id -> {"tokens": float, "at": ticks in ms}.
-var _allowance: Dictionary = {}
+# How fast each player may make requests, by account, so connecting again
+# does not start anyone afresh.
+var _allowance := Allowance.new(BURST, REFILL_SECONDS)
 # Accounts with a slot spin not yet settled, and machines that are turning.
 var _spinning_users: Dictionary = {}
 var _spinning_machines: Dictionary = {}
@@ -142,7 +145,6 @@ func _ready() -> void:
 	table.resize(Roulette.SPOTS)
 	mine.resize(Roulette.SPOTS)
 	bank = Tokens
-	multiplayer.peer_disconnected.connect(func(id: int) -> void: _allowance.erase(id))
 	if Server.is_dedicated():
 		Server.player_entered.connect(_player_entered)
 		serve()
@@ -332,13 +334,7 @@ func is_open() -> bool:
 ## Server only. Takes one request from this player's allowance; false if none
 ## is left.
 func allowed(id: int, now: int = Time.get_ticks_msec()) -> bool:
-	var state: Dictionary = _allowance.get(id, {"tokens": float(BURST), "at": now})
-	var tokens := minf(
-		BURST, (state.tokens as float) + (now - (state.at as int)) / 1000.0 / REFILL_SECONDS
-	)
-	var allowed := tokens >= 1.0
-	_allowance[id] = {"tokens": tokens - 1.0 if allowed else tokens, "at": now}
-	return allowed
+	return _allowance.spend(id, now)
 
 
 ## A whole number a client sent, or `fallback` if it sent anything else (a
@@ -505,7 +501,10 @@ func _slot_spin(machine: Variant = null, stake: Variant = null) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not Server.in_world(id):
+	var refused := func(answer: Dictionary) -> void:
+		answer["machine"] = whole(machine)
+		_slot_reply.rpc_id(id, answer)
+	if not CasinoPeers.hears(id, refused):
 		return
 	var reply := {"ok": false, "machine": whole(machine), "message": TOO_FAST}
 	if allowed(id):
@@ -513,7 +512,7 @@ func _slot_spin(machine: Variant = null, stake: Variant = null) -> void:
 			reply.merge(await play_slot(id, Server.user_of(id), whole(machine), whole(stake)), true)
 		else:
 			reply.message = "Walk up to a slot machine to play it."
-	if Server.in_world(id):
+	if CasinoPeers.present(id):
 		_slot_reply.rpc_id(id, reply)
 
 
@@ -552,7 +551,7 @@ func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary
 		return debit_refusal(taken)
 	var stops := Slots.spin()
 	var payout := Slots.payout(stops, stake)
-	for peer: int in Server.ready_peers():
+	for peer: int in CasinoPeers.audience():
 		_slot_show.rpc_id(peer, machine, stops)
 	_settle_slot(user_id, machine, spin_id, stake, payout)
 	return {"ok": true, "stops": stops, "bet": stake, "payout": payout}
@@ -596,7 +595,10 @@ func _roulette_ask(spot: int, request: Callable) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not Server.in_world(id):
+	var refused := func(answer: Dictionary) -> void:
+		answer["spot"] = spot
+		_roulette_reply.rpc_id(id, answer)
+	if not CasinoPeers.hears(id, refused):
 		return
 	var reply := {"ok": false, "spot": spot, "message": TOO_FAST}
 	if allowed(id):
@@ -604,7 +606,7 @@ func _roulette_ask(spot: int, request: Callable) -> void:
 			reply.merge(await request.call(id) as Dictionary, true)
 		else:
 			reply.message = "Walk up to the roulette table to bet."
-	if Server.in_world(id):
+	if CasinoPeers.present(id):
 		_roulette_reply.rpc_id(id, reply)
 
 
@@ -681,7 +683,7 @@ func _lay(user_id: String, spot: int, bet_id: String, amount: int) -> int:
 	_bets[user_id] = placed
 	_slips.add(user_id, spot, bet_id, amount)
 	table[spot] += amount
-	for peer: int in Server.ready_peers():
+	for peer: int in CasinoPeers.audience():
 		_roulette_chips.rpc_id(peer, spot, table[spot])
 	if phase == Phase.OPEN:
 		_enter(Phase.BETTING, bet_ms)
@@ -711,7 +713,7 @@ func take_back_bet(user_id: String, spot: int) -> Dictionary:
 	if placed.is_empty():
 		_bets.erase(user_id)
 	table[spot] -= amount
-	for peer: int in Server.ready_peers():
+	for peer: int in CasinoPeers.audience():
 		_roulette_chips.rpc_id(peer, spot, table[spot])
 	if _bets.is_empty() and phase == Phase.BETTING:
 		# Nobody has a bet down any more: the table waits again.
@@ -757,7 +759,7 @@ func _restore(
 	var id := Server.peer_of(user_id)
 	if round_id == _round:
 		_lay(user_id, spot, bet_id, amount)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_send_roulette(true, id)
 	else:
 		var placed: Dictionary = bets.get(user_id, {})
@@ -832,7 +834,7 @@ func _settle_roulette(round_id: String, result: int, bets: Dictionary) -> void:
 		var staked := Roulette.staked(placed)
 		var payout := Roulette.payout(placed, result)
 		var id := Server.peer_of(user_id)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_roulette_outcome.rpc_id(id, {"number": result, "staked": staked, "payout": payout})
 	for user_id: String in bets:
 		var placed: Dictionary = bets[user_id]
@@ -854,7 +856,7 @@ func abort_round() -> void:
 	_new_round()
 	for user_id: String in bets:
 		var id := Server.peer_of(user_id)
-		if id != 0 and Server.in_world(id):
+		if CasinoPeers.present(id):
 			_roulette_outcome.rpc_id(
 				id, {"cancelled": true, "staked": Roulette.staked(bets[user_id] as Dictionary)}
 			)
@@ -878,7 +880,7 @@ func _send_roulette(full: bool = false, only: int = 0) -> void:
 		"length": _deadline - _began
 	}
 	var peers: Array[int] = [only]
-	for peer: int in peers if only != 0 else Server.ready_peers():
+	for peer: int in peers if only != 0 else CasinoPeers.audience():
 		var message := state
 		if full:
 			message = state.duplicate()

@@ -1,5 +1,9 @@
 import { formatPrice } from "@/lib/format";
 
+/**
+ * An item's price. With a listing link it links to the seller's own site
+ * (only plain HTTPS links, as in the game); without one it is plain text.
+ */
 export function ItemPrice({
     priceCents,
     externalUrl,
@@ -7,23 +11,24 @@ export function ItemPrice({
     priceCents: number | null;
     externalUrl?: string | null;
 }) {
-    let href: string | undefined;
+    let listing: URL | undefined;
     try {
         const url = new URL(externalUrl || "");
         if (url.protocol === "https:" && !url.username && !url.password)
-            href = url.href;
+            listing = url;
     } catch {
         /* Legacy items may not have a listing URL. */
     }
-    return href ? (
+    return listing ? (
         <a
-            href={href}
+            href={listing.href}
             target="_blank"
             rel="noopener noreferrer"
             className="link font-semibold"
-            aria-label={`${formatPrice(priceCents)} — open listing in a new tab`}
+            aria-label={`${formatPrice(priceCents)}, open the listing on ${listing.hostname} in a new tab`}
+            title={`Open the listing on ${listing.hostname}`}
         >
-            {formatPrice(priceCents)} ↗
+            {formatPrice(priceCents)} <span aria-hidden="true">↗</span>
         </a>
     ) : (
         <span>

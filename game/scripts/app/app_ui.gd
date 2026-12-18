@@ -18,6 +18,7 @@ var _email: LineEdit
 var _password: LineEdit
 var _busy := false
 var _signing_out := false
+var _update_required := false
 var _stores: Array = []
 var _selected := ""
 var _inventory: Array = []
@@ -36,8 +37,11 @@ var _session_misses := 0
 var _scroll := 0
 var _inventory_scroll: ScrollContainer
 var _error := ""
+var _detail_error := ""
 var _remove_command: Dictionary = {}
 var _remove_serial := 0
+# Whether the wait for the removal's answer ran out (the answer is still taken).
+var _remove_late := false
 var _stall := StallPanel.new()
 # How big the menu panel is for the casino game that is open, and whether it
 # stands at the side of the screen, clear of the table being watched.
@@ -105,8 +109,11 @@ func _build_root() -> void:
 	_centered_spinner(_loading_overlay)
 	_hint = Label.new()
 	_hint.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
-	_hint.position = Vector2(-340, -88)
 	_hint.custom_minimum_size = Vector2(680, 44)
+	_hint.position = Vector2(-340, -88)
+	# A long message wraps, and the box grows up from its place near the bottom.
+	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_hint.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	_hint.theme = _panel.theme
 	_hint.add_theme_stylebox_override("normal", MarketTheme.surface(MarketTheme.PAPER, 18, 12))
 	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -117,10 +124,6 @@ func _centered_spinner(parent: Control) -> LoadingSpinner:
 	var spinner := LoadingSpinner.new()
 	parent.add_child(spinner)
 	spinner.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
-	spinner.offset_left = -20
-	spinner.offset_top = -20
-	spinner.offset_right = 20
-	spinner.offset_bottom = 20
 	return spinner
 
 
@@ -162,15 +165,7 @@ func _reset(title: String, height: float = 360.0) -> void:
 	_box.add_child(header)
 	var heading := label(title, header)
 	heading.add_theme_font_size_override("font_size", 28)
-	if (
-		InputMode.mode
-		in [
-			InputMode.Mode.STORE,
-			InputMode.Mode.DETAILS,
-			InputMode.Mode.STALL,
-			InputMode.Mode.CASINO
-		]
-	):
+	if InputMode.mode in InputMode.PANELS:
 		button("Close", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING), header)
 	_status = label("")
 	_status.add_theme_color_override("font_color", Color("96502f"))
@@ -238,8 +233,7 @@ func _mode_changed() -> void:
 	var mode := InputMode.mode
 	if mode != InputMode.Mode.LOGIN:
 		_web_login.hide()
-	# The casino's panels leave the room bright: the wheel and the reels are
-	# worth watching behind them.
+	# The casino's panels leave the room bright: the wheel and reels are worth watching.
 	_root.get_node("Dim").set("visible", not _in_world() and mode != InputMode.Mode.CASINO)
 	_panel.visible = not _in_world()
 	_hint.visible = mode == InputMode.Mode.PLACING
@@ -264,12 +258,8 @@ func _in_world() -> bool:
 func _render_pause() -> void:
 	_reset("Paused")
 	label("The market is still live.")
-	(
-		button(
-			"Resume", func() -> void: InputMode.set_mode(InputMode.Mode.PLAYING), null, false, true
-		)
-		. grab_focus()
-	)
+	var play := InputMode.set_mode.bind(InputMode.Mode.PLAYING)
+	button("Resume", play, null, false, true).grab_focus()
 	button("Mute players", _render_mutes)
 	var high := Graphics.high()
 	button(
@@ -278,7 +268,7 @@ func _render_pause() -> void:
 			Graphics.set_quality(Graphics.Quality.LOW if high else Graphics.Quality.HIGH)
 			_render_pause()
 	)
-	button("Exit", sign_out)
+	button("Sign out", sign_out)
 
 
 ## The pause menu's list of players heard in chat, each with a mute switch.
@@ -318,11 +308,14 @@ func _check_login() -> void:
 	var loading := _start_loading()
 	var result := await Api.validate()
 	_finish_loading(loading)
-	if epoch != Api.generation:
+	if epoch != Api.generation or InputMode.mode != InputMode.Mode.LOGIN:
 		return
 	if (result.status as int) == 200:
 		_reset("Welcome back", WELCOME_HEIGHT)
-		button("Continue as " + str(Api.user.name), _connect_world, null, false, true).grab_focus()
+		var resume := button("Continue as " + str(Api.user.name), _connect_world, null, false, true)
+		# A long name is cut short rather than stretching the menu off screen.
+		resume.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		resume.grab_focus()
 		button("Use another account", sign_out)
 	elif (result.status as int) == 401:
 		_login_form()
@@ -344,6 +337,7 @@ func _login_form(message: String = "") -> void:
 	label("Password")
 	_password = field("Password")
 	_password.secret = true
+	_password.text_submitted.connect(func(_typed: String) -> void: _sign_in())
 	button("Sign in", _sign_in, null, false, true)
 	var links := HBoxContainer.new()
 	_box.add_child(links)
@@ -371,22 +365,28 @@ func _attempt_sign_in(email: String, password: String) -> void:
 	var result := await Api.request(
 		"/api/auth/sign-in/email", "POST", {"email": email.strip_edges(), "password": password}
 	)
+	var accepted := (result.status as int) == 200
+	# The form stays locked until the session is checked too, so it cannot be sent twice.
+	if accepted:
+		result = await Api.validate()
 	if is_instance_valid(_password):
 		_password.text = ""
 	_busy = false
 	_finish_loading(loading)
+	if InputMode.mode != InputMode.Mode.LOGIN:
+		return
 	_set_buttons_disabled(false)
 	_web_login.set_busy(false)
-	if (result.status as int) == 200:
-		var checked := await Api.validate()
-		if (checked.status as int) == 200:
-			# Leaving the login screen removes the browser form, which is how
-			# the browser learns the password was accepted and offers to save it.
+	if accepted:
+		if (result.status as int) == 200:
+			# Leaving this screen removes the browser form, so the browser offers to save it.
 			_connect_world()
 		else:
-			_login_status(Api.message(checked))
+			_login_status(Api.message(result))
 	elif (result.status as int) in [400, 401, 403]:
 		_login_status("Invalid email or password.")
+	elif (result.status as int) == 429:
+		_login_status("Too many sign-in attempts. Wait a few seconds, then try again.")
 	else:
 		_login_status("Connection failed. Please retry signing in.")
 
@@ -408,7 +408,7 @@ func _connect_world() -> void:
 
 
 func _connection_error(message: String) -> void:
-	if InputMode.mode == InputMode.Mode.LOGIN:
+	if InputMode.mode == InputMode.Mode.LOGIN or _update_required:
 		return
 	Server.disconnect_game()
 	Market.cancel()
@@ -427,6 +427,7 @@ func _connection_error(message: String) -> void:
 
 
 func _outdated(message: String) -> void:
+	_update_required = true
 	Server.disconnect_game()
 	Market.cancel()
 	InputMode.set_mode(InputMode.Mode.CONNECTING)
@@ -563,58 +564,33 @@ func _render_inventory(stale: bool = false) -> void:
 	toolbar.add_child(selector)
 	for store: Dictionary in _stores:
 		var store_id := str(store.id)
-		var choice := button(
-			str(store.name),
-			func() -> void:
-				_selected = store_id
-				_inventory.clear()
-				_scroll = 0
-				refresh_inventory(),
-			selector,
-			_busy
-		)
+		var choice := button(str(store.name), _choose_store.bind(store_id), selector, _busy)
 		choice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		choice.clip_text = true
 		choice.tooltip_text = str(store.name)
 		if store_id == _selected:
 			MarketTheme.primary(choice)
 	button("Refresh", refresh_inventory, toolbar)
-	button(
-		"3 of 3 stores" if _stores.size() >= 3 else "New store",
-		_new_store,
-		toolbar,
-		stale or _stores.size() >= 3
-	)
+	var full := _stores.size() >= 3
+	button("3 of 3 stores" if full else "New store", _new_store, toolbar, stale or full)
 	var stall := Market.my_stall()
 	var can_place := not stall.is_empty() and str(stall.get("storeId", "")) == _selected
 	if stall.is_empty():
 		_stall_notice("Claim a stall to display items: walk up to a stall's sign and interact.")
 	elif not can_place:
-		_stall_notice(
-			(
-				"Your stall is showing %s, so only items from that store can be placed."
-				% str(stall.get("storeName", "another store"))
-			)
-		)
+		var shown := str(stall.get("storeName", "another store"))
+		_stall_notice("Your stall is showing %s. Only items from that store can go there." % shown)
 	var placed := (
 		_inventory
 		. filter(func(item: Dictionary) -> bool: return item.get("placementId") != null)
 		. size()
 	)
-	(
-		label(
-			(
-				"%s · %s items · %s on display%s"
-				% [
-					str(Api.user.get("name", "")),
-					_inventory.size(),
-					placed,
-					" · Updating needed" if stale else ""
-				]
-			)
-		)
-		. add_theme_color_override("font_color", MarketTheme.MUTED)
+	var summary := (
+		"%s · %s items · %s on display" % [Api.user.get("name", ""), _inventory.size(), placed]
 	)
+	if stale:
+		summary += " · May be out of date"
+	label(summary).add_theme_color_override("font_color", MarketTheme.MUTED)
 	_inventory_scroll = ScrollContainer.new()
 	_inventory_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_inventory_scroll.custom_minimum_size = Vector2(
@@ -674,6 +650,13 @@ func _render_inventory(stale: bool = false) -> void:
 	_inventory_scroll.set_deferred("scroll_vertical", _scroll)
 
 
+func _choose_store(store_id: String) -> void:
+	_selected = store_id
+	_inventory.clear()
+	_scroll = 0
+	refresh_inventory()
+
+
 func _stall_notice(text: String) -> void:
 	var notice := label(text)
 	notice.add_theme_stylebox_override("normal", MarketTheme.surface(Color("e9e6da"), 14))
@@ -725,20 +708,25 @@ func _create_store(store_name: String) -> void:
 	_busy = true
 	_set_buttons_disabled(true)
 	var loading := _start_loading()
+	var version := _inventory_generation
 	var result := await Api.request(
 		"/api/market/stores", "POST", {"name": store_name, "requestId": _store_request}
 	)
 	_busy = false
 	_finish_loading(loading)
-	if InputMode.mode != InputMode.Mode.STORE:
-		return
-	_set_buttons_disabled(false)
-	if (result.status as int) == 200:
+	var created := (result.status as int) == 200
+	if created:
 		_selected = str(result.data.id)
 		_store_request_name = ""
-		refresh_inventory()
-	else:
+	if InputMode.mode != InputMode.Mode.STORE:
+		return
+	# If the inventory was opened again, update the list, but never over a new form.
+	var same_form := version == _inventory_generation
+	if same_form and not created:
+		_set_buttons_disabled(false)
 		_status.text = Api.message(result)
+	elif same_form or not InputMode.form_open:
+		refresh_inventory()
 
 
 func _place(item: Dictionary) -> void:
@@ -782,6 +770,7 @@ func _remove(item: Dictionary) -> void:
 	if _busy:
 		return
 	_busy = true
+	_remove_late = false
 	_remove_serial += 1
 	var serial := _remove_serial
 	_set_buttons_disabled(true)
@@ -805,8 +794,11 @@ func _removal_timeout(serial: int, request_id: String) -> void:
 		return
 	_remove_serial += 1
 	_busy = false
-	_error = "Removal not confirmed. Refreshing authoritative inventory; retry if still placed."
-	refresh_inventory()
+	# The command is kept, so a late answer is still taken (_placement_result).
+	_remove_late = true
+	_error = "No answer yet. The item may still be removed, and the list will show it if it is."
+	if not InputMode.form_open:
+		refresh_inventory()
 
 
 func _placement_result(result: Dictionary) -> void:
@@ -815,13 +807,19 @@ func _placement_result(result: Dictionary) -> void:
 	if _remove_command.is_empty() or result.get("requestId") != _remove_command.get("requestId"):
 		return
 	_remove_serial += 1
-	_busy = false
+	# A late answer replaces the notice; another action may be keeping _busy by now.
+	if _remove_late:
+		_error = ""
+	else:
+		_busy = false
+	_remove_late = false
 	if (result.status as int) == 200:
 		_remove_command.clear()
 		Market.poll_world()
 	else:
 		_error = Api.message(result)
-	refresh_inventory()
+	if not InputMode.form_open:
+		refresh_inventory()
 
 
 ## Opens the panel for a stall's sign: claim it, manage it, or see who has it.
@@ -862,6 +860,8 @@ func show_loading() -> void:
 
 func show_details(data: Dictionary) -> void:
 	_details = data
+	_detail_error = ""
+	_wishlist_saved = false
 	_wishlist_known = false
 	_wishlist_loading = true
 	_wishlist_pending = false
@@ -876,7 +876,7 @@ func show_details(data: Dictionary) -> void:
 		_wishlist_saved = (result.data.saved as bool)
 		_wishlist_known = true
 	else:
-		_error = Api.message(result)
+		_detail_error = Api.message(result)
 	_render_details()
 
 
@@ -901,8 +901,8 @@ func _render_details() -> void:
 	scroll.custom_minimum_size = Vector2(0, 180)
 	copy.add_child(scroll)
 	label(str(_details.get("details", "")), scroll)
-	if not _error.is_empty():
-		_status.text = _error
+	if not _detail_error.is_empty():
+		_status.text = _detail_error
 	var url := str(_details.get("externalUrl", ""))
 	if url.begins_with("https://") and not url.get_slice("/", 2).contains("@"):
 		button(
@@ -940,9 +940,9 @@ func _toggle_wishlist() -> void:
 	_wishlist_pending = false
 	if (result.status as int) == 200:
 		_wishlist_saved = (result.data.saved as bool)
-		_error = ""
+		_detail_error = ""
 	else:
-		_error = Api.message(result)
+		_detail_error = Api.message(result)
 	_render_details()
 
 

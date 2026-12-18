@@ -15,6 +15,7 @@ signal message_added(entry: Dictionary)
 ## The mute list changed, so lines already shown may need to be hidden.
 signal mutes_changed
 
+const Allowance := preload("res://scripts/server/allowance.gd")
 const MAX_LENGTH := 200
 # Messages kept on the client for the chat box.
 const HISTORY := 50
@@ -27,14 +28,18 @@ const TOO_FAST := "You are sending messages too quickly. Wait a moment and try a
 var messages: Array[Dictionary] = []
 ## chat_id -> the name they had when muted.
 var muted: Dictionary = {}
+# chat_id -> the name they last spoke under, for everyone heard since entering
+# the mall, least recent first. Kept apart from `messages`, which only holds
+# the last HISTORY lines, so the mute list can offer anyone who spoke.
+var _heard: Dictionary = {}
 
-# Server only: peer id -> {"tokens": float, "at": ticks in ms}.
-var _allowance: Dictionary = {}
+# Server only: how fast each player may talk, by account, so connecting again
+# does not start anyone afresh.
+var _allowance := Allowance.new(BURST, REFILL_SECONDS)
 var _hud: ChatHud
 
 
 func _ready() -> void:
-	multiplayer.peer_disconnected.connect(func(id: int) -> void: _allowance.erase(id))
 	if Server.is_dedicated():
 		return
 	var layer := CanvasLayer.new()
@@ -43,13 +48,28 @@ func _ready() -> void:
 	_hud = ChatHud.new()
 	layer.add_child(_hud)
 	# Chat starts empty each time the player enters the mall.
-	Server.entered_world.connect(func() -> void: messages.clear())
+	Server.entered_world.connect(
+		func() -> void:
+			messages.clear()
+			_heard.clear()
+	)
+	# Signing out, a session that ended, or another account: forget the mutes too.
 	Api.account_changed.connect(clear)
+	Api.cleared.connect(clear)
+	# Back at the sign-in screen, the chat is over. The same player may carry
+	# on ("Return to login" after a dropped connection), so their mutes stay.
+	InputMode.changed.connect(
+		func() -> void:
+			if InputMode.mode == InputMode.Mode.LOGIN:
+				messages.clear()
+				_heard.clear()
+	)
 
 
 ## Forgets everything, for sign-out or an account change.
 func clear() -> void:
 	messages.clear()
+	_heard.clear()
 	muted.clear()
 	mutes_changed.emit()
 
@@ -87,13 +107,7 @@ func _say(text: String) -> void:
 
 ## Takes one message from this player's allowance; false if none is left.
 func _spend_allowance(id: int, now: int = Time.get_ticks_msec()) -> bool:
-	var state: Dictionary = _allowance.get(id, {"tokens": float(BURST), "at": now})
-	var tokens := minf(
-		BURST, (state.tokens as float) + (now - (state.at as int)) / 1000.0 / REFILL_SECONDS
-	)
-	var allowed := tokens >= 1.0
-	_allowance[id] = {"tokens": tokens - 1.0 if allowed else tokens, "at": now}
-	return allowed
+	return _allowance.spend(id, now)
 
 
 @rpc("authority", "reliable")
@@ -101,6 +115,9 @@ func _message(peer_id: int, chat_id: String, speaker: String, text: String) -> v
 	if muted.has(chat_id):
 		return
 	var mine := multiplayer.has_multiplayer_peer() and peer_id == multiplayer.get_unique_id()
+	if not mine:
+		_heard.erase(chat_id)
+		_heard[chat_id] = speaker
 	_add({"chatId": chat_id, "name": speaker, "text": text, "mine": mine})
 	var world := Server.current_world()
 	if world == null:
@@ -144,14 +161,11 @@ func _add(entry: Dictionary) -> void:
 ## mute list: [{"chatId", "name", "muted"}]. This player is left out.
 func speakers() -> Array[Dictionary]:
 	var listed: Array[Dictionary] = []
-	var seen: Dictionary = {}
-	for index in range(messages.size() - 1, -1, -1):
-		var entry := messages[index]
-		var chat_id := str(entry.chatId)
-		if chat_id.is_empty() or (entry.mine as bool) or seen.has(chat_id):
-			continue
-		seen[chat_id] = true
-		listed.append({"chatId": chat_id, "name": entry.name, "muted": false})
+	var heard := _heard.keys()
+	for index in range(heard.size() - 1, -1, -1):
+		var chat_id := str(heard[index])
+		if not muted.has(chat_id):
+			listed.append({"chatId": chat_id, "name": _heard[chat_id], "muted": false})
 	for chat_id: String in muted:
 		listed.append({"chatId": chat_id, "name": muted[chat_id], "muted": true})
 	return listed

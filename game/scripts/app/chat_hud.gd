@@ -112,6 +112,10 @@ func _mode_changed() -> void:
 	elif typing():
 		_field.grab_focus()
 	else:
+		# The game may leave CHAT on its own (the connection dropped, the
+		# session ended): an HTML field still open would sit over the next
+		# screen and could send stale text later.
+		WebPrompt.close(_field)
 		_field.clear()
 		_field.release_focus()
 	_refresh()
