@@ -347,6 +347,15 @@ class PhotoTextureTests(unittest.TestCase):
         photo_texture.FLOOR_REACH_HEIGHT = 0.3
         np.testing.assert_allclose(colours(floor=floor), [[0, 1, 0]] * 2, atol=1e-5)
 
+    def test_a_photo_colours_nothing_outside_its_outline(self):
+        mask = np.zeros((16, 16), dtype=np.float32)
+        mask[4:12, 4:12] = 1
+        colors, coverage = self.project(
+            [[0, 0, 2], [1.4, 0, 2]], dict(self.view, mask=mask)
+        )
+        np.testing.assert_allclose(colors, [[1, 0, 0], [0, 0, 1]], atol=1e-5)
+        self.assertEqual(coverage, 0.5)
+
     def test_seam_feather_distrusts_silhouettes_depth_steps_and_borders(self):
         depth = np.full((100, 100), np.inf)
         depth[20:80, 20:50] = 2.0
@@ -457,6 +466,49 @@ class PhotoTextureTests(unittest.TestCase):
         self.assertEqual(document["accessors"][0]["componentType"], 5125)
         stored = np.frombuffer(raw, "<u4", 3, 28 + length)
         np.testing.assert_array_equal(stored, faces[0])
+
+
+class ContradictedTests(unittest.TestCase):
+    """Photos vote on what colour each spot of the item is."""
+
+    def setUp(self):
+        import torch
+
+        rng = np.random.default_rng(0)
+        self.item = torch.as_tensor(
+            rng.uniform(0.2, 0.8, (2000, 3)), dtype=torch.float32
+        )
+        self.colours = self.item.repeat(5, 1, 1)
+        self.weights = torch.ones(5, 2000)
+
+    def test_photos_that_agree_are_all_used_whatever_their_exposure(self):
+        self.colours[1] *= 0.7
+        self.colours[2] *= 1.2
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertEqual(int(rejected.sum()), 0)
+
+    def test_a_patch_of_something_else_is_rejected(self):
+        self.colours[3, :100] = 1 - self.colours[3, :100].round()
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertGreater(float(rejected[3, :100].float().mean()), 0.9)
+        rejected[3, :100] = False
+        self.assertEqual(int(rejected.sum()), 0)
+
+    def test_a_photo_of_something_else_is_not_used_at_all(self):
+        import torch
+
+        self.colours[4] = torch.tensor([0.0, 0.1, 0.9])
+        with self.assertLogs("pipeline", level="INFO") as logs:
+            rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertIn("Photo 5 is not used for colour", logs.output[0])
+        self.assertTrue(bool(rejected[4].all()))
+        self.assertEqual(int(rejected[:4].sum()), 0)
+
+    def test_two_photos_cannot_outvote_each_other(self):
+        self.colours[1] = 1 - self.colours[1]
+        self.weights[2:] = 0
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertEqual(int(rejected.sum()), 0)
 
 
 class UploadFormatTests(unittest.TestCase):

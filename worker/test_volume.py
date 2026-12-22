@@ -5,6 +5,7 @@ from unittest import mock
 
 import numpy as np
 import open3d as o3d
+import torch
 
 import pipeline
 import volume
@@ -435,6 +436,29 @@ class OutlineTests(unittest.TestCase):
         self.assertEqual(volume.seen_through(few, _tensor), [None, None])
 
 
+class ThinPartTests(unittest.TestCase):
+    """Parts too thin for the depth maps, which the outlines still show."""
+
+    POST = ((-0.02, -0.02, 0.35), (0.02, 0.02, 0.56))
+
+    def test_a_thin_part_several_photos_miss_is_made_solid_again(self):
+        # The photos measured the box but looked past the post on top of it.
+        views = _outlined(_views(_scene([BOX]), AROUND), [BOX, self.POST])
+        middle = (0, 0, 0.46)
+        with mock.patch.object(volume, "THIN_VOTES", 99):
+            field, origin, cell = _carve(views, cell=0.01)
+        self.assertGreater(_value(field, origin, cell, middle), 0)
+        with mock.patch.object(volume, "THIN_CELLS", 20):
+            field, origin, cell = _carve(views, cell=0.01)
+        self.assertLess(_value(field, origin, cell, middle), 0)
+
+    def test_scraps_do_not_come_back(self):
+        views = _outlined(_views(_scene([BOX]), AROUND), [BOX, self.POST])
+        with mock.patch.object(volume, "THIN_CELLS", 100_000):
+            field, origin, cell = _carve(views, cell=0.01)
+        self.assertGreater(_value(field, origin, cell, (0, 0, 0.46)), 0)
+
+
 def _watching(positions):
     """Photos (camera only) taken from `positions`, all looking at the origin."""
     K = np.array(
@@ -534,16 +558,122 @@ class FindItemTests(unittest.TestCase):
         points = np.concatenate([item, table, room])
         cloud = _points_cloud(points)
         with self.assertLogs("pipeline", level="INFO") as logs:
-            _, found, support, _, _ = pipeline._locate_item(cloud, _watching(AROUND))
+            _, found, support, _, _, _ = pipeline._locate_item(cloud, _watching(AROUND))
         self.assertIn("No surface dominates the scan", "\n".join(logs.output))
         self.assertIsNotNone(support)
         self.assertGreater(abs(support[2]), 0.99)  # the table top
         found = np.asarray(found.points)
         self.assertLess(float(np.abs(found[:, :2]).max()), 0.3)  # the item alone
         # Without the photos nothing says the table is one: it stays with the item.
-        _, lost, support, _, _ = pipeline._locate_item(cloud)
+        _, lost, support, _, _, _ = pipeline._locate_item(cloud)
         self.assertIsNone(support)
         self.assertGreater(float(np.abs(np.asarray(lost.points)[:, :2]).max()), 0.5)
+
+
+class SupportBesideItemTests(unittest.TestCase):
+    """A flat item must not be taken for the table it lies on."""
+
+    def setUp(self):
+        rng = np.random.default_rng(9)
+        # A book's cover, most of the scan, over a little of the table.
+        self.block = ((-0.4, -0.25, 0.0), (0.4, 0.25, 0.1))
+        cover = rng.uniform([-0.39, -0.24], [0.39, 0.24], (12000, 2))
+        self.cover = np.column_stack([cover, rng.normal(0.1, 0.0005, 12000)])
+        table = rng.uniform([-0.52, -0.37], [0.52, 0.37], (9000, 2))
+        table = table[(np.abs(table) > [0.42, 0.27]).any(axis=1)]
+        self.table = np.column_stack([table, rng.normal(0, 0.0005, len(table))])
+
+    def find(self, points, views):
+        return pipeline._support_beside_item(_points_cloud(points), 0.004, views)
+
+    def test_the_table_is_found_beside_the_item(self):
+        points = np.concatenate([self.cover, self.table])
+        views = _watching(AROUND)
+        plane, _ = pipeline._find_support(_points_cloud(points), 0.004)
+        self.assertAlmostEqual(abs(plane[3]), 0.1, delta=0.01)  # the cover
+        with self.assertLogs("pipeline", level="INFO") as logs:
+            plane, cut, rise = self.find(points, _outlined(views, [self.block]))
+        self.assertIn("looking beside it", "\n".join(logs.output))
+        self.assertAlmostEqual(rise - plane[3], 0.0, delta=0.01)  # the table
+        self.assertGreater(float((self.cover @ plane[:3] + plane[3]).min()), cut)
+        # Without outlines nothing says so.
+        plane, _, _ = self.find(points, _watching(AROUND))
+        self.assertAlmostEqual(abs(plane[3]), 0.1, delta=0.01)
+
+    def test_no_table_rather_than_the_item(self):
+        views = _outlined(_watching(AROUND), [self.block])
+        self.assertIsNone(self.find(self.cover, views))
+
+    def test_the_cut_goes_under_an_item_that_lies_flat(self):
+        # A shirt on the table, barely higher than the table is rough.
+        rng = np.random.default_rng(10)
+        shirt = np.column_stack(
+            [self.cover[:, :2], rng.normal(0.008, 0.001, len(self.cover))]
+        )
+        block = ((-0.4, -0.25, 0.0), (0.4, 0.25, 0.01))
+        points = np.concatenate([shirt, self.table])
+        plane, cut, rise = self.find(points, _outlined(_watching(AROUND), [block]))
+        self.assertAlmostEqual(rise, plane[3], delta=0.002)
+        self.assertGreater(plane[2], 0.99)
+        self.assertGreater(float((shirt @ plane[:3] + plane[3]).min()), cut)
+
+
+class FlatItemTests(unittest.TestCase):
+    """What build_mesh leaves of clothing laid out on a floor."""
+
+    def test_the_underside_follows_a_face_that_dips(self):
+        x, y = np.meshgrid(np.linspace(-0.5, 0.5, 101), np.linspace(-0.4, 0.4, 81))
+        dip = 0.05 * np.exp(-(x**2 + y**2) / 0.02)
+        face = np.column_stack([x.ravel(), y.ravel(), (0.03 - dip).ravel()])
+        cell = 0.005
+        for surface in (0.02, 0.1):  # below and above the face
+            under, top = pipeline._flat_profile(face, cell, surface)(*face[:, :2].T)
+            gap = face[:, 2] - under
+            self.assertGreater(float(gap.min()), 2 * cell)
+            self.assertLess(float(under.max()), surface + 1e-9)
+            self.assertGreater(float((top - face[:, 2]).min()), 0)
+
+    def test_unseen_space_ends_at_the_items_points(self):
+        # A sheet photographed from above, with no floor found under it: what
+        # lies below it no photo sees.
+        sheet = ((-0.4, -0.25, 0.4), (0.4, 0.25, 0.42))
+        views = _views(_scene([sheet]), _ring(8, 1.2, 1.6))
+        corners = np.array(
+            [(x, y, z) for x in (-0.4, 0.4) for y in (-0.25, 0.25) for z in (0.4, 0.42)]
+        )
+        args = (views, FRAME, np.array([-0.5, -0.35, 0.0]), np.array([0.5, 0.35, 0.5]))
+        inside = []
+        for extent in (None, corners):
+            field, origin = volume.carve_field(*args, 0.02, "cpu", extent=extent)
+            self.assertLess(_value(field, origin, 0.02, (0, 0, 0.4)), 0)
+            inside.append(_value(field, origin, 0.02, (0, 0, 0.2)) < 0)
+        self.assertEqual(inside, [True, False])
+
+    def test_floor_in_one_photos_outline_is_no_part_of_the_item(self):
+        item = ((-0.15, -0.15, 0.0), (0.15, 0.15, 0.2))
+        scrap = ((0.45, -0.1, 0.0), (0.6, 0.1, 0.1))
+        views = _outlined(_views(_scene([item, scrap]), AROUND), [item, scrap])
+        for view in views[1:]:  # only the first photo has the scrap in frame
+            (height, width), K = view["depth"].shape, view["K"].copy()
+            top, left = height * 2 // 5, width * 2 // 5
+            K[0, 2] -= left
+            K[1, 2] -= top
+            view["K"] = K
+            for key in ("depth", "confidence", "mask"):
+                view[key] = view[key][top : height - top, left : width - left]
+        spot = torch.tensor([[0.52, 0.0, 0.05]])
+
+        def in_frame(view):
+            tensor = torch.as_tensor
+            camera = {**volume._camera(view, tensor), "depth": tensor(view["depth"])}
+            return bool(volume._project(spot, camera, torch.tensor)[1])
+
+        self.assertTrue(in_frame(views[0]))
+        views = [views[0], *(view for view in views[1:] if not in_frame(view))]
+        self.assertGreaterEqual(len(views), 10)
+        field, origin, cell = _carve(views)
+        self.assertLess(_value(field, origin, cell, (0, 0, 0.1)), 0)
+        self.assertGreater(_value(field, origin, cell, (0.52, 0, 0.05)), 0)
 
 
 class BuildMeshTests(unittest.TestCase):

@@ -413,7 +413,7 @@ class SecondLookTests(unittest.TestCase):
         points = np.random.default_rng(4).uniform(0, 1, (1000, 3))
         self.item = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
         self.support = np.array([0.0, 0.0, 1.0, 0.0])
-        self.first = (self.item, self.item, self.support, 0.25, 0.01)
+        self.first = (self.item, self.item, self.support, 0.25, None, 0.01)
 
     def build(self, *looks):
         """Run build_mesh with these outcomes of _locate_item. Returns what it
@@ -448,7 +448,7 @@ class SecondLookTests(unittest.TestCase):
         points = np.random.default_rng(5).uniform(0, 1, (1500, 3))
         closer = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
         (_, corners, support, level, _), _ = self.build(
-            self.first, (closer, closer, self.support * 2, 0.5, 0.005)
+            self.first, (closer, closer, self.support * 2, 0.5, None, 0.005)
         )
         self.assertEqual(len(corners), 1500)
         np.testing.assert_array_equal(support, self.support * 2)
@@ -463,6 +463,36 @@ class SecondLookTests(unittest.TestCase):
         ):
             pipeline.build_mesh(points, np.full_like(points, 0.5), photo_views=[{}])
         self.assertEqual(locate.call_count, 1)
+
+
+class FlattenNoiseTests(unittest.TestCase):
+    """Lumps go, edges stay."""
+
+    def setUp(self):
+        import open3d as o3d
+
+        box = o3d.geometry.TriangleMesh.create_box(1, 1, 1).subdivide_midpoint(5)
+        self.triangles = np.asarray(box.triangles)
+        self.true = np.asarray(box.vertices)
+        noise = np.random.default_rng(0).normal(scale=0.004, size=self.true.shape)
+        self.noisy = self.true + noise
+
+    def off_faces(self, vertices):
+        """Mean distance to the nearest face plane of the box."""
+        planes = np.concatenate([np.abs(vertices), np.abs(vertices - 1)], axis=1)
+        return float(planes.min(axis=1).mean())
+
+    def test_faces_get_flatter_and_edges_stay_sharp(self):
+        flat = pipeline._flatten_noise(self.noisy, self.triangles, 20)
+        self.assertLess(self.off_faces(flat), 0.5 * self.off_faces(self.noisy))
+        corners = (np.abs(self.true - 0.5) > 0.49).sum(axis=1) >= 2  # the edges
+        moved = np.linalg.norm(flat - self.true, axis=1)[corners]
+        self.assertLess(float(moved.mean()), 0.01)
+
+    def test_zero_passes_changes_nothing(self):
+        self.assertIs(
+            pipeline._flatten_noise(self.noisy, self.triangles, 0), self.noisy
+        )
 
 
 class MatchingTests(unittest.TestCase):

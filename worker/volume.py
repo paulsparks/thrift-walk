@@ -66,6 +66,16 @@ OUTLINE_CORE = 3
 # back the item goes. This is the length of those photos' mean direction: 1
 # when they all look the same way, 0 when they look from all round.
 OUTLINE_AROUND = 0.8
+# Thin parts (spokes, rims, a strap) are made solid again on stronger grounds:
+# at least this many photos, and this share of those that outline the cell,
+# must show the item right there where the carved model shows them nothing.
+# Slack in the outlines does not pass for a part this way: it lies in front of
+# or behind the model in most photos, so they do not find it missing.
+THIN_VOTES = 3
+THIN_SHARE = 0.4
+# A thin part is at least this many cells. The tissue box collects some 30 on
+# the rim of its opening, which made a stray tab; the cannon's wheels are 6400.
+THIN_CELLS = 100
 # When the photos saw through this much of the item (the share of the
 # outlines' common volume made solid again above), its measured depths are
 # mostly its far side or what stands behind it, and every one of them leaves
@@ -83,6 +93,14 @@ SEE_THROUGH_SKIN = 3.0
 # parts edge on. Its say on what is empty counts for less.
 DOUBT_LIMIT = 0.06
 DOUBTED_WEIGHT = 0.5
+# A spot fewer photos than this outline is no part of the item, when at least
+# OUTLINED_PHOTOS of them come with an outline: a scrap of floor at the border
+# of the scan, which one photo's outline took in and no other photo shows.
+OUTLINE_LEAST = 2
+OUTLINED_PHOTOS = 4
+# How far past the item's measured points (their convex hull) the space no
+# photo saw into still counts as solid, in cells.
+UNSEEN_MARGIN = 3.0
 SAMPLES_PER_PHOTO = 20_000
 CHUNK = 1 << 21
 
@@ -368,6 +386,23 @@ def _cells(start, stop, shape, device):
     return index, ijk
 
 
+def _beyond_hull(points, base, shape, cell, margin, tensor):
+    """Cells more than `margin` outside the convex hull of `points`."""
+    import torch
+    from scipy.spatial import ConvexHull
+
+    planes = tensor(ConvexHull(points).equations)
+    planes = torch.unique((planes * 1e4).round(), dim=0) / 1e4
+    count = int(np.prod(shape))
+    beyond = torch.zeros(count, dtype=torch.bool, device=base.device)
+    step = max(1, CHUNK * 8 // len(planes))
+    for start in range(0, count, step):
+        index, ijk = _cells(start, min(start + step, count), shape, base.device)
+        at = base + ijk * cell
+        beyond[index] = (at @ planes[:, :3].T + planes[:, 3]).amax(dim=1) > margin
+    return beyond
+
+
 def _cover_outlines(
     outside,
     misses,
@@ -386,7 +421,8 @@ def _cover_outlines(
     A pixel well inside a photo's outline looks at the item, so its line of
     sight must meet the model somewhere. Where carving emptied all of it, the
     cells on it that lie deep in the outlines' common volume are solid again,
-    and with them the cells between those and that volume's surface.
+    and with them the cells between those and that volume's surface. Thin parts
+    have no such depth, and come back where several photos miss the same spot.
     """
     import torch
     import torch.nn.functional as F
@@ -407,6 +443,7 @@ def _cover_outlines(
     if OUTLINE_THIN > 0:
         solid = pooled(solid, int(OUTLINE_THIN), -1)
     needed = torch.zeros(count, dtype=torch.bool, device=device)
+    missed = torch.zeros(count, device=device)  # photos that miss a part here
     bare_pixels = outline_pixels = 0
     for view in prepared:
         if "mask" not in view:
@@ -437,14 +474,17 @@ def _cover_outlines(
             -(view["mask"] >= 0.5).float(), 2 * margin + 1, stride=1, padding=margin
         )
         bare = ((core > 0.5) & (cover < 0.5)).float()
+        # The same without the margin, which no thin part is wide enough for.
+        slim = ((view["mask"] >= 0.5) & (cover < 0.5)).float()
         bare_pixels += int(bare.sum())
         outline_pixels += int((core > 0.5).sum())
-        if not bare.any():
+        if not slim.any():
             continue
         for start in range(0, count, CHUNK):
             index, ijk = _cells(start, min(start + CHUNK, count), shape, device)
             _, inside, grid = _project((base + ijk * cell) @ to_grid, view, tensor)
             needed[index] |= inside & (_lookup(bare, grid) > 0.5)
+            missed[index] += (inside & (_lookup(slim, grid) > 0.5)).float()
     hull = (misses < OUTLINE_MISSES) & (within >= 2) & above
     radius = int(OUTLINE_CORE)
     deep = pooled(hull, radius, -1) if radius > 0 else hull
@@ -453,13 +493,31 @@ def _cover_outlines(
     share = 100 * int(needed.sum()) / max(int(deep.sum()), 1)
     if radius > 0:
         needed = pooled(needed, radius, 1) & hull & outside
+    thin = (
+        outside
+        & hull
+        & around
+        & (missed >= THIN_VOTES)
+        & (missed >= THIN_SHARE * within)
+        & ~needed
+    )
+    if thin.any():
+        from scipy import ndimage
+
+        parts, _ = ndimage.label(
+            thin.reshape(shape).cpu().numpy(), structure=np.ones((3, 3, 3), bool)
+        )
+        large = np.bincount(parts.ravel()) >= THIN_CELLS
+        large[0] = False  # not a part
+        thin = torch.as_tensor(large[parts].reshape(-1), device=device)
     log.info(
         "Outline pixels the carved model left bare: %.1f%%; "
-        "of the outlines' volume made solid again: %.1f%%",
+        "of the outlines' volume made solid again: %.1f%%, and %d cells of thin parts",
         100 * bare_pixels / max(outline_pixels, 1),
         share,
+        int(thin.sum()),
     )
-    return outside & ~needed
+    return outside & ~needed & ~thin
 
 
 @timed("carve_surface", cuda=True)
@@ -471,12 +529,20 @@ def carve_field(
     cell: float,
     device: str = "cpu",
     floor: float | None = None,
+    profile=None,
+    extent: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Signed distance grid for the box `low`..`high`, in units of truncation.
 
     `frame` (3x3) has the grid's axes as rows, so a world point p sits at
     `frame @ p` in grid coordinates; `low` and `high` are in those coordinates.
     With `floor`, everything below that height on the last axis is outside.
+    `profile(x, y)` is for an item that lies flat, with `floor` below all of
+    it: that height per column, and the height above which only a measured
+    surface is part of the item. Its outlines tell such an item from the floor.
+    `extent` (Nx3, grid coordinates) are the item's measured points. With no
+    floor to end it, the space behind the item that no photo saw into goes on
+    to the end of the grid; with `extent` it ends at those points' hull.
     Returns (field, origin): field[i, j, k] belongs to the cell centred at
     `origin + (i, j, k) * cell`. Positive is outside; the outermost cells
     always are, so the zero level is closed.
@@ -526,7 +592,13 @@ def carve_field(
         _prepare(view, tensor, restored)
         for view, restored in zip(
             views,
-            restore_dropped(views, cell, tensor, to_grid[2], floor),
+            restore_dropped(
+                views,
+                cell,
+                tensor,
+                to_grid[2],
+                floor if profile is None else None,
+            ),
             strict=True,
         )
     ]
@@ -544,6 +616,7 @@ def carve_field(
     if outlines:
         misses = torch.zeros(count, device=device)  # photos showing background
         within = torch.zeros(count, device=device)  # photos outlining the cell
+        clear = torch.zeros(count, dtype=torch.bool, device=device)  # a sure miss
         towards = torch.zeros(count, 3, device=device)  # ... their directions
     base = tensor(origin)
     for view, weight in zip(prepared, weights, strict=True):
@@ -573,6 +646,8 @@ def carve_field(
                 outlined = inside & (_lookup(view["mask"], grid, "bilinear") >= 0.5)
                 shell &= outlined
                 misses[index] += (inside & ~outlined).float()
+                if weight == 1:
+                    clear[index] |= inside & ~outlined
                 within[index] += outlined.float()
                 ray = world + view["translation"] @ view["rotation"]
                 towards[index] += F.normalize(ray, dim=1) * outlined[:, None]
@@ -590,8 +665,26 @@ def carve_field(
     outside = ((votes >= 2) & (votes >= shells)) | (
         (votes + hints >= 1) & (shells == 0)
     )
+    above_face = None
+    if profile is not None:
+        x, y = (origin[axis] + np.arange(shape[axis]) * cell for axis in (0, 1))
+        bottom, top = profile(*np.meshgrid(x, y, indexing="ij"))
+        layers = origin[2] + torch.arange(shape[2], device=device) * cell
+        above_face = (layers > tensor(top)[..., None]).reshape(-1) & (shells == 0)
+        outside |= above_face
+    if extent is not None:
+        outside |= (shells == 0) & _beyond_hull(
+            extent, base, shape, cell, UNSEEN_MARGIN * cell, tensor
+        )
     if outlines:
         outside |= misses >= OUTLINE_MISSES
+        if sum("mask" in view for view in prepared) >= OUTLINED_PHOTOS:
+            outside |= within < OUTLINE_LEAST
+        if profile is not None:
+            # A flat item is seen whole by every photo that has it in frame,
+            # so what one (well placed) shows as background, and none measured,
+            # is not hidden part of the item but the space behind a raised part.
+            outside |= clear & (shells == 0)
         carved = outside
         outside = _cover_outlines(
             outside,
@@ -606,9 +699,13 @@ def carve_field(
             floor,
             tensor,
         )
+        if above_face is not None:
+            outside |= above_face
         hull = (misses < OUTLINE_MISSES) & (within >= 2)
         restored = float((carved & ~outside & hull).sum()) / max(float(hull.sum()), 1)
-        if restored >= SEE_THROUGH:
+        # (Not a flat item: seen only from above, its outlines say nothing
+        # about its height.)
+        if restored >= SEE_THROUGH and profile is None:
             # Only where the photos look from well apart: elsewhere the
             # outlines leave wedges no photo shows the far end of.
             around = towards.norm(dim=1) <= OUTLINE_AROUND * within
@@ -645,8 +742,9 @@ def carve_field(
         field = _smooth(field, SMOOTHING_CELLS)
     if floor is not None:
         layers = origin[2] + torch.arange(shape[2], device=device) * cell
-        below = (floor - layers) / truncation  # positive under the floor
-        field = torch.maximum(field, below.clamp(-1, 1)[None, None, :])
+        ends = tensor(floor if profile is None else bottom[..., None])
+        below = (ends - layers) / truncation  # positive under the floor
+        field = torch.maximum(field, below.clamp(-1, 1))
     field[[0, -1], :, :] = 1
     field[:, [0, -1], :] = 1
     field[:, :, [0, -1]] = 1

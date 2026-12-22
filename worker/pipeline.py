@@ -61,6 +61,14 @@ TARGET_TRIANGLES = int(os.environ.get("SCAN_TARGET_TRIANGLES", "6000"))
 # that noise so the decimator can collapse flat areas into a few big triangles.
 # 0 turns it off; higher is flatter (and rounds sharp edges slightly more).
 SMOOTH_ITERATIONS = int(os.environ.get("SCAN_SMOOTHING", "10"))
+# Passes that even out the lumps depth noise leaves on the detailed surface
+# without rounding its edges (see _flatten_noise). 0 turns it off; more keeps
+# flattening, at the cost of shallow detail.
+FLATTEN_PASSES = int(os.environ.get("SCAN_FLATTENING", "20"))
+# Faces that point this differently (length of the difference between their unit
+# normals: 0.35 is 20 degrees) hardly count as the same surface.
+FLATTEN_ANGLE = 0.35
+FLATTEN_VERTEX_PASSES = 25
 # Surface detail before decimation: each step up doubles the grid. 8 is a little
 # crisper on well-photographed sides but slower, and it also keeps the noise on
 # sides the photos only glanced at.
@@ -109,6 +117,40 @@ ITEM_POINTS = 2000
 # when at least this share of the outlined photos that have it in frame
 # outline it.
 OUTLINED = 0.6
+# ... and its colour is the item's own, not that of the floor beside it, when
+# this share has it more than this many pixels inside the outline.
+OUTLINED_WELL = 0.9
+OUTLINE_INNER = 4
+# A flat surface that takes more than this share of the outlined item's points
+# with it is not what the item stands on but the item itself (the cover of a
+# book, a cereal box's front) or a floor the item is sunk in (a game controller
+# on carpet). Those took 0.99 or more; every sound table or floor 0.3 or less,
+# and that of a model ship MASt3R could not make out 0.61.
+SUPPORT_TAKES_ITEM = 0.8
+# An item no higher than this share of its width (the diagonal of what it
+# covers) lies flat: clothing on a floor is barely higher than the cut itself,
+# which would take its face or open holes in it. Its outlines tell it from the
+# surface, so the cut goes under it instead, this many voxels below its lowest
+# points (a percentile, as a few always stray). Clothing and books came to
+# 0.16 at most, everything else to 0.27 (a tissue box) or more.
+FLAT_ITEM = 0.2
+# The surface beside a flat item may lie this many cuts above its middle: a
+# plain garment is often measured a little into the floor. One further up is
+# not what the item lies on.
+FLAT_ITEM_SUNK = 1.0
+FLAT_ITEM_LOWEST = 0.5
+FLAT_ITEM_BELOW = 6.0
+# The underside of a flat item is level with the surface, or with this
+# percentile of the item's heights if that is lower, and at least this many carving cells below its face where that dips lower:
+# photos of a plain garment put its middle anywhere, even under the floor.
+UNDERSIDE_LEVEL = 5.0
+UNDERSIDE_CELLS = 4.0
+# The face's height is averaged over patches this many cells wide.
+UNDERSIDE_PATCH = 6
+# Space no photo measured is no part of a flat item this many cells above its
+# face: the outlines alone, all seen from above, would make a mound of it.
+FACE_CELLS = 3.0
+SUPPORT_SAMPLE = 200_000
 # A photo MASt3R placed wrongly paints what it shows onto the wrong part of the
 # model and carves with its outline where the item is not. Such a photo's
 # outline, grown by MISPLACED_GROW pixels, covers less than MISPLACED_OUTLINE
@@ -581,6 +623,10 @@ def _find_support(
     (Nx3 positions) it must also be one the photos were all taken from above,
     with next to nothing deep below it: the item's own flat side is neither.
     """
+    import open3d as o3d
+
+    # Keep scans of the same photos alike (threads still vary them a little).
+    o3d.utility.random.seed(0)
     (a, b, c, d), _ = pcd.voxel_down_sample(voxel).segment_plane(
         distance_threshold=voxel * 3, ransac_n=3, num_iterations=2000
     )
@@ -917,6 +963,62 @@ def _smooth_vertices(
     return smoothed
 
 
+def _flatten_noise(
+    vertices: np.ndarray, triangles: np.ndarray, passes: int
+) -> np.ndarray:
+    """Even out a noisy surface while keeping its edges.
+
+    Bilateral normal filtering: every face takes the average direction of the
+    faces around it, counting those that point elsewhere (across an edge) for
+    next to nothing, and the vertices then move to fit the new directions.
+    """
+    if passes <= 0 or len(triangles) == 0:
+        return vertices
+    from scipy import sparse
+
+    vertices = np.array(vertices, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.int64)
+    count = len(triangles)
+    touches = sparse.csr_matrix(
+        (np.ones(3 * count), (triangles.ravel(), np.repeat(np.arange(count), 3))),
+        shape=(len(vertices), count),
+    )
+    pairs = (touches.T @ touches).tocsr()  # faces that share a vertex
+    row = np.repeat(np.arange(count), np.diff(pairs.indptr))
+    column = pairs.indices
+
+    corners = vertices[triangles]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    length = np.linalg.norm(normals, axis=1)
+    normals /= np.maximum(length, 1e-20)[:, None]
+    centres = corners.mean(axis=1)
+    apart = ((centres[row] - centres[column]) ** 2).sum(axis=1)
+    reach = max(float(np.sqrt(apart[row != column]).mean()), 1e-20)
+    near = length[column] * np.exp(-apart / (2 * reach**2))
+    for _ in range(passes):
+        turn = ((normals[row] - normals[column]) ** 2).sum(axis=1)
+        pairs.data = near * np.exp(-turn / (2 * FLATTEN_ANGLE**2))
+        normals = pairs @ normals
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
+
+    faces_at = np.maximum(np.asarray(touches.sum(axis=1)), 1.0)
+    for _ in range(FLATTEN_VERTEX_PASSES):
+        corners = vertices[triangles]
+        # How far each corner is from its face's plane, turned the new way.
+        off = np.einsum(
+            "fcx,fx->fc", corners.mean(axis=1, keepdims=True) - corners, normals
+        )
+        moves = (off[:, :, None] * normals[:, None, :]).reshape(-1, 3)
+        total = np.column_stack(
+            [
+                np.bincount(triangles.ravel(), moves[:, axis], len(vertices))
+                for axis in range(3)
+            ]
+        )
+        vertices += total / faces_at
+    return vertices
+
+
 def _unfold_flat_areas(
     vertices: np.ndarray, triangles: np.ndarray, iterations: int = 40
 ) -> np.ndarray:
@@ -996,6 +1098,27 @@ def _outlined(points: np.ndarray, photo_views) -> np.ndarray:
         shown += inside
         covered[inside] += view["mask"][y[inside], x[inside]] >= 0.5
     return covered / np.maximum(shown, 1)
+
+
+def _well_outlined(points: np.ndarray, photo_views) -> np.ndarray:
+    """Which points lie well inside the item's outline in about every photo.
+
+    An outline a pixel too wide takes in some of the floor beside the item.
+    Falls back to all of the item's points when that leaves few.
+    """
+    from scipy import ndimage
+
+    inner = [
+        {
+            **view,
+            "mask": ndimage.grey_erosion(view["mask"], size=2 * OUTLINE_INNER + 1),
+        }
+        if "mask" in view
+        else view
+        for view in photo_views
+    ]
+    own = _outlined(points, inner) >= OUTLINED_WELL
+    return own if own.sum() >= 500 else _outlined(points, photo_views) >= OUTLINED
 
 
 def _misplaced_photos(points: np.ndarray, photo_views) -> list[int]:
@@ -1093,6 +1216,75 @@ def _item_cluster(pcd, voxel: float, photo_views=None):
     return pcd
 
 
+def _support_beside_item(
+    pcd, voxel, photo_views, least=SUPPORT_SHARE, cameras=None
+) -> tuple[np.ndarray, float, float | None] | None:
+    """_find_support for an outlined item: (plane, cut, rise).
+
+    `rise` is None, or for an item that lies flat how far the surface it lies
+    on is above the plane, which is then below all of the item.
+
+    The surface under an item that lies flat is looked for again in what lies
+    outside the outlines, and cut below the item; one that is the item itself
+    is turned down. Without outlines this is _find_support as
+    it is.
+    """
+    found = _find_support(pcd, voxel, least, cameras)
+    if found is None:
+        return None
+    if not any("mask" in view for view in photo_views or []):
+        return *found, None
+    points = np.asarray(pcd.points)
+    if len(points) > SUPPORT_SAMPLE:
+        rng = np.random.default_rng(0)
+        chosen = np.sort(rng.choice(len(points), SUPPORT_SAMPLE, replace=False))
+    else:
+        chosen = np.arange(len(points))
+    points = points[chosen]
+    of_item = _outlined(points, photo_views) >= OUTLINED
+    if of_item.sum() < 100:
+        return *found, None
+
+    def heights(support) -> np.ndarray:
+        return points[of_item] @ support[0][:3] + support[0][3]
+
+    def lies_flat(support) -> bool:
+        normal = support[0][:3]
+        across = points[of_item] - np.outer(points[of_item] @ normal, normal)
+        spread = np.linalg.eigh(np.cov(across.T))[1][:, 1:]
+        low, high = np.percentile(across @ spread, [2, 98], axis=0)
+        width = float(np.linalg.norm(high - low))
+        return float(np.percentile(heights(support), 95)) <= FLAT_ITEM * width
+
+    def under(support):
+        """The same surface, moved down to just below the item."""
+        lowest = float(np.percentile(heights(support), FLAT_ITEM_LOWEST))
+        rise = max(0.0, FLAT_ITEM_BELOW * voxel - lowest)
+        plane = support[0].copy()
+        plane[3] += rise
+        return plane, 0.0, rise
+
+    if not lies_flat(found):
+        return *found, None
+    # Lying flat, the item also pulls the surface found towards itself: look
+    # again at only what lies beside it.
+    log.info("The item lies flat on the surface found; looking beside it")
+    beside = np.flatnonzero(~of_item)
+    if len(beside) >= 1000:
+        again = _find_support(
+            pcd.select_by_index(chosen[beside]), voxel, least, cameras
+        )
+        if again is not None:
+            if not lies_flat(again):
+                return *again, None  # what was found was the item's own face
+            if np.median(heights(again)) >= -FLAT_ITEM_SUNK * again[1]:
+                return under(again)
+    if np.mean(heights(found) <= found[1]) <= SUPPORT_TAKES_ITEM:
+        return under(found)
+    log.info("No surface under the item; going by its outlines alone")
+    return None
+
+
 # For the player, as ScanErrors.
 NOTHING_ABOVE_SUPPORT = (
     "The item could not be told apart from the surface it is on. Take the "
@@ -1108,7 +1300,8 @@ def _locate_item(pcd, photo_views=None):
     """Find the item in a scan.
 
     Returns (points without the item's table or floor, the item's points
-    thinned out, support plane or None, height the support was cut at, voxel).
+    thinned out, support plane or None, height the support was cut at, rise
+    of a flat item (see _support_beside_item), voxel).
     """
     points = np.asarray(pcd.points)
     # Pick sizes relative to the cloud, because MASt3R's scale varies per scan.
@@ -1117,8 +1310,8 @@ def _locate_item(pcd, photo_views=None):
         raise RuntimeError("The reconstructed point cloud has no extent")
 
     support = None  # plane of the table, if we cut one away
-    level = 0.0
-    found = _find_support(pcd, voxel)
+    level, rise = 0.0, None
+    found = _support_beside_item(pcd, voxel, photo_views)
     if found is None and photo_views:
         # No table or floor dominates the scan: the item is in a room, on a
         # shelf, on a hanger. Go by the part of the scan the photos look at.
@@ -1135,9 +1328,11 @@ def _locate_item(pcd, photo_views=None):
             cameras = np.array(
                 [np.linalg.inv(view["world_to_camera"])[:3, 3] for view in photo_views]
             )
-            found = _find_support(pcd, voxel, SUPPORT_SHARE_LOOKED_AT, cameras)
+            found = _support_beside_item(
+                pcd, voxel, photo_views, SUPPORT_SHARE_LOOKED_AT, cameras
+            )
     if found is not None:
-        support, level = found
+        support, level, rise = found
         height = points @ support[:3] + support[3]
         pcd = pcd.select_by_index(np.where(height > level)[0])
         if len(pcd.points) < 500:
@@ -1150,7 +1345,7 @@ def _locate_item(pcd, photo_views=None):
     # (far floor, background) would otherwise decide how finely it is sampled.
     log.info("Cleaning %d points (voxel %.5f)...", len(pcd.points), voxel)
     item = _item_cluster(pcd.voxel_down_sample(voxel), voxel, photo_views)
-    return pcd, item, support, level, voxel
+    return pcd, item, support, level, rise, voxel
 
 
 @timed("build_mesh")
@@ -1184,7 +1379,7 @@ def build_mesh(
         pcd.normals = o3d.utility.Vector3dVector(towards)
 
     scan = pcd
-    pcd, item, support, level, voxel = _locate_item(scan, photo_views)
+    pcd, item, support, level, rise, voxel = _locate_item(scan, photo_views)
     corners = np.asarray(item.points)
     size = float(np.linalg.norm(np.ptp(corners, axis=0))) if len(corners) else 0.0
     if photo_views and 0 < len(corners) < ITEM_POINTS:
@@ -1208,7 +1403,7 @@ def build_mesh(
                 log.warning("Looking again failed (%s); keeping the first look", exc)
                 again = None
             if again is not None and len(again[1].points) > len(corners):
-                pcd, item, support, level, voxel = again
+                pcd, item, support, level, rise, voxel = again
     if len(item.points) < 500:
         raise ScanError(TOO_LITTLE_OF_ITEM)
     report(61)
@@ -1218,7 +1413,7 @@ def build_mesh(
     pcd = pcd.select_by_index(np.where(((raw >= low) & (raw <= high)).all(axis=1))[0])
     mesh = None
     if photo_views and MESHER == "carve":
-        mesh = _carve_mesh(pcd, corners, support, level, photo_views, device)
+        mesh = _carve_mesh(pcd, corners, support, level, photo_views, device, rise)
     if mesh is None:
         mesh = _poisson_mesh(pcd, corners, support, level, report)
     report(80)
@@ -1227,7 +1422,47 @@ def build_mesh(
     return _finish_mesh(mesh, support, dense, report, photo_views)
 
 
-def _carve_mesh(pcd, corners, support, level, photo_views, device):
+def _flat_profile(local, cell, surface):
+    """Heights of a flat item's underside and of its face, as a function of
+    grid x and y.
+
+    `local` are the item's points in grid coordinates (height last), `surface`
+    the height of what it lies on. The underside is level, but lower where the
+    face dips to it, so that it is never cut open.
+    """
+    from scipy import ndimage
+
+    level = min(surface, float(np.percentile(local[:, 2], UNDERSIDE_LEVEL)))
+    patch = UNDERSIDE_PATCH * cell
+    low = local[:, :2].min(axis=0)
+    at = ((local[:, :2] - low) / patch).astype(int)
+    shape = tuple(at.max(axis=0) + 1)
+    index = np.ravel_multi_index(at.T, shape)
+    count = np.bincount(index, minlength=np.prod(shape)).reshape(shape)
+    height = np.bincount(index, local[:, 2], np.prod(shape)).reshape(shape)
+    height = np.divide(height, count, out=np.zeros(shape), where=count > 0)
+    # Patches without points go by the nearest one that has some.
+    nearest = ndimage.distance_transform_edt(
+        count == 0, return_distances=False, return_indices=True
+    )
+    height = height[tuple(nearest)]
+    # The lowest and highest of the patches around, so slopes between them
+    # stay covered.
+    under = np.minimum(level, height - UNDERSIDE_CELLS * cell)
+    under = ndimage.minimum_filter(under, 3, mode="nearest")
+    face = ndimage.maximum_filter(height, 3, mode="nearest") + FACE_CELLS * cell
+
+    def at_points(x, y):
+        where = [(x - low[0]) / patch - 0.5, (y - low[1]) / patch - 0.5]
+        return tuple(
+            ndimage.map_coordinates(side, where, order=1, mode="nearest")
+            for side in (under, face)
+        )
+
+    return at_points
+
+
+def _carve_mesh(pcd, corners, support, level, photo_views, device, rise=None):
     """Surface of the space no photo saw through (see volume.py).
 
     Returns None when the photos' depths contradict each other so much that
@@ -1253,7 +1488,18 @@ def _carve_mesh(pcd, corners, support, level, photo_views, device):
     low, high = local.min(axis=0) - 3 * cell, local.max(axis=0) + 3 * cell
     if floor is not None:
         low[2] = floor - cell
-    field, origin = carve_field(photo_views, frame, low, high, cell, device, floor)
+    profile = None if rise is None else _flat_profile(local, cell, floor + rise)
+    field, origin = carve_field(
+        photo_views,
+        frame,
+        low,
+        high,
+        cell,
+        device,
+        floor,
+        profile,
+        extent=local if floor is None else None,
+    )
     vertices, triangles = extract_surface(field, origin, cell, frame)
     log.info(
         "Carved a %s grid (cell %.5f) into %d triangles",
@@ -1276,6 +1522,11 @@ def _carve_mesh(pcd, corners, support, level, photo_views, device):
         log.warning("The photos' depths contradict each other; using the points alone")
         return None
     points, colours = np.asarray(pcd.points), np.asarray(pcd.colors)
+    if rise is not None:
+        # With the cut below the item, the surface beside it is still there.
+        # (Thin parts of other items are never well inside an outline.)
+        own = _well_outlined(points, photo_views)
+        points, colours = points[own], colours[own]
     _, nearest = cKDTree(points).query(vertices)
     body = np.arange(len(points))
     if floor is not None:
@@ -1299,8 +1550,11 @@ def _carve_mesh(pcd, corners, support, level, photo_views, device):
         # part.
         height = points[body] @ frame[2]
         low_part = body[height <= np.percentile(height, 25)]
-        underside = vertices @ frame[2] < floor + cell
-        vertex_colours[underside] = colours[low_part].mean(axis=0)
+        bottom = floor
+        if profile is not None:
+            bottom = profile(vertices @ frame[0], vertices @ frame[1])[0]
+        below = vertices @ frame[2] < bottom + cell
+        vertex_colours[below] = colours[low_part].mean(axis=0)
     colours = vertex_colours
     mesh.vertex_colors = o3d.utility.Vector3dVector(colours)
     return mesh
@@ -1371,6 +1625,8 @@ def _poisson_mesh(pcd, corners, support, level, report):
 
 def _finish_mesh(mesh, support, dense, report, photo_views=None):
     """Simplify the detailed surface into the light model the game loads."""
+    import open3d as o3d
+
     openings = len(_rim_loops(np.asarray(mesh.triangles), len(mesh.vertices)))
     log.info("Surface has %d opening(s) before simplification", openings)
 
@@ -1382,6 +1638,15 @@ def _finish_mesh(mesh, support, dense, report, photo_views=None):
             colours=np.asarray(mesh.vertex_colors).copy(),
         )
 
+    if FLATTEN_PASSES > 0:
+        with stage("flatten_noise"):
+            mesh.vertices = o3d.utility.Vector3dVector(
+                _flatten_noise(
+                    np.asarray(mesh.vertices),
+                    np.asarray(mesh.triangles),
+                    FLATTEN_PASSES,
+                )
+            )
     if SMOOTH_ITERATIONS > 0:
         log.info("Smoothing surfaces (%d passes)...", SMOOTH_ITERATIONS)
         mesh = mesh.filter_smooth_taubin(number_of_iterations=SMOOTH_ITERATIONS)

@@ -5,9 +5,14 @@ devenv), so it keeps to operators both provide and falls back where it cannot.
 """
 
 import sys
+from pathlib import Path
 
 import bpy
 import numpy as np
+from bpy_extras import mesh_utils
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from uv_islands import split_overlaps  # noqa: E402
 
 # Gap between islands as a fraction of the texture: about 4 pixels at 1024,
 # enough that neighbouring islands do not bleed into each other when the
@@ -35,12 +40,23 @@ bpy.ops.object.mode_set(mode="OBJECT")
 layer = mesh.uv_layers.active.data
 uv = np.array([loop.uv[:] for loop in layer])
 indices = np.array([loop.vertex_index for loop in mesh.loops])
+overlapping = uv.copy()
+
+# Pieces of an island that lie on top of each other move apart; packing below
+# then gives each its own room.
+pieces = split_overlaps(
+    uv.reshape(-1, 3, 2),
+    indices.reshape(-1, 3),
+    mesh_utils.mesh_linked_uv_islands(mesh),
+)
+if pieces.any():
+    uv[:, 0] += 2.0 * np.repeat(pieces, 3)
+    layer.foreach_set("uv", uv.ravel())
+    print(f"UV pieces split off because they overlapped: {pieces.max()}")
 
 if "detail" in data.files and len(data["detail"]) == len(mesh.polygons):
     # Shrink islands by how little of them any photo shows, about each
     # island's own centre; packing below then hands the room to the rest.
-    from bpy_extras import mesh_utils
-
     detail = data["detail"].astype(float)
     starts = np.array([polygon.loop_start for polygon in mesh.polygons])
     areas = np.array([polygon.area for polygon in mesh.polygons])
@@ -70,9 +86,10 @@ try:
     except TypeError:
         bpy.ops.uv.pack_islands(rotate=True, margin=MARGIN)
 except RuntimeError as error:
-    # The layout from smart_project is already valid (shrinking islands about
-    # their centres cannot make them overlap), only less tightly packed.
+    # The layout from smart_project is usable as it was: less tightly packed,
+    # and with any overlaps left in.
     print(f"UV repack skipped: {error}", file=sys.stderr)
+    mesh.uv_layers.active.data.foreach_set("uv", overlapping.ravel())
 bpy.ops.object.mode_set(mode="OBJECT")
 
 uv = np.array([loop.uv[:] for loop in mesh.uv_layers.active.data])

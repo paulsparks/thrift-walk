@@ -81,6 +81,24 @@ LOW_BAND_SIDE = 160
 # nothing.
 FLOOR_REACH = 2
 FLOOR_REACH_HEIGHT = 0.3
+# With the item outlined in the photos (outline.py), a photo colours only what
+# lies inside its own outline, and less so this close to the outline's edge (as
+# a fraction of the inference image's long side).
+OUTLINE_FEATHER = 0.008
+# A photo is not used for a sample where its colour is this far (0..1, over the
+# three channels) from what the photos seeing it agree on, exposure evened out:
+# there it shows some other part, through a gap or past an edge the model has
+# in a slightly different place, or a reflection. A photo taken in other light
+# differs all over, so it must also differ this many times its own typical
+# amount.
+COLOUR_DISAGREES = 0.3
+COLOUR_UNUSUAL = 3.0
+# A photo that disagrees on more than this share of what it shares with two or
+# more others shows something else altogether (the item after it was turned
+# over, or a photo MASt3R placed wrongly) and colours nothing.
+PHOTO_DISAGREES = 0.5
+# Long side, in pixels, of the photo copies those colours are compared on.
+COMPARE_SIDE = 160
 CHUNK = 1 << 18
 
 
@@ -97,12 +115,18 @@ def open_upload(path) -> Image.Image:
     return Image.open(path, formats=formats)
 
 
-def _upright_photo(path) -> np.ndarray:
-    """Full-resolution RGB pixels with the EXIF rotation applied.
+def _upright_photo(path, side: int | None = None) -> np.ndarray:
+    """RGB pixels with the EXIF rotation applied, at full resolution or, with
+    `side`, shrunk to that many pixels along the long side.
 
     prepare_images already registered pillow-heif if the upload needs it.
     """
     with open_upload(path) as source:
+        if side is not None:
+            source.draft("RGB", (2 * side, 2 * side))  # JPEG: decode it small
+            small = ImageOps.exif_transpose(source).convert("RGB")
+            small.thumbnail((side, side), Image.Resampling.BOX)
+            return np.asarray(small).copy()
         return np.asarray(ImageOps.exif_transpose(source).convert("RGB")).copy()
 
 
@@ -158,6 +182,59 @@ def _seam_feather(depth: np.ndarray) -> np.ndarray:
     distance = ndimage.distance_transform_edt(~edge)
     ramp = np.clip(distance / (SEAM_FEATHER * max(depth.shape)), 0.0, 1.0)
     return (ramp * ramp * (3 - 2 * ramp)).astype(np.float32)
+
+
+def _outline_trust(mask: np.ndarray) -> np.ndarray:
+    """0 outside a photo's outline of the item, rising to 1 just inside it."""
+    from scipy import ndimage
+
+    distance = ndimage.distance_transform_edt(np.asarray(mask) >= 0.5)
+    return np.clip(
+        distance / max(OUTLINE_FEATHER * max(mask.shape), 1.0), 0.0, 1.0
+    ).astype(np.float32)
+
+
+def contradicted(colours, weights):
+    """Which photos' colours the other photos contradict, per sample.
+
+    `colours` (photos x samples x 3) is NaN and `weights` (photos x samples) 0
+    where a photo does not show a sample. Returns a boolean tensor like
+    `weights`. Only samples three or more photos show can be judged: with two,
+    there is no telling which one is right.
+    """
+    import torch
+
+    shown = weights > 0
+    judged = shown.sum(dim=0) >= 3
+    out = torch.zeros_like(shown)
+    if len(colours) < 3 or not judged.any():
+        return out
+    values = colours[:, judged].clone()
+    seen = shown[:, judged]
+    # Even out each photo's exposure and white balance against the others'.
+    middle = values.nanmedian(dim=0).values
+    for photo in range(len(values)):
+        if seen[photo].sum() >= 100:
+            ratio = middle[seen[photo]] / values[photo, seen[photo]].clamp_min(0.02)
+            values[photo] *= ratio.median(dim=0).values.clamp(0.5, 2.0)
+    distance = (values - values.nanmedian(dim=0).values).norm(dim=2)
+    off = seen & (distance > COLOUR_DISAGREES)
+    # Where most photos stray from the middle there is nothing agreed on.
+    agreed = 2 * off.sum(dim=0) < seen.sum(dim=0)
+    share = (off & agreed).sum(dim=1) / (seen & agreed).sum(dim=1).clamp_min(1)
+    for photo in range(len(values)):
+        if seen[photo].any():
+            usual = distance[photo, seen[photo]].median()
+            off[photo] &= distance[photo] > COLOUR_UNUSUAL * usual
+    out[:, judged] = off & agreed
+    for photo in torch.nonzero(share > PHOTO_DISAGREES)[:, 0].tolist():
+        log.info(
+            "Photo %d is not used for colour: the others contradict %.0f%% of it",
+            photo + 1,
+            100 * float(share[photo]),
+        )
+        out[photo] = shown[photo]
+    return out
 
 
 @timed("photo_projection", cuda=True)
@@ -240,9 +317,7 @@ def project_photos(
 
     # ---- Pass 1: how well does each photo see each sample? ----------------
     weights = torch.zeros((len(views), count), device=device)
-    best_weight = torch.zeros(count, device=device)
-    best_opacity = torch.zeros(count, device=device)
-    best_view = torch.zeros(count, dtype=torch.long, device=device)
+    opacities = torch.zeros((len(views), count), device=device)
     prepared = []
     for view_index, view in enumerate(views):
         view = dict(view, size=_upright_size(view["path"]))
@@ -269,6 +344,9 @@ def project_photos(
             rendered = _render_depth(visibility_scene, view)
             feather = tensor(_seam_feather(rendered))[None, None]
             foreground = tensor(np.isfinite(rendered))[None, None]
+        outlined = None
+        if "mask" in view:
+            outlined = tensor(_outline_trust(view["mask"]))[None, None]
         floor_seen = None
         if floor is not None and visibility_scene is not None:
             # A camera looking steeply down a side sees the floor just past
@@ -367,6 +445,8 @@ def project_photos(
                     on_floor |= by_floor & (rise < foot)
                     above = rise > 1.5 * cut
                     trust = torch.where(on_floor & above, torch.zeros_like(z), trust)
+            if outlined is not None:
+                trust = trust * sample(outlined, uv)[:, 0]
             opacity = torch.where(valid & torch.isfinite(opacity), opacity, 0)
             # Prefer front-facing, well-resolved views. Compare projected pixel
             # density across cameras, rather than confidence's arbitrary scale.
@@ -374,12 +454,7 @@ def project_photos(
             weight = cosine.clamp_min(0).square() * pixels_per_area * trust
             weight = torch.where(valid & torch.isfinite(weight), weight, 0)
             weights[view_index, start:stop] = weight
-            better = weight > best_weight[start:stop]
-            best_view[start:stop][better] = view_index
-            best_opacity[start:stop] = torch.where(
-                better, opacity, best_opacity[start:stop]
-            )
-            best_weight[start:stop] = torch.maximum(best_weight[start:stop], weight)
+            opacities[view_index, start:stop] = opacity
             if texel_size is not None and bool(valid.any()):
                 footprints.append((texel_size * pixels_per_area.sqrt())[valid])
         # Photo pixels under one texel, for the samples this photo colours.
@@ -387,6 +462,30 @@ def project_photos(
         if footprints:
             step = int(torch.cat(footprints).median().floor().clamp(1, 8).item())
         prepared.append((view, step, foreground))
+
+    # ---- Do the photos agree on the colours? ------------------------------
+    if len(views) >= 3:
+        shades = torch.full((len(views), count, 3), float("nan"), device=device)
+        for view_index, (view, _step, _foreground) in enumerate(prepared):
+            chosen = torch.nonzero(weights[view_index] > 0)[:, 0]
+            if not len(chosen):
+                continue
+            K, rotation, translation, scale, offset = camera(view)
+            photo = tensor(_upright_photo(view["path"], COMPARE_SIDE)) / 255
+            photo = photo.permute(2, 0, 1)[None]
+            shrink = tensor(photo.shape[:1:-1]) / tensor(view["size"])
+            for start in range(0, len(chosen), CHUNK):
+                index = chosen[start : start + CHUNK]
+                in_camera = points[index] @ rotation.T + translation
+                uv = (in_camera @ K.T)[:, :2] / in_camera[:, 2:].clamp_min(1e-8)
+                photo_uv = to_photo(uv, scale, offset)
+                shades[view_index, index] = sample(
+                    photo, (photo_uv + 0.5) * shrink - 0.5
+                )
+        weights[contradicted(shades, weights)] = 0
+        del shades
+    best_weight, best_view = weights.max(dim=0)
+    best_opacity = opacities.gather(0, best_view[None])[0]
     total = weights.sum(dim=0)
     covered = best_weight > 0
 

@@ -134,6 +134,7 @@ Settings, given as environment variables when starting the worker (for example
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SCAN_TARGET_TRIANGLES` | 6000 | Size of the finished mesh |
+| `SCAN_FLATTENING` | 20 | Passes that flatten lumps but keep edges, 0 = off |
 | `SCAN_SMOOTHING` | 10 | Smoothing before simplification, 0 = off |
 | `SCAN_VERTEX_SMOOTHING` | 2 | Smoothing of the finished mesh, 0 = off |
 | `SCAN_MESHER` | `carve` | `poisson` builds the surface from the points alone |

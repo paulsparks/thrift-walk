@@ -15,4 +15,5 @@
 !worker/smoke_preview.py
 !worker/texture.py
 !worker/unwrap_texture.py
+!worker/uv_islands.py
 !worker/smoke_texture.py
