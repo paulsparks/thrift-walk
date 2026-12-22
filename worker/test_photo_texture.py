@@ -1,5 +1,6 @@
 """Analytic camera fixtures verify texture detail, crop, pose and visibility."""
 
+import io
 import os
 import shutil
 import tempfile
@@ -10,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 import photo_texture
+import pipeline
 import texture
 from photo_texture import (
     _seam_feather,
@@ -455,6 +457,79 @@ class PhotoTextureTests(unittest.TestCase):
         self.assertEqual(document["accessors"][0]["componentType"], 5125)
         stored = np.frombuffer(raw, "<u4", 3, 28 + length)
         np.testing.assert_array_equal(stored, faces[0])
+
+
+class UploadFormatTests(unittest.TestCase):
+    """Runs in the Runpod image's build too, so against its pinned Pillow."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+        try:
+            from pillow_heif import register_heif_opener
+        except ImportError:
+            self.skipTest("pillow-heif is not installed")
+        register_heif_opener()
+
+    def encoded(self, kind, **options):
+        picture = Image.effect_noise((64, 48), 60).convert("RGB")
+        # A quarter turn, except in HEIC: pillow-heif drops it when saving.
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        data = io.BytesIO()
+        picture.save(data, kind, exif=exif, **options)
+        return data.getvalue()
+
+    def prepare(self, name, data):
+        path = self.folder / name
+        path.write_bytes(data)
+        return path, pipeline.prepare_images([path], self.folder / "work")
+
+    def assert_refused(self, name, data):
+        with self.assertLogs("pipeline", level="WARNING"):
+            with self.assertRaisesRegex(ValueError, "^Photo 1 could not be read"):
+                self.prepare(name, data)
+
+    def test_accepted_formats_open_upright(self):
+        second = Image.new("RGB", (64, 48))
+        for name, data, (width, height) in (
+            ("photo.jpg", self.encoded("JPEG"), (48, 64)),
+            ("photo.png", self.encoded("PNG"), (48, 64)),
+            ("photo.heic", self.encoded("HEIF"), (64, 48)),
+            # Several phones store a second picture in the same .jpg.
+            (
+                "phone.jpg",
+                self.encoded("MPO", save_all=True, append_images=[second]),
+                (48, 64),
+            ),
+        ):
+            with self.subTest(name):
+                path, (prepared,) = self.prepare(name, data)
+                with Image.open(prepared) as image:
+                    self.assertEqual(image.format, "JPEG")
+                    self.assertEqual(image.size, (width, height))
+                # The original is opened again for the texture.
+                self.assertEqual(photo_texture._upright_size(path), (width, height))
+                self.assertEqual(
+                    photo_texture._upright_photo(path).shape, (height, width, 3)
+                )
+
+    def test_other_formats_named_jpg_are_refused(self):
+        for kind in ("JPEG2000", "TIFF"):
+            with self.subTest(kind):
+                data = self.encoded(kind)
+                # Pillow itself can read the file; the name is not what stops it.
+                with Image.open(io.BytesIO(data)) as image:
+                    self.assertEqual(image.format, kind)
+                self.assert_refused("01.jpg", data)
+
+    def test_damaged_photos_are_refused(self):
+        for name, kind in (("01.jpg", "JPEG"), ("01.png", "PNG"), ("01.heic", "HEIF")):
+            data = self.encoded(kind)
+            for share in (0.2, 0.5):
+                with self.subTest(kind, share=share):
+                    self.assert_refused(name, data[: int(len(data) * share)])
 
 
 if __name__ == "__main__":

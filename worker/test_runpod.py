@@ -6,6 +6,7 @@ import os
 import sys
 import subprocess
 import tempfile
+import traceback
 import types
 import unittest
 from pathlib import Path
@@ -102,6 +103,70 @@ class Transfers(unittest.TestCase):
             pipeline.run_pipeline.assert_not_called()
 
 
+class Retries(unittest.TestCase):
+    URL = "https://app.example.com/api/scan-transfer/a/01.jpg?token=secret-token"
+
+    def setUp(self):
+        self.now = 0.0
+        clock = types.SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep)
+        for target, name, value in ((worker, "time", clock), (worker.log, "warning", MagicMock())):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def answer(self, status=200, chunks=()):
+        response = MagicMock(status_code=status)
+        response.__enter__.return_value = response
+        response.iter_content.return_value = chunks
+        return response
+
+    def upload(self, *answers, deadline=300):
+        with patch.object(worker.requests, "request", side_effect=answers) as request:
+            try:
+                worker.upload(self.URL, b"model", deadline)
+            finally:
+                self.bodies = [c.kwargs["data"] for c in request.call_args_list]
+
+    def test_temporary_failures_send_the_whole_body_again(self):
+        self.upload(
+            requests.ConnectionError(), requests.ReadTimeout(),
+            self.answer(502), self.answer(429), self.answer(204),
+        )
+        self.assertEqual(self.bodies, [b"model"] * 5)
+
+    def test_refusals_are_not_repeated(self):
+        for refusal in (self.answer(403), self.answer(413), self.answer(302), requests.exceptions.InvalidHeader()):
+            with self.subTest(refusal=refusal), self.assertRaises(RuntimeError):
+                self.upload(refusal, self.answer(204))
+            self.assertEqual(len(self.bodies), 1)
+
+    def test_it_gives_up_in_the_end(self):
+        with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            self.upload(*[self.answer(503)] * 9)
+        self.assertEqual(len(self.bodies), len(worker.RETRY_DELAYS) + 1)
+
+    def test_no_new_try_once_the_job_is_out_of_time(self):
+        with self.assertRaises(RuntimeError):
+            self.upload(*[requests.ConnectionError()] * 9, deadline=10)
+        self.assertEqual(len(self.bodies), 3)
+        self.assertLess(self.now, 10)
+
+    def test_a_download_cut_off_halfway_starts_over(self):
+        def cut_off():
+            yield b"half"
+            raise requests.exceptions.ChunkedEncodingError(self.URL)
+
+        answers = [self.answer(chunks=cut_off()), self.answer(chunks=[b"whole", b" photo"])]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker.requests, "request", side_effect=answers):
+            path = Path(tmp) / "photo.jpg"
+            worker.download(self.URL, path, 300)
+            self.assertEqual(path.read_bytes(), b"whole photo")
+        self.assertNotIn("secret-token", str(worker.log.warning.call_args_list))
+
+
 class DispatchRecovery(unittest.TestCase):
     def test_prisma_schema_option_is_removed_without_losing_libpq_options(self):
         self.assertEqual(
@@ -130,6 +195,7 @@ class DispatchRecovery(unittest.TestCase):
         session.post.return_value.json.return_value = {"id": "remote-1"}
         dispatch.tick(conn, Path("/tmp"), "endpoint", "s" * 32, session)
         self.assertEqual(session.post.call_args.kwargs["json"]["policy"]["executionTimeout"], 300000)
+        self.assertEqual(worker.JOB_SECONDS, 300)
         self.assertEqual(len(session.post.call_args.kwargs["json"]["input"]["photos"]), 20)
 
     def test_three_outstanding_scans_prevent_more_submissions(self):
@@ -165,6 +231,122 @@ class DispatchRecovery(unittest.TestCase):
             folder.mkdir()
             dispatch.cancel_inactive(conn, "https://api.example.com", session, Path(tmp))
             self.assertTrue(folder.exists())
+
+
+class FailureMessages(unittest.TestCase):
+    """A failed cloud scan tells the player why, and nothing internal."""
+
+    GENERIC = "Cloud reconstruction ended with FAILED. Please try a new scan."
+
+    def run_handler(self, run_pipeline, photo=b"photo"):
+        """What Runpod's status route answers when `run_pipeline` raises.
+
+        Follows run_job in runpod 1.10.1 (serverless/modules/rp_job.py).
+        """
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [photo]
+        base = "https://app.example.com/api/scan-transfer/scan"
+        job = {"input": {
+            "photos": [f"{base}/01.jpg"] * 3,
+            "outputs": {n: f"{base}/{n}" for n in ("model.glb", "preview.png", "result.json")},
+        }}
+        modules = {
+            "runpod": MagicMock(),
+            "pipeline": types.SimpleNamespace(run_pipeline=run_pipeline),
+            "preview": MagicMock(),
+        }
+        with patch.dict(sys.modules, modules), patch.object(worker, "transfer", return_value=response):
+            try:
+                error = worker.handler(job)["error"]
+            except Exception as exc:
+                error = json.dumps({
+                    "error_type": str(type(exc)),
+                    "error_message": str(exc),
+                    "error_traceback": traceback.format_exc(),
+                })
+        return {"id": "remote-1", "status": "FAILED", "error": error}
+
+    def stored_message(self, status):
+        """What the dispatcher saves on the scan, which the site shows."""
+        conn, session = MagicMock(), MagicMock()
+        conn.execute.return_value.fetchall.return_value = [
+            ("scan-1", [], "remote-1", 2000000000, 1900000000, 50)
+        ]
+        session.get.return_value.status_code = 200
+        session.get.return_value.json.return_value = status
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(dispatch.time, "time", return_value=1900000000),
+            patch.object(dispatch, "fail") as fail,
+            patch.object(dispatch.log, "warning") as warning,
+        ):
+            dispatch._poll_processing(conn, Path(tmp), "https://api.example.com", session)
+        self.logged = str(warning.call_args_list)
+        fail.assert_called_once()
+        return fail.call_args.args[2]
+
+    def test_an_unreadable_photo_is_named_to_the_player(self):
+        import pipeline  # the real one, before run_handler replaces it
+
+        def run_pipeline(photos, model, report):
+            pipeline.prepare_images(photos, model.parent / "images")
+
+        status = self.run_handler(run_pipeline, photo=b"not a photo")
+        self.assertEqual(
+            self.stored_message(status),
+            "Photo 1 could not be read. Please retake it and try again.",
+        )
+
+    def test_an_internal_error_stays_in_the_logs(self):
+        for failure in (
+            RuntimeError("blender /app/secret.py failed"),
+            ValueError("https://app.example.com/api/scan-transfer/a?token=secret"),
+            OSError("/tmp/scan-secret/model.glb"),
+        ):
+            with self.subTest(failure=failure):
+                status = self.run_handler(MagicMock(side_effect=failure))
+                self.assertEqual(self.stored_message(status), self.GENERIC)
+                self.assertIn("secret", self.logged)
+
+    def test_errors_without_a_reason_give_the_general_message(self):
+        # An older image, Runpod itself, or a damaged answer.
+        for error in (
+            None, "", "job timed out", "null", "3", "[]", '"text"', "{", {"a": 1}, 7,
+            json.dumps({"error_message": "Photo 3 could not be read."}),
+            *(json.dumps({"user_message": value}) for value in (None, "", " ", 7, ["x"], {"a": "x"})),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.stored_message({"status": "FAILED", "error": error}), self.GENERIC
+                )
+        self.assertEqual(self.stored_message({"status": "FAILED"}), self.GENERIC)
+        self.assertEqual(
+            self.stored_message({"status": "TIMED_OUT"}),
+            "Cloud reconstruction ended with TIMED_OUT. Please try a new scan.",
+        )
+
+    def test_a_long_reason_is_cut(self):
+        error = json.dumps({"user_message": "x" * 900})
+        self.assertEqual(
+            self.stored_message({"status": "FAILED", "error": error}), "x" * 500
+        )
+
+    def test_the_pipeline_marks_its_reasons_for_the_player(self):
+        import numpy as np
+
+        import pipeline
+        from diagnostics import ScanError
+
+        same_side = np.stack([np.eye(4)] * 3)
+        empty = [np.zeros((4, 3))]
+        for expected, call in (
+            ("same side", lambda: pipeline.check_camera_spread(same_side)),
+            ("Too few 3D points", lambda: pipeline.fuse_views(empty, [np.zeros(4)], empty, [np.eye(4)])),
+            ("3 to 20 photos", lambda: pipeline.run_pipeline([], Path("model.glb"))),
+        ):
+            with self.subTest(expected), self.assertRaisesRegex(ScanError, expected):
+                call()
 
 
 class Connection(unittest.TestCase):

@@ -8,8 +8,9 @@
 		<!--
 		ThriftWalk's web shell (export preset "Web": html/custom_html_shell).
 		Based on Godot 4.7's stock shell (godot.html in the web export
-		templates): the engine start-up below is the stock code, plus a check
-		that index.js loaded; the loading and error screens are restyled.
+		templates): the engine start-up below is the stock code, plus checks
+		that index.js loaded and that the downloads finish; the loading and
+		error screens are restyled.
 		The picture is the project's boot splash
 		(res://resources/branding/boot_splash.png, drawn by web/make_splash.py),
 		so this page and the engine's boot splash match.
@@ -21,6 +22,45 @@
 		-->
 		<script>
 document.documentElement.className = 'js';
+		</script>
+		<script>
+// Starts the two big downloads at once. The engine asks for them itself, but
+// only after index.js is here and has tried out WebGL; `fetch` then hands it
+// what is already on the way. The browser compiles the engine straight from
+// its own download, not from the copy that index.js makes to count the
+// progress: only then does it keep the compiled code for later visits. If
+// this fails, the engine loads the way it does without this script.
+// See "Loading time" in the README.
+const GODOT_CONFIG = $GODOT_CONFIG;
+(function () {
+	if (typeof WebGL2RenderingContext === 'undefined' || typeof WebAssembly.compileStreaming !== 'function') {
+		return;
+	}
+	const pageFetch = window.fetch;
+	const instantiateStreaming = WebAssembly.instantiateStreaming;
+	const wasm = GODOT_CONFIG.executable + '.wasm';
+	const pack = GODOT_CONFIG.mainPack || GODOT_CONFIG.executable + '.pck';
+	const download = pageFetch(wasm);
+	const copy = download.then((response) => response.clone());
+	const compiled = copy.then(() => WebAssembly.compileStreaming(download));
+	const started = new Map([[wasm, copy], [pack, pageFetch(pack)]]);
+	// Whoever asks for them deals with a failure; until then it is no error.
+	started.forEach((response) => response.catch(() => {}));
+	compiled.catch(() => {});
+
+	window.fetch = function (resource, ...options) {
+		const response = started.get(resource);
+		// Once only: the engine asks again if a download failed.
+		started.delete(resource);
+		return response || pageFetch.call(window, resource, ...options);
+	};
+	WebAssembly.instantiateStreaming = function (source, imports) {
+		return compiled.then(
+			(module) => WebAssembly.instantiate(module, imports).then((instance) => ({ instance, module })),
+			() => instantiateStreaming.call(WebAssembly, source, imports),
+		);
+	};
+}());
 		</script>
 		<style>
 @font-face {
@@ -337,9 +377,40 @@ body {
 			<div id="status-notice" role="alert"></div>
 		</div>
 
+		<script>
+// Skips shader programs that Godot prepares but never draws with. For every
+// 3D material the engine first compiles a "default" program with every
+// feature on (lightmaps and all kinds of lights at once), then the one it
+// needs (ShaderGLES3::_initialize_version in Godot 4.7; the default was meant
+// as a stand-in while the other compiles, which is still a TODO there). In
+// Chrome on Windows each default takes about a second, half a minute in all
+// on a first visit, with the page frozen. So hand the browser an empty program
+// in its place. A program that is drawn with always switches something off:
+// the first line of `unused` looks for one with nothing switched off. If a
+// later Godot writes its shaders differently, nothing matches and this does
+// nothing. See "Loading time" in the README.
+(function () {
+	if (typeof WebGL2RenderingContext === 'undefined') {
+		return;
+	}
+	const gl = WebGL2RenderingContext.prototype;
+	const shaderSource = gl.shaderSource;
+	const defined = (source, name) => new RegExp('^\\s*#define ' + name + '\\s*$', 'm').test(source);
+	const unused = (source) => defined(source, 'BASE_PASS')
+		&& !/^\s*#define (DISABLE_LIGHT\w*|DISABLE_FOG|USE_LIGHTMAP\w*|USE_ADDITIVE_LIGHTING)\s*$/m.test(source);
+	gl.shaderSource = function (shader, source) {
+		const vertex = this.getShaderParameter(shader, this.SHADER_TYPE) === this.VERTEX_SHADER;
+		if (unused(source)) {
+			source = vertex
+				? '#version 300 es\nvoid main() { gl_Position = vec4(0.0); }'
+				: '#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(0.0); }';
+		}
+		shaderSource.call(this, shader, source);
+	};
+}());
+		</script>
 		<script src="$GODOT_URL"></script>
 		<script>
-const GODOT_CONFIG = $GODOT_CONFIG;
 const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
 // index.js defines Engine. If it did not load (a dropped connection), say so
 // on the page instead of leaving the splash up forever.
@@ -497,6 +568,111 @@ const engine = typeof Engine === 'function' ? new Engine(GODOT_CONFIG) : null;
 		}
 	}
 
+	// The engine never notices a download that breaks off half-way (the
+	// preloader in index.js drops the error), so watch the downloads here.
+	// `fileSizes` names the files the engine asks for before it starts.
+	const STALL_SECONDS = 60;
+	const givingUp = new Map();
+	let downloading = 0;
+	let quietSeconds = 0;
+	let stalled = false;
+
+	function displayDownloadNotice(line) {
+		if (!initializing) {
+			return;
+		}
+		setStatusMode('notice');
+		setStatusNotice({
+			title: 'The download stopped',
+			before: [line],
+			retry: true,
+		});
+	}
+
+	function downloadMoved() {
+		quietSeconds = 0;
+		if (stalled) {
+			stalled = false;
+			setStatusMode('progress');
+		}
+	}
+
+	function downloadBroke(err) {
+		console.error(err);
+		displayDownloadNotice('The connection dropped before the mall finished loading. Check your connection and try again.');
+		initializing = false;
+	}
+
+	// For a request that fails outright, the engine asks again a second later,
+	// a few times. It does not say so when it gives up on its own .wasm file.
+	function requestFailed(file, err) {
+		downloading -= 1;
+		givingUp.set(file, setTimeout(() => {
+			if (initializing) {
+				displayFailureNotice(err);
+			}
+		}, 5000));
+	}
+
+	function watchDownload(file, response) {
+		clearTimeout(givingUp.get(file));
+		downloading += 1;
+		return response.then((result) => {
+			downloadMoved();
+			if (!result.ok) {
+				requestFailed(file, new Error('The game files did not download (' + file + ').'));
+				return result;
+			}
+			const body = result.body;
+			const getReader = body.getReader;
+			body.getReader = function (...options) {
+				const reader = getReader.apply(body, options);
+				const read = reader.read;
+				reader.read = () => read.call(reader).then((chunk) => {
+					downloadMoved();
+					if (chunk.done) {
+						downloading -= 1;
+					}
+					return chunk;
+				}, (err) => {
+					downloading -= 1;
+					downloadBroke(err);
+					throw err;
+				});
+				return reader;
+			};
+			return result;
+		}, (err) => {
+			requestFailed(file, err);
+			throw err;
+		});
+	}
+
+	function watchDownloads() {
+		const pageFetch = window.fetch;
+		window.fetch = function (resource, ...options) {
+			const response = pageFetch.call(window, resource, ...options);
+			return resource in GODOT_CONFIG.fileSizes ? watchDownload(resource, response) : response;
+		};
+		// A connection can also go silent without an error. Counting ticks, not
+		// clock time, leaves out sleep and a busy page; a tab in the background
+		// does not count, nor does the start-up after the downloads. The
+		// download is left running: if it moves again, the bar comes back.
+		const timer = setInterval(() => {
+			if (!initializing) {
+				clearInterval(timer);
+			} else if (downloading === 0 || document.hidden) {
+				quietSeconds = 0;
+			} else if (!stalled) {
+				quietSeconds += 1;
+				if (quietSeconds >= STALL_SECONDS) {
+					stalled = true;
+					displayDownloadNotice('Nothing has arrived for a minute. Check your connection and try again.');
+				}
+			}
+		}, 1000);
+	}
+
 	if (engine === null) {
 		displayFailureNotice(new Error('The game files did not download (index.js).'));
 		return;
@@ -539,6 +715,7 @@ const engine = typeof Engine === 'function' ? new Engine(GODOT_CONFIG) : null;
 	} else {
 		setStatusMode('progress');
 		setProgress(0, 0);
+		watchDownloads();
 		engine.startGame({
 			'onProgress': setProgress,
 		}).then(() => {

@@ -994,6 +994,17 @@ export class SchemaType implements SchemaDef {
                     ],
                 },
                 {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("imageAssetId"),
+                            ]),
+                        },
+                    ],
+                },
+                {
                     name: "@@map",
                     args: [
                         {
@@ -1501,6 +1512,17 @@ export class SchemaType implements SchemaDef {
                 },
             },
             attributes: [
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("ownerId"),
+                            ]),
+                        },
+                    ],
+                },
                 {
                     name: "@@map",
                     args: [
@@ -2899,6 +2921,17 @@ export class SchemaType implements SchemaDef {
                 },
             },
             attributes: [
+                {
+                    name: "@@index",
+                    args: [
+                        {
+                            name: "fields",
+                            value: ExpressionUtils.array("String", [
+                                ExpressionUtils.field("ownerId"),
+                            ]),
+                        },
+                    ],
+                },
                 {
                     name: "@@map",
                     args: [

@@ -44,6 +44,7 @@ if (
 LOCK_ID = 684391572
 TTL = 3600
 START_TIMEOUT = 180
+MAX_MESSAGE = 500  # characters of a failure message; same as the local worker
 MAX_ACTIVE = 3  # concurrent Runpod jobs; matches the endpoint's worker limit
 
 
@@ -71,6 +72,21 @@ def receipt_valid(folder):
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def user_message(result):
+    """The reason for the player that runpod_handler put in a failed job's error.
+
+    None for anything else: Runpod's own errors hold tracebacks and paths, and an
+    image built before the handler sent a reason only has those.
+    """
+    try:
+        message = json.loads(result["error"])["user_message"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(message, str):
+        return None
+    return message.strip()[:MAX_MESSAGE] or None
 
 
 def finish(conn, root, job_id, photos):
@@ -173,10 +189,17 @@ def _poll_processing(conn, root, base, session):
             continue
         status = result.get("status")
         if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            log.warning(
+                "Remote job for scan %s ended with %s: %.4000r",
+                job_id,
+                status,
+                result.get("error"),
+            )
             fail(
                 conn,
                 job_id,
-                f"Cloud reconstruction ended with {status}. Please try a new scan.",
+                user_message(result)
+                or f"Cloud reconstruction ended with {status}. Please try a new scan.",
             )
         elif status == "COMPLETED":
             # Uploads may have finished between the first receipt check and poll.

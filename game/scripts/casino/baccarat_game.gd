@@ -329,7 +329,7 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	_pending -= 1
 	coming[spot] = (coming[spot] as int) - amount
 	if not (taken.ok as bool):
-		if Api.is_outage(taken.status as int):
+		if Tokens.unconfirmed(taken):
 			# If the backend took the tokens after all and will not give them
 			# back, the bet is on the round: it is put on the table, so the
 			# round settles it as it does every other bet.

@@ -10,3 +10,4 @@ shader_parameter/tint = Color(0.14353, 0.70176, 0.63059, 1)
 shader_parameter/ripples = ExtResource("2")
 shader_parameter/ripple_size = 1.5
 shader_parameter/glow = 0.35
+shader_parameter/landings = Vector2(1.56, 0.5)

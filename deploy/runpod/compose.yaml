@@ -12,6 +12,17 @@ services:
         bind:
           create_host_path: false
 
+  # Deleting an account from here also removes its scans (deploy/README.md).
+  cleanup:
+    environment:
+      SCAN_STORAGE_DIR: /data/scans
+    volumes:
+      - type: bind
+        source: ${SCANS_DIR:-./storage/scans}
+        target: /data/scans
+        bind:
+          create_host_path: false
+
   scan-dispatcher:
     logging:
       driver: local

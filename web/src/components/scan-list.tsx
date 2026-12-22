@@ -15,11 +15,27 @@ import {
     scanModelUrl,
 } from "@/lib/scan-config";
 
+const POLL_MS = 3000;
+const POLL_AFTER_ERROR_MS = 30_000;
+
+class ScansError extends Error {
+    constructor(
+        public status: number,
+        message: string,
+    ) {
+        super(message);
+    }
+}
+
+function isSignedOut(error: Error | null) {
+    return error instanceof ScansError && error.status === 401;
+}
+
 export async function fetchScans(): Promise<ScanSummary[]> {
     const res = await fetch("/api/scan", { cache: "no-store" });
     if (res.status === 401)
-        throw new Error("Your session ended. Sign in again.");
-    if (!res.ok) throw new Error("Could not load your scans.");
+        throw new ScansError(401, "Your session ended. Sign in again.");
+    if (!res.ok) throw new ScansError(res.status, "Could not load your scans.");
     const data = (await res.json()) as { scans: ScanSummary[] };
     return data.scans;
 }
@@ -96,11 +112,17 @@ export function ScanList() {
     } = useQuery({
         queryKey: SCANS_QUERY_KEY,
         queryFn: fetchScans,
-        // Poll only while something is still waiting or being processed.
-        refetchInterval: (query) =>
-            query.state.data?.some((scan) => isScanActive(scan.status))
-                ? 3000
-                : false,
+        // Poll only while something is still waiting or being processed, more
+        // slowly after an error and not at all once the session has ended.
+        refetchInterval: ({ state }) => {
+            if (
+                isSignedOut(state.error) ||
+                !state.data?.some((scan) => isScanActive(scan.status))
+            )
+                return false;
+            return state.error ? POLL_AFTER_ERROR_MS : POLL_MS;
+        },
+        retry: (failures, e) => !isSignedOut(e) && failures < 3,
     });
     const [confirming, setConfirming] = useState("");
     const [announcement, setAnnouncement] = useState("");
@@ -118,6 +140,11 @@ export function ScanList() {
         onSettled: refreshList,
     });
     const working = remove.isPending || cancel.isPending;
+    // Both share one error message, so a new action clears the old one.
+    const clearErrors = () => {
+        remove.reset();
+        cancel.reset();
+    };
 
     // Say when a scan finishes, so a screen reader hears it without
     // re-reading the whole list on every poll.
@@ -325,9 +352,10 @@ export function ScanList() {
                                                 type="button"
                                                 className="btn btn-ghost-outline btn-sm border-base-content max-sm:h-11"
                                                 disabled={working}
-                                                onClick={() =>
-                                                    cancel.mutate(scan.id)
-                                                }
+                                                onClick={() => {
+                                                    clearErrors();
+                                                    cancel.mutate(scan.id);
+                                                }}
                                                 aria-label={`Cancel ${scan.name}`}
                                             >
                                                 {cancel.isPending &&
@@ -342,7 +370,7 @@ export function ScanList() {
                                                 className="btn btn-ghost-outline btn-sm border-base-content max-sm:h-11"
                                                 disabled={working}
                                                 onClick={() => {
-                                                    remove.reset();
+                                                    clearErrors();
                                                     setConfirming(scan.id);
                                                 }}
                                                 aria-label={`Delete ${scan.name}`}
@@ -363,9 +391,10 @@ export function ScanList() {
                                             type="button"
                                             className="btn btn-error btn-sm max-sm:h-11"
                                             disabled={working}
-                                            onClick={() =>
-                                                remove.mutate(scan.id)
-                                            }
+                                            onClick={() => {
+                                                clearErrors();
+                                                remove.mutate(scan.id);
+                                            }}
                                         >
                                             {remove.isPending && (
                                                 <span className="loading loading-spinner loading-xs" />

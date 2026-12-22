@@ -38,7 +38,7 @@ else
     game_secret=$(openssl rand -hex 48)
     cat > .env.production <<ENV
 THRIFT_SOURCE_DIR='$source_dir'
-PUBLIC_ORIGIN=https://$1
+PUBLIC_ORIGIN=https://${1,,}
 ACME_EMAIL=$2
 POSTGRES_PASSWORD=$database_password
 BETTER_AUTH_SECRET=$auth_secret
@@ -62,7 +62,7 @@ EMAIL_FROM='ThriftWalk <thriftwalkcap@gmail.com>'
 EMAIL_DAILY_LIMIT=
 
 # Contact details shown on the website (footer, Contact page, Terms, Privacy).
-# Leave one empty to hide it.
+# Leave SITE_DISCORD_URL empty to hide that link. SITE_CONTACT_EMAIL is required.
 SITE_DISCORD_URL=https://discord.gg/YkCgY5xQFj
 SITE_CONTACT_EMAIL=thriftwalkcap@gmail.com
 ENV

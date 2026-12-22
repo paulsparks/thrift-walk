@@ -24,7 +24,7 @@ const SCRIPT := """
         padding: 24px 28px; box-shadow: 0 0 16px rgba(0, 0, 0, .2);
         display: flex; flex-direction: column; gap: 12px; }
     #thrift-login h1 { font-size: 28px; font-weight: 400; margin: 0; }
-    #thrift-login p { margin: 0; color: #96502f; min-height: 0; }
+    #thrift-login p { margin: 0; color: #96502f; flex: none; }
     #thrift-login p:empty { display: none; }
     #thrift-login label { display: flex; flex-direction: column; gap: 6px; }
     #thrift-login input { font: inherit; color: inherit; background: #fffdf8; border: 2px solid transparent;

@@ -377,15 +377,15 @@ func refusal(message: String) -> Dictionary:
 func debit_refusal(result: Dictionary) -> Dictionary:
 	if str(result.code) == "INSUFFICIENT_TOKENS":
 		return refusal("You do not have enough tokens for that bet.")
-	if Api.is_outage(result.status as int):
+	if Tokens.unconfirmed(result):
 		return refusal(UNCONFIRMED)
 	if (result.status as int) == 401:
 		return refusal("Your session has ended. Sign in again to play.")
 	return refusal("That bet could not be taken. Try again.")
 
 
-## Server only. A bet whose tokens may or may not have been taken (the backend
-## never answered) is called off once that is safe: if they were taken, they
+## Server only. A bet whose tokens may or may not have been taken
+## (Tokens.unconfirmed) is called off once that is safe: if they were taken, they
 ## go back.
 ##
 ## `round_id` is the round the bet was to be on. Settling a round settles
@@ -541,7 +541,7 @@ func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary
 	if not (taken.ok as bool):
 		_spinning_users.erase(user_id)
 		_spinning_machines.erase(machine)
-		if Api.is_outage(taken.status as int):
+		if Tokens.unconfirmed(taken):
 			# The spin is its own round: if the backend keeps the bet, the
 			# round is refunded, as the player is told.
 			var kept_after_all := func(kept: bool) -> void:
@@ -644,7 +644,7 @@ func place_bet(id: int, user_id: String, spot: int, amount: int) -> Dictionary:
 	_pending -= 1
 	coming[spot] = (coming[spot] as int) - amount
 	if not (taken.ok as bool):
-		if Api.is_outage(taken.status as int):
+		if Tokens.unconfirmed(taken):
 			# If the backend took the tokens after all and will not give them
 			# back, the bet is on the round: it is put on the table, so the
 			# round settles it as it does every other bet.

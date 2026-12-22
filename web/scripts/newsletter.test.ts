@@ -305,24 +305,22 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
             }
             assert.deepEqual(await rows(), [left]);
 
-            // A member's own address that unsubscribed: they can sign it up
-            // again, back on with the same link.
-            await join("bob@example.test");
+            // A member's own address that unsubscribed: signing it up again
+            // doesn't undo that (it takes the emailed link, tested below),
+            // and the answer is the one their own address always gets.
+            const ownAnswer = {
+                ok: true,
+                message: newsletter.OWN_ADDRESS_NO_EMAIL_MESSAGE,
+            };
+            const joined = await join("bob@example.test");
+            assert.deepEqual(await joined.json(), ownAnswer);
             const own = (await rows()).find(
                 (r) => r.email === "bob@example.test",
             );
             assert.equal(await newsletter.unsubscribe(own.token), true);
             const back = await join(" Bob@Example.test ");
-            assert.deepEqual(await back.json(), answer);
-            const after = (await rows()).find(
-                (r) => r.email === "bob@example.test",
-            );
-            assert.equal(after.unsubscribedAt, null);
-            assert.equal(after.token, own.token);
-            assert.equal(after.userId, bob.id);
-            assert.deepEqual(after.createdAt, own.createdAt);
+            assert.deepEqual(await back.json(), ownAnswer);
             // Someone else signing it up cannot undo Bob's opt-out either.
-            assert.equal(await newsletter.unsubscribe(own.token), true);
             await join("bob@example.test", { cookie: others[0].cookie });
             assert.notEqual(
                 (await rows()).find((r) => r.email === "bob@example.test")
@@ -354,13 +352,10 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         await pool.query("DELETE FROM newsletter_subscriber");
         await newsletter.subscribe("dee@example.test", bob.id, freshIp());
         await newsletter.subscribe("keep@example.test", bob.id, freshIp());
-        // Only Dee can put her own address back on after it unsubscribed.
-        const deeSignsUp = () =>
-            newsletter.subscribe(
-                "dee@example.test",
-                others[0].id,
-                freshIp(),
-                "dee@example.test",
+        const deeIsBack = () =>
+            pool.query(
+                `UPDATE newsletter_subscriber SET "unsubscribedAt" = NULL
+                 WHERE email = 'dee@example.test'`,
             );
         const { token } = (await rows()).find(
             (r) => r.email === "dee@example.test",
@@ -459,7 +454,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
 
         // One-click unsubscribe from a mail client (RFC 8058): the token in
         // the URL, the body form-encoded or multipart.
-        await deeSignsUp();
+        await deeIsBack();
         const oneClick = await unsubscribeRoute.POST(
             new Request(link, {
                 method: "POST",
@@ -473,7 +468,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         assert.equal(await oneClick.text(), "Unsubscribed.");
         assert.deepEqual(await active(), ["keep@example.test"]);
 
-        await deeSignsUp();
+        await deeIsBack();
         const form = new FormData();
         form.set("List-Unsubscribe", "One-Click");
         const multipart = await unsubscribeRoute.POST(
@@ -483,7 +478,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         assert.deepEqual(await active(), ["keep@example.test"]);
 
         // An oversized body is refused before anything is looked up.
-        await deeSignsUp();
+        await deeIsBack();
         const huge = await unsubscribeRoute.POST(
             new Request(link, {
                 method: "POST",
@@ -498,6 +493,187 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
             "dee@example.test",
             "keep@example.test",
         ]);
+        await resetLimits();
+    });
+
+    await t.test("rejoining takes a link sent to the address", async (t) => {
+        await resetLimits();
+        await pool.query("DELETE FROM newsletter_subscriber");
+        const outbox = await mkdtemp(path.join(tmpdir(), "tw-outbox-"));
+        t.after(async () => {
+            delete process.env.EMAIL_OUTBOX_DIR;
+            delete process.env.EMAIL_DAILY_LIMIT;
+            await rm(outbox, { recursive: true, force: true });
+        });
+        process.env.EMAIL_OUTBOX_DIR = outbox;
+        const address = "bob@example.test";
+        const row = async () => (await rows()).find((r) => r.email === address);
+        const allowMore = () =>
+            pool.query(
+                "DELETE FROM market_rate WHERE key NOT LIKE 'newsletter:rejoin:%'",
+            );
+        const rejoinMails = async () => {
+            await newsletter.welcomeEmailsSettled();
+            const found = [];
+            // File names start with the time, so this is oldest first.
+            for (const name of (await readdir(outbox)).sort()) {
+                const mail = parseEml(
+                    await readFile(path.join(outbox, name), "utf8"),
+                );
+                if (mail.text.includes("?rejoin=")) found.push(mail);
+            }
+            return found;
+        };
+        const linkIn = (mail: ParsedEmail) => {
+            const link = mail.text.match(/^\S+\?rejoin=\S+$/m)?.[0];
+            assert.ok(link, mail.text);
+            return link;
+        };
+        const confirm = (token: string, ip = freshIp()) =>
+            unsubscribeRoute.POST(
+                new Request(`${origin}/api/newsletter/unsubscribe`, {
+                    method: "POST",
+                    headers: {
+                        "content-type": "application/x-www-form-urlencoded",
+                        "x-forwarded-for": ip,
+                    },
+                    body: new URLSearchParams({ rejoin: token }).toString(),
+                }),
+            );
+        const tokenIn = (link: string) =>
+            new URL(link).searchParams.get("rejoin") as string;
+
+        // Joining for the first time, and again while on the list: on the
+        // list at once, no link, and the same answer both times.
+        const fresh = await (await join(address)).json();
+        assert.deepEqual(fresh, {
+            ok: true,
+            message: newsletter.OWN_ADDRESS_MESSAGE,
+        });
+        const start = await row();
+        assert.equal(start.unsubscribedAt, null);
+        assert.deepEqual(await (await join(address)).json(), fresh);
+        assert.equal((await rejoinMails()).length, 0);
+
+        // After unsubscribing: the same answer, still off the list, and one
+        // email with a link.
+        await newsletter.unsubscribe(start.token);
+        const left = await row();
+        assert.deepEqual(await (await join(address)).json(), fresh);
+        assert.deepEqual(await row(), left);
+        const [mail, ...extra] = await rejoinMails();
+        assert.deepEqual(extra, []);
+        assert.equal(mail.headers.to, address);
+        assert.equal(mail.headers["list-unsubscribe"], undefined);
+        const link = linkIn(mail);
+        assert.ok(link.startsWith(`${newsletter.siteOrigin()}/api/`));
+        assert.ok(mail.html.includes(`href="${link}"`));
+        // Someone else typing the address causes no email.
+        await join(address, { cookie: others[0].cookie });
+        assert.equal((await rejoinMails()).length, 1);
+
+        // Opening the link changes nothing.
+        const token = tokenIn(link);
+        const opened = await unsubscribeRoute.GET(new Request(link));
+        assert.equal(opened.status, 200);
+        const html = await opened.text();
+        assert.ok(html.includes(`name="rejoin" value="${token}"`));
+        assert.match(
+            opened.headers.get("content-security-policy") || "",
+            /frame-ancestors 'none'/,
+        );
+        assert.equal(opened.headers.get("referrer-policy"), "no-referrer");
+        assert.deepEqual(await row(), left);
+        const odd = await unsubscribeRoute.GET(
+            new Request(`${origin}/api/newsletter/unsubscribe?rejoin=%3Cb%3E`),
+        );
+        assert.equal(odd.status, 400);
+        assert.ok(!(await odd.text()).includes("<b>"));
+
+        // Changed tokens, and a mail client's one-click POST, do nothing.
+        const [id, expires, signature] = token.split(".");
+        for (const bad of [
+            `${id}.${Number(expires) + 1}.${signature}`,
+            `${id}.${expires}.${"0".repeat(64)}`,
+            `${randomUUID()}.${expires}.${signature}`,
+        ])
+            assert.equal((await confirm(bad)).status, 404);
+        for (const bad of ["", "<b>", start.token])
+            assert.equal((await confirm(bad)).status, 400);
+        const oneClick = await unsubscribeRoute.POST(
+            new Request(link, {
+                method: "POST",
+                headers: {
+                    "content-type": "application/x-www-form-urlencoded",
+                },
+                body: "List-Unsubscribe=One-Click",
+            }),
+        );
+        assert.equal(oneClick.status, 400);
+        assert.deepEqual(await row(), left);
+
+        // An expired link. Its signature is right: only the clock moved.
+        const realNow = Date.now;
+        Date.now = () =>
+            realNow() + (newsletter.REJOIN_LINK_SECONDS + 1) * 1000;
+        try {
+            assert.equal(await newsletter.confirmRejoin(token), false);
+        } finally {
+            Date.now = realNow;
+        }
+        assert.deepEqual(await row(), left);
+
+        // The button puts the address back, as it was, once.
+        const done = await confirm(token);
+        assert.equal(done.status, 200);
+        assert.match(await done.text(), /You’re back on the list/);
+        assert.deepEqual(await row(), start);
+        assert.equal((await confirm(token)).status, 404);
+
+        // Unsubscribed again: the old link stays dead, a new one works.
+        await newsletter.unsubscribe(start.token);
+        assert.equal((await confirm(token)).status, 404);
+        assert.ok((await row()).unsubscribedAt);
+        await allowMore();
+        await join(address);
+        const second = linkIn((await rejoinMails())[1]);
+        assert.equal((await confirm(tokenIn(second))).status, 200);
+        assert.equal((await row()).unsubscribedAt, null);
+        await newsletter.unsubscribe(start.token);
+
+        // A failed email, or a used-up day, doesn't count against the
+        // address; after that it gets one more this week, and no fourth.
+        const blocked = path.join(outbox, "not-a-folder");
+        await writeFile(blocked, "");
+        process.env.EMAIL_OUTBOX_DIR = blocked;
+        await allowMore();
+        await join(address);
+        await newsletter.welcomeEmailsSettled();
+        await rm(blocked);
+        process.env.EMAIL_OUTBOX_DIR = outbox;
+        process.env.EMAIL_DAILY_LIMIT = "2";
+        await allowMore();
+        await pool.query(
+            `INSERT INTO market_rate (key, count, "expiresAt")
+             VALUES ('email:day:list', 1, now() + interval '1 day')`,
+        );
+        await join(address);
+        assert.equal((await rejoinMails()).length, 2);
+        delete process.env.EMAIL_DAILY_LIMIT;
+        for (let i = 0; i < 3; i++) {
+            await allowMore();
+            assert.deepEqual(await (await join(address)).json(), fresh);
+        }
+        assert.equal(
+            (await rejoinMails()).length,
+            newsletter.REJOIN_EMAILS_PER_WEEK,
+        );
+
+        // Confirming shares the unsubscribe limit per IP address.
+        await resetLimits();
+        for (let i = 0; i < newsletter.UNSUBSCRIBE_LIMIT_PER_IP; i++)
+            assert.equal((await confirm(token, "192.0.2.98")).status, 404);
+        assert.equal((await confirm(token, "192.0.2.98")).status, 429);
         await resetLimits();
     });
 

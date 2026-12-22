@@ -31,6 +31,7 @@ import psycopg
 import redis
 
 import scan_jobs
+from diagnostics import ScanError
 from pipeline import run_pipeline
 from preview import generate_preview
 from scan_jobs import JOB_ID, complete, remove_job_folders
@@ -39,6 +40,10 @@ from scan_jobs import JOB_ID, complete, remove_job_folders
 QUEUE = "scan:jobs"
 POP_TIMEOUT_SECONDS = 5
 EXECUTION_TIMEOUT_SECONDS = 300
+# Shown for any failure that is not a ScanError; the log has the details.
+GENERAL_FAILURE = (
+    "Something went wrong while building the model. Please try a new scan."
+)
 
 # Failed scans are removed after this many days (0 keeps them until the user
 # deletes them). Finished models are never expired automatically.
@@ -200,7 +205,11 @@ def reconstruct(photos, model, channel):
         run_pipeline(photos, model, report=lambda p: channel.send(("progress", p)))
         generate_preview(model)
         channel.send(("done", None))
+    except ScanError as exc:
+        channel.send(("scan_error", str(exc)))
     except Exception as exc:
+        # The traceback does not reach the parent process, so log it here.
+        log.exception("Reconstruction failed")
         channel.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
         channel.close()
@@ -221,7 +230,10 @@ def run_supervised(conn, job_id, photos, model):
             if not row or row[0] != "Processing":
                 raise ScanCancelled()
             if time.monotonic() - started > EXECUTION_TIMEOUT_SECONDS:
-                raise TimeoutError("Scan exceeded the 5-minute processing limit")
+                raise ScanError(
+                    "The scan took longer than 5 minutes and was stopped. "
+                    "Please try a new scan with fewer photos."
+                )
             if receiver.poll(1):
                 try:
                     kind, value = receiver.recv()
@@ -229,6 +241,8 @@ def run_supervised(conn, job_id, photos, model):
                     raise RuntimeError("Scan process exited without a result") from None
                 if kind == "done":
                     return
+                if kind == "scan_error":
+                    raise ScanError(value)
                 if kind == "error":
                     raise RuntimeError(value)
                 set_progress(conn, job_id, value)
@@ -287,7 +301,7 @@ def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
         raise  # database went away: let the outer loop reconnect and recover
     except Exception as exc:  # noqa: BLE001 - any failure should fail the job, not the worker
         log.exception("Scan %s failed", job_id)
-        fail(conn, job_id, f"{type(exc).__name__}: {exc}")
+        fail(conn, job_id, str(exc) if isinstance(exc, ScanError) else GENERAL_FAILURE)
         discard_photos(conn, storage_root, job_id, image_paths)
 
 

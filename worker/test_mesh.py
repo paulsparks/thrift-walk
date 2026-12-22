@@ -1,6 +1,7 @@
 """CPU-only checks that meshing closes its surface and keeps hollows hollow."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -401,6 +402,67 @@ class BuildMeshTests(unittest.TestCase):
             points, np.full_like(points, 0.5), viewpoints=dome * 5
         )
         self.assertEqual(_openings(triangles, len(vertices)), 0)
+
+
+class SecondLookTests(unittest.TestCase):
+    """A small item is looked for twice; the second look is optional."""
+
+    def setUp(self):
+        import open3d as o3d
+
+        points = np.random.default_rng(4).uniform(0, 1, (1000, 3))
+        self.item = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
+        self.support = np.array([0.0, 0.0, 1.0, 0.0])
+        self.first = (self.item, self.item, self.support, 0.25, 0.01)
+
+    def build(self, *looks):
+        """Run build_mesh with these outcomes of _locate_item. Returns what it
+        meshed, and the floor it reported."""
+        points, dense = np.asarray(self.item.points), {}
+        with (
+            mock.patch.object(pipeline, "MESHER", "poisson"),
+            mock.patch.object(pipeline, "_locate_item", side_effect=looks) as locate,
+            mock.patch.object(pipeline, "_poisson_mesh") as mesher,
+            mock.patch.object(pipeline, "_finish_mesh"),
+        ):
+            pipeline.build_mesh(
+                points, np.full_like(points, 0.5), dense=dense, photo_views=[{}]
+            )
+        self.assertEqual(locate.call_count, 2)
+        return mesher.call_args.args, dense["floor"]
+
+    def test_a_failed_second_look_keeps_the_first(self):
+        failure = RuntimeError("Nothing was left after removing the support surface")
+        with self.assertLogs(pipeline.log, "WARNING") as logs:
+            (pcd, corners, support, level, _), floor = self.build(self.first, failure)
+        self.assertIn("Nothing was left", logs.output[0])
+        np.testing.assert_array_equal(corners, np.asarray(self.item.points))
+        self.assertEqual(len(pcd.points), len(self.item.points))
+        self.assertIs(support, self.support)
+        self.assertEqual(level, 0.25)
+        self.assertIs(floor[0], self.support)
+
+    def test_a_better_second_look_is_used(self):
+        import open3d as o3d
+
+        points = np.random.default_rng(5).uniform(0, 1, (1500, 3))
+        closer = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
+        (_, corners, support, level, _), _ = self.build(
+            self.first, (closer, closer, self.support * 2, 0.5, 0.005)
+        )
+        self.assertEqual(len(corners), 1500)
+        np.testing.assert_array_equal(support, self.support * 2)
+        self.assertEqual(level, 0.5)
+
+    def test_a_failed_first_look_fails_the_scan(self):
+        points = np.asarray(self.item.points)
+        failure = RuntimeError("The reconstructed point cloud has no extent")
+        with (
+            mock.patch.object(pipeline, "_locate_item", side_effect=failure) as locate,
+            self.assertRaisesRegex(RuntimeError, "no extent"),
+        ):
+            pipeline.build_mesh(points, np.full_like(points, 0.5), photo_views=[{}])
+        self.assertEqual(locate.call_count, 1)
 
 
 class MatchingTests(unittest.TestCase):

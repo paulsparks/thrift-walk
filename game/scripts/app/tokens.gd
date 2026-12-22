@@ -87,7 +87,9 @@ func clear() -> void:
 ## and, when ok, {"balance": int, "lifetimeEarned": int, "replayed": bool}.
 ## Not ok with code "INSUFFICIENT_TOKENS" means the player cannot afford it.
 ## A status that Api.is_outage() accepts means the backend could not be asked,
-## and it is not known whether the tokens were taken.
+## and it is not known whether the tokens were taken. The same goes for a
+## refusal with "uncertain" true: an earlier attempt at the same call went
+## unanswered, and may have taken them before the backend began to refuse.
 ## The player's client is told its new balance.
 func debit(
 	id: int, amount: int, reason: String, request_id: String, round_id: String = ""
@@ -189,6 +191,38 @@ func refund_round(round_id: String = "") -> Dictionary:
 	return answer
 
 
+## Server only. Settles a poker hand (casinoHand in the backend's procedures.ts):
+## every seat in `seats` or, if any is refused, none. Each is {"playerId",
+## "round" (their open bets, settled by this), "amount" (what they are paid),
+## "earned" (how much of it counts towards the lifetime total), "chips" (how
+## much of it is taken again as an open bet, or 0) and, with chips, "newRound"
+## (the round that bet is on)}. Calling again with the same `request_id` changes
+## nothing more. Returns {"ok": bool, "status": int, "code": String, ...}.
+func settle_hand(request_id: String, seats: Array[Dictionary]) -> Dictionary:
+	# Each player's other calls wait for this one, as they do for each other.
+	var held := seats.map(func(entry: Dictionary) -> String: return str(entry.playerId))
+	while held.any(func(user_id: String) -> bool: return _calling.has(user_id)):
+		await get_tree().process_frame
+	for user_id: String in held:
+		_calling[user_id] = true
+	var result := await _backend(
+		"hand:" + request_id, "casino-hand", {"requestId": request_id, "seats": seats}
+	)
+	for user_id: String in held:
+		_calling.erase(user_id)
+	var answer := _answer(result)
+	if answer.ok as bool:
+		for player: Dictionary in (result.data as Dictionary).get("players", []) as Array:
+			_tell(str(player.get("playerId", "")), player, 0)
+	return answer
+
+
+## Whether a debit that was not ok may have taken the tokens all the same, so
+## that it must be called off with `void_bet`.
+func unconfirmed(result: Dictionary) -> bool:
+	return Api.is_outage(result.status as int) or (result.get("uncertain", false) as bool)
+
+
 func _refusal(code: String, message: String) -> Dictionary:
 	return {"ok": false, "status": 422, "code": code, "message": message}
 
@@ -208,12 +242,16 @@ func _change(user_id: String, op: String, body: Dictionary) -> Dictionary:
 ## What a backend call came to, without the data particular to it.
 func _answer(result: Dictionary) -> Dictionary:
 	if (result.status as int) == 200:
-		return {"ok": true, "status": 200, "code": "", "message": ""}
+		return {"ok": true, "status": 200, "code": "", "message": "", "uncertain": false}
+	var code := str((result.data as Dictionary).get("code", ""))
 	return {
 		"ok": false,
 		"status": result.status,
-		"code": str((result.data as Dictionary).get("code", "")),
-		"message": Api.message(result)
+		"code": code,
+		"message": Api.message(result),
+		# The backend looks for an earlier attempt before it looks at the
+		# balance, so too few tokens means that none were taken.
+		"uncertain": (result.get("unanswered", false) as bool) and code != "INSUFFICIENT_TOKENS"
 	}
 
 
@@ -221,18 +259,23 @@ func _answer(result: Dictionary) -> Dictionary:
 ## cannot be reached. Calls for the same account go one at a time, so their
 ## answers come back in the order they happened and the last balance a client
 ## is told is the latest one. (Calls about a whole round go under the round's name.)
+## The result has "unanswered" true if any attempt was an outage: the backend may
+## have done that one, whatever it said to the last.
 func _backend(user_id: String, op: String, body: Dictionary) -> Dictionary:
 	while _calling.has(user_id):
 		await get_tree().process_frame
 	_calling[user_id] = true
 	var result: Dictionary
+	var unanswered := false
 	for attempt in ATTEMPTS:
 		if attempt > 0:
 			await get_tree().create_timer(retry_seconds).timeout
 		result = await Api.request("/api/market/server/" + op, "POST", body, true)
 		if not Api.is_outage(result.status as int):
 			break
+		unanswered = true
 	_calling.erase(user_id)
+	result["unanswered"] = unanswered
 	return result
 
 

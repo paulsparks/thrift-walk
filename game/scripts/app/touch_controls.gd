@@ -58,7 +58,7 @@ var _can_fullscreen := false
 var _next_fullscreen_check := 0
 # Whether the controls were taking touches on the last frame.
 var _was_active := false
-# What the last drawing depended on besides the buttons: [size, shown, upright].
+# What the last drawing depended on, besides the fingers (see `_look`).
 var _drawn: Array = []
 
 
@@ -123,10 +123,26 @@ func _process(_delta: float) -> void:
 	_was_active = now_active
 	# Drawing every circle and label again costs a phone real time each frame,
 	# so only do it when something on screen has changed.
-	var look: Array = [size, now_active, _portrait()]
-	if _layout() or look != _drawn:
+	var look := _look()
+	if look != _drawn:
 		_drawn = look
+		_layout()
 		queue_redraw()
+
+
+## Everything that decides which buttons are on screen, and where.
+func _look() -> Array:
+	return [
+		size,
+		InputMode.mode,
+		_portrait(),
+		_can_fullscreen,
+		_fullscreen,
+		_ducking,
+		_running,
+		is_instance_valid(Context.object),
+		Market.preview_rotates()
+	]
 
 
 func _stick_center() -> Vector2:
@@ -134,9 +150,8 @@ func _stick_center() -> Vector2:
 
 
 ## Works out which buttons are on screen and where. Buttons come and go with
-## what the player is doing, so this runs every frame. Returns whether
-## anything about them changed.
-func _layout() -> bool:
+## what the player is doing: whatever this goes by belongs in `_look`.
+func _layout() -> void:
 	var corner := Vector2(size.x - MARGIN, size.y - MARGIN)
 	var next: Dictionary = {}
 	if active():
@@ -162,14 +177,11 @@ func _layout() -> bool:
 			next["run"] = _button(corner + Vector2(-44, -212), 40, "RUN", _running)
 			if is_instance_valid(Context.object):
 				next["use"] = _button(corner + Vector2(-176, -150), 50, "USE", true)
-	if next == _buttons:
-		return false
 	# A button that disappeared lets go of the finger on it.
 	for finger: int in _fingers.keys():
 		if not next.has(_fingers[finger]):
 			_fingers.erase(finger)
 	_buttons = next
-	return true
 
 
 func _button(at: Vector2, radius: float, text: String, lit: bool = false) -> Dictionary:

@@ -68,7 +68,9 @@ export const WORLD_ID = "retro_mall";
 //      back off a bet (new messages between the game and its server).
 //   9: the game server tells players only the world's revision; they fetch
 //      the world over HTTP (a WebSocket message over 64 KiB is dropped).
-export const GAME_PROTOCOL = 9;
+//   10: a client that was not reading (a browser tab in the background) is
+//      sent who is in the mall when it is back (a new message).
+export const GAME_PROTOCOL = 10;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))

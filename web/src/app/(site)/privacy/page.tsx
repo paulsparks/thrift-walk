@@ -212,10 +212,11 @@ function sections(config: SiteConfig): LegalSection[] {
                         unsubscribe. Only ThriftWalk admins can see the list.
                         When an address joins, we send it one welcome email
                         straight away; it is sent only once per address, even if
-                        the address joins again. After that we use the list only
-                        to send product updates about ThriftWalk. Every email we
-                        send has an unsubscribe link, and you can also ask us to
-                        remove you {contact}.
+                        the address joins again. If an address that unsubscribed
+                        asks to rejoin, we email it a link to confirm first.
+                        Otherwise we use the list only to send product updates
+                        about ThriftWalk. Every email we send has an unsubscribe
+                        link, and you can also ask us to remove you {contact}.
                     </p>
                 </>
             ),
@@ -397,7 +398,8 @@ function sections(config: SiteConfig): LegalSection[] {
                             sent to our email delivery provider so it can email
                             you. When an address joins the mailing list, the
                             address and its welcome email, with the unsubscribe
-                            link, go to the same provider.
+                            link, go to the same provider. So do the address and
+                            the link to confirm when it asks to rejoin.
                         </li>
                         <li>
                             <strong>Google:</strong> only if you choose to sign

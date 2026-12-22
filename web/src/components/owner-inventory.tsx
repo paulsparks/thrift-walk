@@ -135,7 +135,11 @@ function safeListing(url: string | null) {
 export function OwnerInventory({ name }: { name: string }) {
     const [stores, setStores] = useState<Store[]>([]),
         [selected, setSelected] = useState("");
-    const [items, setItems] = useState<Item[]>([]),
+    // The items last loaded, and the store they belong to.
+    const [inventory, setInventory] = useState<{
+            storeId: string;
+            items: Item[];
+        } | null>(null),
         [loadError, setLoadError] = useState(""),
         [actionError, setActionError] = useState(""),
         [notice, setNotice] = useState(""),
@@ -181,8 +185,8 @@ export function OwnerInventory({ name }: { name: string }) {
                     `inventory?storeId=${encodeURIComponent(id)}`,
                 );
                 if (version !== generation.current) return;
-                setItems(inv.items);
-            } else setItems([]);
+                setInventory({ storeId: id, items: inv.items });
+            } else setInventory(null);
             setLoadError("");
         } catch (e) {
             if (version === generation.current) setLoadError(errorMessage(e));
@@ -287,7 +291,7 @@ export function OwnerInventory({ name }: { name: string }) {
             setConfirmRemove("");
             selectedRef.current = "";
             setSelected("");
-            setItems([]);
+            setInventory(null);
             await refresh();
             setNotice(`Deleted “${store.name}”.`);
         });
@@ -296,7 +300,7 @@ export function OwnerInventory({ name }: { name: string }) {
         if (id === selected) return;
         selectedRef.current = id;
         setSelected(id);
-        setItems([]);
+        setInventory(null);
         setEditing(null);
         setDeleting(null);
         setConfirmRemove("");
@@ -304,6 +308,10 @@ export function OwnerInventory({ name }: { name: string }) {
     }
 
     const store = stores.find((s) => s.id === selected);
+    // A failed load is not an empty store, so the two are kept apart.
+    const itemsLoaded = !!selected && inventory?.storeId === selected;
+    const items = itemsLoaded ? inventory.items : [];
+    const showEmpty = itemsLoaded && !loading && !items.length && !editing;
     const onDisplay = items.filter((item) => item.placementId).length;
     const needsLink = items.filter(
         (item) => !safeListing(item.externalUrl),
@@ -552,9 +560,9 @@ export function OwnerInventory({ name }: { name: string }) {
                                         {store.name}
                                     </h2>
                                     <p className="mt-1 text-sm text-base-content/80">
-                                        {items.length}{" "}
-                                        {items.length === 1 ? "item" : "items"}{" "}
-                                        · {onDisplay} on display in the mall
+                                        {itemsLoaded
+                                            ? `${items.length} ${items.length === 1 ? "item" : "items"} · ${onDisplay} on display in the mall`
+                                            : "Items not loaded yet"}
                                         {needsLink > 0 &&
                                             ` · ${needsLink} ${needsLink === 1 ? "needs" : "need"} a listing link`}
                                     </p>
@@ -611,7 +619,7 @@ export function OwnerInventory({ name }: { name: string }) {
                                 </p>
                             )}
 
-                            {!loading && !items.length && !editing && (
+                            {showEmpty && (
                                 <div className="rounded-box border-2 border-dashed border-base-content/60 px-6 py-12 text-center">
                                     <h3 className="font-display text-2xl font-bold">
                                         Room for your first item
@@ -724,7 +732,13 @@ export function OwnerInventory({ name }: { name: string }) {
             </div>
             <NextSteps
                 current={
-                    !loaded ? 0 : !stores.length ? 1 : !items.length ? 2 : 3
+                    loaded && !stores.length
+                        ? 1
+                        : !itemsLoaded
+                          ? 0
+                          : !items.length
+                            ? 2
+                            : 3
                 }
             />
         </>
@@ -997,7 +1011,13 @@ function ItemForm({
 
     function chooseImage(file: File | undefined) {
         setPreview(file?.size ? URL.createObjectURL(file) : "");
-        if (!file?.size) return setImageProblem("");
+        if (!file?.size) {
+            // Back to the item's own picture, even if a save that failed had
+            // already uploaded another one.
+            imageId.current = item.imageAssetId || "";
+            uploadedFile.current = "";
+            return setImageProblem("");
+        }
         if (!IMAGE_TYPES.includes(file.type))
             return setImageProblem("Choose a JPEG, PNG or WebP image.");
         if (file.size > IMAGE_MAX_BYTES)
@@ -1237,8 +1257,7 @@ function ItemForm({
                                             onChange={() => {
                                                 setMediaType(value);
                                                 // The file input is rebuilt empty.
-                                                setPreview("");
-                                                setImageProblem("");
+                                                chooseImage(undefined);
                                             }}
                                         />
                                         <span>

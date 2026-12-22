@@ -9,8 +9,16 @@ var _backend: TCPServer
 # Requests the stand-in is answering right now, and the most at once.
 var _open := 0
 var _most_open := 0
-# Requests seen, by path.
+# Requests seen, by path, and the query of the last one for each path.
 var _requests: Dictionary = {}
+var _queries: Dictionary = {}
+# The world the stand-in serves, and whose view of it. Like the backend, it
+# answers with the revision alone to someone who has that world already.
+var _world_revision := 5
+var _world_viewer := "ann"
+var _worlds_sent := 0
+# Clears the client's world while the stand-in is answering, once.
+var _clear_meanwhile := false
 # The stand-in keeps the "held" model to itself while this is true.
 var _hold_model := true
 # The same for the "shared" model.
@@ -38,6 +46,8 @@ func _ready() -> void:
 	await _check_freed_frame()
 	await _check_give_up()
 	await _check_shared()
+	await _check_decode_turns()
+	await _check_unchanged_world()
 	Market.clear()
 	_backend.stop()
 	_backend = null
@@ -83,8 +93,16 @@ func _check_big_picture() -> void:
 		"it is shrunk to %d pixels, keeping its shape" % Market.MAX_TEXTURE_SIZE
 	)
 	check(texture.get_image().has_mipmaps(), "with mipmaps for viewing from afar")
+	check(str(_queries["/api/media/big"]) == "frame=1", "the copy made for frames is asked for")
+	await Market.texture("slow-list", true)
+	check(str(_queries["/api/media/slow-list"]) == "thumb=1", "and the small one for lists")
 	var thumbnail := Market.picture_texture(_small_picture)
 	check(thumbnail != null and thumbnail.get_width() == 64, "a small picture keeps its size")
+	# A scan's preview: the item in the middle of a big clear picture.
+	var preview := Image.create(800, 800, false, Image.FORMAT_RGBA8)
+	preview.fill_rect(Rect2i(200, 100, 300, 600), Color(0.3, 0.2, 0.1))
+	var cut := Market.picture_texture(preview.save_png_to_buffer(), true, true)
+	check(cut != null and cut.get_size() == Vector2(60, 120), "a small one is cut to the item")
 
 
 ## Pictures download a few at a time, and every one arrives.
@@ -176,6 +194,81 @@ func _check_shared() -> void:
 	second.free()
 
 
+## Media that arrives together is decoded over several frames, unless there is
+## little to it.
+func _check_decode_turns() -> void:
+	await get_tree().process_frame
+	var frame := Engine.get_process_frames()
+	Market._decoded_since(Time.get_ticks_usec())
+	await Market._decode_turn()
+	check(Engine.get_process_frames() == frame, "two small pictures are decoded in one frame")
+	Market._decoded_since(Time.get_ticks_usec() - Market.DECODE_US)
+	await Market._decode_turn()
+	check(Engine.get_process_frames() > frame, "after a big one, the next waits for a new frame")
+
+
+## The world is only sent again if it has changed, or was another player's view.
+func _check_unchanged_world() -> void:
+	var scene := get_tree().current_scene
+	var world := Node3D.new()
+	world.name = "RetroMall"
+	get_tree().root.add_child(world)
+	get_tree().current_scene = world
+	const PATH := "/api/market/world"
+	Market.clear()
+	await Market.poll_world()
+	check(str(_queries[PATH]) == "" and _worlds_sent == 1, "the first world is fetched whole")
+	check(Market.revision == 5 and Market.placements.size() == 1, "and applied")
+	check(str(Market.my_stall().get("stallId", "")) == "stall-1", "with the player's own stall")
+	await Market.poll_world()
+	check(
+		str(_queries[PATH]) == "revision=5&viewer=ann", "after that the player says what they have"
+	)
+	check(_worlds_sent == 1, "and is not sent it again")
+	check(Market.revision == 5 and Market.placements.size() == 1, "the world stays as it was")
+	check(Market.frames.size() == 1 and not Market.my_stall().is_empty(), "frames and stall too")
+	_world_revision = 6
+	await Market.poll_world()
+	check(Market.revision == 6 and _worlds_sent == 2, "a changed world is sent")
+	_world_viewer = "bob"
+	await Market.poll_world()
+	check(_worlds_sent == 3, "so is one made for another account")
+	_world_viewer = "ann"
+	# The world is cleared while the backend says it has not changed.
+	Market.clear()
+	await Market.poll_world()
+	_clear_meanwhile = true
+	await Market.poll_world()
+	await _until_ms(func() -> bool: return Market.revision == 6, 5000)
+	check(Market.revision == 6 and Market.placements.size() == 1, "a cleared world is fetched")
+	check(_worlds_sent == 5, "whole, and once")
+	Market.clear()
+	get_tree().current_scene = scene
+	world.free()
+
+
+## The stand-in's answer to GET /api/market/world.
+func _world_answer(query: String) -> Dictionary:
+	if query == "revision=%d&viewer=%s" % [_world_revision, _world_viewer]:
+		return {"revision": str(_world_revision), "accountId": _world_viewer}
+	_worlds_sent += 1
+	var item := {
+		"id": "placed",
+		"itemId": "item",
+		"name": "Item",
+		"surfaceId": "nowhere",
+		"x": 0,
+		"y": 0,
+		"z": 0
+	}
+	return {
+		"revision": str(_world_revision),
+		"placements": [item],
+		"stalls": [{"stallId": "stall-1", "storeName": "Finds", "mine": true, "storeId": "s"}],
+		"accountId": _world_viewer,
+	}
+
+
 func _shows_unavailable(frame: ProductFrame) -> bool:
 	return frame.get("_model") is Label3D
 
@@ -234,7 +327,9 @@ func _answer(connection: StreamPeerTCP) -> void:
 		if received.contains("\r\n\r\n"):
 			break
 		await get_tree().process_frame
-	var path := received.get_slice(" ", 1).get_slice("?", 0)
+	var target := received.get_slice(" ", 1)
+	var path := target.get_slice("?", 0)
+	_queries[path] = target.get_slice("?", 1) if target.contains("?") else ""
 	_requests[path] = (_requests.get(path, 0) as int) + 1
 	_open += 1
 	_most_open = maxi(_most_open, _open)
@@ -258,6 +353,11 @@ func _answer(connection: StreamPeerTCP) -> void:
 			body = _model
 		"/api/media/models/broken":
 			body = "not a model".to_utf8_buffer()
+		"/api/market/world":
+			body = JSON.stringify(_world_answer(_queries[path] as String)).to_utf8_buffer()
+			if _clear_meanwhile:
+				_clear_meanwhile = false
+				Market.clear()
 		"/api/media/models/down":
 			status = "503 Service Unavailable"
 		_:

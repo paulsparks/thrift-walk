@@ -28,18 +28,29 @@ const AIM_REACH := 4.0
 # SERVER_POLL_MS and tells its players the new revision whenever it changes
 # (Server.world_changed); each player then fetches the world over HTTP. A
 # client also asks now and then on its own, in case one of those messages went
-# astray.
+# astray, and sooner after a fetch that failed: it may have been for a change.
 const SERVER_POLL_MS := 2000
-const CLIENT_POLL_MS := 10000
+const CLIENT_POLL_MS := 60000
+const CLIENT_RETRY_MS := 10000
 # Every player hears of a change at the same moment. Each waits a random time
 # up to this long before fetching, so they do not all reach the backend at once.
 const CHANGE_SPREAD_MS := 800
 # Longest side of a picture on a frame. A frame is about half a meter wide, so
 # this is plenty; a phone photo at full size would take tens of MB per frame.
+# The backend keeps a copy of each picture at this size (FRAME_PIXELS in
+# web/src/lib/market/media.ts); older pictures without one are shrunk here.
 const MAX_TEXTURE_SIZE := 1024
+# The same for a small picture (the arcade screens in the lobby).
+const SMALL_TEXTURE_SIZE := 120
 # Media downloads running at once. The rest wait their turn, and a download's
 # time limit only starts when it does. Thumbnails do not wait.
 const MAX_DOWNLOADS := 4
+# The most a download takes in per frame. The engine's own limit (64 KiB) would
+# hold a model back for ten frames after all of it has arrived.
+const DOWNLOAD_CHUNK := 1024 * 1024
+# Pictures and models are decoded on the main thread. Once this much of a frame
+# has gone into it, the next one waits for the next frame.
+const DECODE_US := 4000
 # Time limits for the first try. Each try after a failure gets one more of
 # these, so a big file on a slow line can still arrive.
 const IMAGE_TIMEOUT := 30.0
@@ -57,6 +68,9 @@ var placements: Dictionary = {}
 var stalls: Dictionary = {}
 var frames: Dictionary[String, ProductFrame] = {}
 var revision := -1
+# Whose view of the world this is: the account the last snapshot was made for,
+# or "" (the dedicated server's names nobody).
+var _viewer := ""
 var _world: Node
 var _polling := false
 # Something asked for the world while a fetch was under way, and that fetch may
@@ -68,6 +82,9 @@ var _wanted_revision := -1
 var _change_pending := false
 var _next_poll := 0
 var _downloads := 0
+# The last frame in which media was decoded, and how long that took so far.
+var _decode_frame := -1
+var _decode_us := 0
 var _textures: Dictionary[String, Texture2D] = {}
 var _models: Dictionary[String, PackedScene] = {}
 # Failed downloads by media key (see _media_key): how many in a row, or
@@ -112,6 +129,7 @@ func clear() -> void:
 	_models.clear()
 	_failures.clear()
 	revision = -1
+	_viewer = ""
 
 
 func _process(_delta: float) -> void:
@@ -138,24 +156,37 @@ func poll_world() -> void:
 		return
 	_polling = true
 	_next_poll = (
-		Time.get_ticks_msec() + (SERVER_POLL_MS if Server.is_dedicated() else CLIENT_POLL_MS)
+		Time.get_ticks_msec() + (SERVER_POLL_MS if Server.is_dedicated() else CLIENT_RETRY_MS)
 	)
 	var epoch := Api.generation
 	var world := get_tree().current_scene
+	# If the world is still at the revision named here, the backend answers with
+	# that alone. A player's view also names their account, as it is only theirs.
+	var asked := revision
+	var path := "/api/market/world"
+	var body: Dictionary = {}
+	if Server.is_dedicated():
+		path = "/api/market/server/world"
+		if asked >= 0:
+			body = {"revision": str(asked)}
+	elif asked >= 0 and not _viewer.is_empty():
+		path += "?revision=%d&viewer=%s" % [asked, _viewer.uri_encode()]
 	var result := await Api.request(
-		"/api/market/server/world" if Server.is_dedicated() else "/api/market/world",
-		"POST" if Server.is_dedicated() else "GET",
-		{},
-		Server.is_dedicated()
+		path, "POST" if Server.is_dedicated() else "GET", body, Server.is_dedicated()
 	)
 	if (
 		world == get_tree().current_scene
 		and epoch == Api.generation
 		and (result.status as int) == 200
 	):
+		if not Server.is_dedicated():
+			_next_poll = Time.get_ticks_msec() + CLIENT_POLL_MS
 		# These fetches never overlap, so this is the newest world there is.
 		if apply_snapshot(result.data as Dictionary, true) and Server.is_dedicated():
 			Server.broadcast_world_changed(revision)
+		elif asked != revision and not _is_snapshot(result.data as Dictionary):
+			# "Still at that revision", but that world has been cleared since.
+			_poll_again = true
 	_polling = false
 	# Fetch once more if a change may have been missed. The flags are cleared
 	# first, so a backend that is down is not asked again and again.
@@ -194,6 +225,11 @@ func world_changed(next: int) -> void:
 		poll_world()
 
 
+## Whether the backend's answer holds the world, not just its revision.
+static func _is_snapshot(data: Dictionary) -> bool:
+	return data.has("placements")
+
+
 ## Returns true when the snapshot was newer than the current revision and was
 ## applied. With `latest`, the caller knows no newer snapshot has been applied
 ## (poll_world's fetches never overlap), so one with a lower revision is applied
@@ -209,7 +245,10 @@ func apply_snapshot(data: Dictionary, latest: bool = false) -> bool:
 	var next := str(data.get("revision", -1)).to_int()
 	if next < 0 or next == revision or (next < revision and not latest):
 		return false
+	if not _is_snapshot(data):
+		return false
 	revision = next
+	_viewer = str(data.get("accountId", ""))
 	var seen: Dictionary = {}
 	for entry: Dictionary in data.get("placements", []):
 		var id := str(entry.id)
@@ -219,7 +258,9 @@ func apply_snapshot(data: Dictionary, latest: bool = false) -> bool:
 			frame.name = "Frame_" + id
 			world.add_child(frame)
 			frames[id] = frame
-		frames[id].update_data(entry)
+		# Most changes are to one item, and the rest of the world comes along.
+		if frames[id].data != entry:
+			frames[id].update_data(entry)
 	for id: String in frames.keys():
 		if not seen.has(id):
 			if is_instance_valid(frames[id]):
@@ -255,8 +296,15 @@ func set_my_stall(claim: Dictionary) -> void:
 	refreshed.emit()
 
 
-func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture2D:
+## An item's picture: its photo, or the preview of its model with `scan`. A
+## `small` one is cut to what is in the picture and is SMALL_TEXTURE_SIZE at
+## most; it waits its turn like a full-size one.
+func texture(
+	id: String, thumbnail: bool = false, scan: bool = false, small: bool = false
+) -> Texture2D:
+	thumbnail = thumbnail or small
 	var key := id + (":scan" if scan else "") + (":thumb" if thumbnail else "")
+	key += ":small" if small else ""
 	if _textures.has(key):
 		return _textures[key]
 	if id.is_empty():
@@ -267,15 +315,17 @@ func texture(id: String, thumbnail: bool = false, scan: bool = false) -> Texture
 	url += (
 		"models/" + id.uri_encode() + "?preview=1"
 		if scan
-		else id.uri_encode() + ("?thumb=1" if thumbnail else "")
+		else id.uri_encode() + ("?thumb=1" if thumbnail else "?frame=1")
 	)
 	var fetched := await _download(
-		url, _timeout(IMAGE_TIMEOUT, key), 10 * 1024 * 1024, not thumbnail
+		url, _timeout(IMAGE_TIMEOUT, key), 10 * 1024 * 1024, small or not thumbnail
 	)
 	var outcome: Fetch = fetched.outcome
 	var loaded: Texture2D = null
 	if outcome == Fetch.OK:
-		loaded = picture_texture(fetched.body as PackedByteArray, scan)
+		var from := Time.get_ticks_usec()
+		loaded = picture_texture(fetched.body as PackedByteArray, scan, small)
+		_decoded_since(from)
 		if loaded == null:
 			outcome = Fetch.PERMANENT
 		else:
@@ -296,21 +346,33 @@ func gave_up(id: String, is_model: bool) -> bool:
 
 ## A downloaded picture (WebP, or PNG if `png`) as a texture at most
 ## MAX_TEXTURE_SIZE on its longest side, with mipmaps for viewing from afar.
-## Null if it does not decode.
-static func picture_texture(body: PackedByteArray, png: bool = false) -> Texture2D:
+## A `small` one loses its empty margins first, and is SMALL_TEXTURE_SIZE at
+## most. Null if it does not decode.
+static func picture_texture(
+	body: PackedByteArray, png: bool = false, small: bool = false
+) -> Texture2D:
 	var image := Image.new()
 	var error := image.load_png_from_buffer(body) if png else image.load_webp_from_buffer(body)
 	if error != OK or image.is_empty():
 		return null
-	if maxi(image.get_width(), image.get_height()) > MAX_TEXTURE_SIZE:
+	var limit := SMALL_TEXTURE_SIZE if small else MAX_TEXTURE_SIZE
+	if small:
+		var used := image.get_used_rect()
+		if used.has_area() and used.size != image.get_size():
+			image = image.get_region(used)
+		# Clear pixels are black: keep that out of the edges when shrinking.
+		if image.detect_alpha() != Image.ALPHA_NONE:
+			image.fix_alpha_edges()
+	if maxi(image.get_width(), image.get_height()) > limit:
 		# Halve first: one big resampling step would skip most of the pixels.
-		while maxi(image.get_width(), image.get_height()) >= MAX_TEXTURE_SIZE * 2:
+		while maxi(image.get_width(), image.get_height()) >= limit * 2:
 			image.shrink_x2()
-		var factor := float(MAX_TEXTURE_SIZE) / maxi(image.get_width(), image.get_height())
+		var factor := float(limit) / maxi(image.get_width(), image.get_height())
+		# Down to two thirds or less, bilinear is the closer one, and much faster.
 		image.resize(
 			maxi(1, roundi(image.get_width() * factor)),
 			maxi(1, roundi(image.get_height() * factor)),
-			Image.INTERPOLATE_CUBIC
+			Image.INTERPOLATE_BILINEAR if factor < 0.7 else Image.INTERPOLATE_CUBIC
 		)
 	image.generate_mipmaps()
 	return ImageTexture.create_from_image(image)
@@ -335,7 +397,9 @@ func model_scene(id: String) -> PackedScene:
 	var outcome: Fetch = fetched.outcome
 	var packed: PackedScene = null
 	if outcome == Fetch.OK:
+		var from := Time.get_ticks_usec()
 		packed = _pack_model(fetched.body as PackedByteArray)
+		_decoded_since(from)
 		if packed == null:
 			outcome = Fetch.PERMANENT
 		else:
@@ -414,6 +478,7 @@ func _download(url: String, timeout: float, limit: int, queued: bool = true) -> 
 	var http := HTTPRequest.new()
 	http.timeout = timeout
 	http.body_size_limit = limit
+	http.download_chunk_size = DOWNLOAD_CHUNK
 	add_child(http)
 	http.max_redirects = 0
 	var result: Array = [HTTPRequest.RESULT_CANT_CONNECT, 0, [], PackedByteArray()]
@@ -424,10 +489,27 @@ func _download(url: String, timeout: float, limit: int, queued: bool = true) -> 
 		_downloads -= 1
 		# Deferred, so a waiting download never starts inside this one's call.
 		download_finished.emit.call_deferred()
+	if (result[0] as int) == HTTPRequest.RESULT_SUCCESS:
+		await _decode_turn()
 	if epoch != Api.generation:
 		return {"outcome": Fetch.CANCELLED, "body": empty}
 	var outcome := _outcome(result[0] as int, result[1] as int)
 	return {"outcome": outcome, "body": result[3] if outcome == Fetch.OK else empty}
+
+
+## Waits for a frame with time left to decode something (DECODE_US), so that
+## downloads that end together don't hold up one frame between them.
+func _decode_turn() -> void:
+	while _decode_frame == Engine.get_process_frames() and _decode_us >= DECODE_US:
+		await get_tree().process_frame
+
+
+## Notes that something was decoded, starting at `from` (microseconds).
+func _decoded_since(from: int) -> void:
+	if _decode_frame != Engine.get_process_frames():
+		_decode_frame = Engine.get_process_frames()
+		_decode_us = 0
+	_decode_us += Time.get_ticks_usec() - from
 
 
 ## Whether a download that ended with this HTTPRequest result and HTTP status

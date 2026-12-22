@@ -6,6 +6,11 @@
 [sub_resource type="StandardMaterial3D" id="wood"]
 albedo_color = Color(0.11765, 0.13333, 0.16471, 1)
 
+[sub_resource type="StandardMaterial3D" id="blank"]
+albedo_color = Color(0.6, 0.6, 0.6, 1)
+metallic = 0.2
+roughness = 0.8
+
 [sub_resource type="BoxMesh" id="frame"]
 size = Vector3(0.6, 0.8, 0.06)
 
@@ -25,6 +30,8 @@ mesh = SubResource("frame")
 
 [node name="Picture" type="MeshInstance3D" parent="." unique_id=1713230302]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0.031)
+material_override = SubResource("blank")
+cast_shadow = 0
 mesh = SubResource("image")
 
 [node name="CollisionShape3D" type="CollisionShape3D" parent="." unique_id=283425212]

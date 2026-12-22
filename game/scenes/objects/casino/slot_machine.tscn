@@ -2,8 +2,9 @@
 
 [ext_resource type="Script" path="res://scripts/casino/slot_machine.gd" id="1"]
 [ext_resource type="PackedScene" path="res://resources/models/mall/slot_machine.glb" id="2"]
-[ext_resource type="PackedScene" path="res://resources/models/mall/slot_panel.glb" id="3"]
-[ext_resource type="Script" path="res://scripts/interactive/interact_component.gd" id="4"]
+[ext_resource type="PackedScene" path="res://resources/models/mall/slot_lights.glb" id="3"]
+[ext_resource type="PackedScene" path="res://resources/models/mall/slot_panel.glb" id="4"]
+[ext_resource type="Script" path="res://scripts/interactive/interact_component.gd" id="5"]
 
 [sub_resource type="BoxShape3D" id="BoxShape3D_1"]
 size = Vector3(0.82, 1.95, 0.79)
@@ -14,16 +15,18 @@ window_size = Vector2(0.6, 0.42)
 
 [node name="Model" parent="." instance=ExtResource("2")]
 
+[node name="Lights" parent="." instance=ExtResource("3")]
+
 [node name="Body" type="StaticBody3D" parent="."]
 
 [node name="Shape1" type="CollisionShape3D" parent="Body"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.975, 0.045)
 shape = SubResource("BoxShape3D_1")
 
-[node name="Panel" parent="Body" instance=ExtResource("3")]
+[node name="Panel" parent="Body" instance=ExtResource("4")]
 
 [node name="InteractComponent" type="Node" parent="Body"]
-script = ExtResource("4")
+script = ExtResource("5")
 tooltip = "Play the slots"
 
 [node name="Window" type="Marker3D" parent="."]

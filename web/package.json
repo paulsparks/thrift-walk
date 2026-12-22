@@ -20,7 +20,9 @@
         "test:newsletter": "tsx --test scripts/newsletter.test.ts",
         "test:leaderboards": "tsx --test scripts/leaderboards.test.ts",
         "test:auth": "tsx --test scripts/auth-security.test.ts",
-        "media:cleanup": "tsx scripts/cleanup-media.ts"
+        "test:account": "tsx --test scripts/account-deletion.test.ts",
+        "media:cleanup": "tsx scripts/cleanup-media.ts",
+        "account:delete": "tsx scripts/delete-account.ts"
     },
     "dependencies": {
         "@tabler/icons-react": "^3.52.0",

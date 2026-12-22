@@ -316,6 +316,15 @@ async function restoreLayout(tx: Tx, stall: string, storeId: string) {
         });
     return restored.length;
 }
+// The world's revision on its own. Triggers raise it with every change to what
+// a snapshot holds (placements, items, stores and stall claims), in the same
+// transaction as the change.
+export async function worldRevision(client: Client) {
+    const { revision } = await client.worldRevision.findUniqueOrThrow({
+        where: { id: WORLD_ID },
+    });
+    return String(revision);
+}
 // A snapshot of the world: every placement, and which stalls are claimed.
 // `viewer` is the player asking, who learns which stall is their own. The
 // game server passes null and is the only caller told who holds each stall.

@@ -50,14 +50,17 @@ model ApprovalCode {
 
 // Addresses on the mailing list the footer's "Join the market" form signs up
 // to, so the team can email product updates. `email` is stored trimmed and
-// lower-cased, so it is unique however it was typed. Signing up again clears
-// `unsubscribedAt`. `unsubscribeToken` (32 random bytes, base64url) goes in
-// every email's unsubscribe link; it is looked up by its SHA-256 (an index in
+// lower-cased, so it is unique however it was typed. Only a link sent to the
+// address itself clears `unsubscribedAt`; signing up again does not.
+// `unsubscribeToken` (32 random bytes, base64url) goes in every email's
+// unsubscribe link; it is looked up by its SHA-256 (an index in
 // migration 20261218000000_newsletter), so how long a lookup takes says nothing
-// about which tokens exist. `userId` is the member who added the address; the
-// row goes with their account. `welcomeSentAt` is when the one welcome email
-// went to the address (migration 20261218010000_newsletter_welcome); other
-// emails to the list are sent by hand.
+// about which tokens exist. `userId` is the member who added the address. A row
+// stays when an account is deleted: `userId` is cleared, and the deleted
+// account's own address is marked as unsubscribed (a trigger in migration
+// 20261218030000_newsletter_keeps_opt_outs). `welcomeSentAt` is when the one
+// welcome email went to the address (migration
+// 20261218010000_newsletter_welcome); other emails to the list are sent by hand.
 // Written only by web/src/lib/newsletter.ts on the internal client.
 // Internal service state: no access policies permit client reads or writes.
 model NewsletterSubscriber {
@@ -139,6 +142,7 @@ model Item {
     scanJob ScanJob? @relation(fields: [scanJobId], references: [id], onDelete: Restrict)
     @@index([scanJobId])
     @@index([storeId])
+    @@index([imageAssetId])
     externalUrl String?
     placement ItemPlacement?
     stallLayout StallLayoutItem?
@@ -189,6 +193,7 @@ model ImageAsset {
     size Int
     createdAt DateTime @default(now())
     items Item[]
+    @@index([ownerId])
     @@map('image_asset')
     @@allow('read', auth().id == ownerId)
 }
@@ -531,6 +536,7 @@ model ScanJob {
     createdAt  DateTime   @default(now())
     updatedAt  DateTime   @default(now()) @updatedAt
 
+    @@index([ownerId])
     @@map('scan_job')
     @@allow('read', auth().id == ownerId)
 }

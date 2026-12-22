@@ -50,6 +50,9 @@ func _init(eye: Vector3, look: Vector3) -> void:
 
 func _ready() -> void:
 	_camera.look_at(to_global(_look), Vector3.UP)
+	# (The first camera in a scene starts out as the one in use, so the mall was
+	# drawn from a card table until the player arrived.)
+	_camera.clear_current(false)
 	set_process(false)
 	set_process_unhandled_input(false)
 	InputMode.changed.connect(_mode_changed)

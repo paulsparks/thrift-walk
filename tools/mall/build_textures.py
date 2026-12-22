@@ -79,9 +79,10 @@ def normal_map(height, extent: float):
 
 
 def write_png(path: Path, image) -> None:
-    """`image` is height x width (gray) or height x width x 3, values 0..1."""
+    """`image` is height x width (gray) or height x width x 3 (color)
+    or x 4 (color and opacity), values 0..1."""
     data = (np.clip(image, 0.0, 1.0) * 255 + 0.5).astype(np.uint8)
-    color_type = 0 if data.ndim == 2 else 2
+    color_type = 0 if data.ndim == 2 else {3: 2, 4: 6}[data.shape[2]]
     rows = data.reshape(data.shape[0], -1)
     raw = np.hstack([np.zeros((rows.shape[0], 1), np.uint8), rows]).tobytes()
 
@@ -222,6 +223,71 @@ def water() -> None:
     save("water_normal", normal_map(height, L.WATER_EXTENT), normal=True)
 
 
+# --- The casino's carpet --------------------------------------------------------------
+
+
+def casino_carpet() -> None:
+    """Swirling medallions strung on waving ribbons, woven in the palette's
+    colors. Only the pattern: the shader adds the pile (casino_carpet.gdshader)."""
+    size, fine = 1024, 3
+    span = (np.arange(size * fine) + 0.5) / (size * fine)
+    u, v = np.meshgrid(span, span)
+    tau = 2 * np.pi
+    ground = L.mix("muted", "primary", 0.72)
+    shade = L.mix("muted", "primary", 0.55)
+    teal, teal_dark = L.mix("secondary", "primary", 0.25), L.mix("secondary", "primary", 0.6)
+    coral, coral_dark = L.mix("accent", "primary", 0.15), L.mix("accent", "primary", 0.5)
+    cream = L.mix("neutral", "primary", 0.2)
+
+    image = np.empty((*u.shape, 3), np.float32)
+    image[:] = ground
+
+    def paint(mask, color) -> None:
+        image[mask] = color
+
+    def around(x: float, y: float):
+        """Distance and direction from a point, the short way round the tile."""
+        dx, dy = (u - x + 0.5) % 1 - 0.5, (v - y + 0.5) % 1 - 0.5
+        return np.hypot(dx, dy), np.arctan2(dy, dx)
+
+    # Fine waves in the ground, then two families of ribbons crossing on it.
+    wave = (6 * v + 0.35 * np.sin(tau * 2 * u) + 0.5) % 1
+    paint(np.abs(wave - 0.5) < 0.09, shade)
+    for sign, main, edge in ((1, teal_dark, teal), (-1, coral_dark, coral)):
+        run = (v - sign * u + 0.055 * np.sin(tau * (v + sign * u)) + 0.5) % 1 - 0.5
+        paint(np.abs(run) < 0.05, main)
+        paint(np.abs(np.abs(run) - 0.05) < 0.007, edge)
+        paint(np.abs(run) < 0.006, edge)
+
+    def medallion(x, y, radius, arms, twist, light, dark) -> None:
+        r, turn = around(x, y)
+        r = r / radius
+        paint(r < 1.0, ground)
+        swirl = np.sin(arms * turn + twist * np.sqrt(r) * tau)
+        paint((r < 0.9) & (swirl > 0.0), dark)
+        paint((r < 0.9) & (swirl > 0.55), light)
+        paint(np.abs(r - 0.95) < 0.045, cream)
+        paint(r < 0.34, ground)
+        paint(np.abs(r - 0.33) < 0.035, cream)
+        petals = 0.2 + 0.07 * np.cos(8 * turn)
+        paint(r < petals, coral if light is teal else teal)
+
+    medallion(0.0, 0.0, 0.235, 9, 1.1, teal, teal_dark)
+    medallion(0.5, 0.5, 0.2, 7, -1.1, coral, coral_dark)
+    # Stars in the gaps, with beads round them.
+    for x, y in ((0.5, 0.0), (0.0, 0.5)):
+        r, turn = around(x, y)
+        paint(r < 0.055 + 0.03 * np.cos(4 * turn), cream)
+        paint(r < 0.028, coral)
+        for k in range(8):
+            angle = tau * (k + 0.5) / 8
+            bead, _ = around(x + 0.115 * np.cos(angle), y + 0.115 * np.sin(angle))
+            paint(bead < 0.011, teal if k % 2 else coral)
+
+    small = image.reshape(size, fine, size, fine, 3).mean(axis=(1, 3))
+    save("casino_carpet", small)
+
+
 # --- Slot machine symbols -----------------------------------------------------------
 
 SYMBOL = 128  # pixels along each edge of one symbol
@@ -328,6 +394,139 @@ def slot_symbols() -> None:
     save("slot_symbols", np.concatenate(cells, axis=0))
 
 
+def _oval(x, y, cx, cy, rx, ry):
+    return np.hypot((x - cx) / rx, (y - cy) / ry) < 1
+
+
+def _rect(x, y, x0, y0, x1, y1):
+    return (x > x0) & (x < x1) & (y > y0) & (y < y1)
+
+
+def _teapot(x, y):
+    handle = _oval(x, y, 0.62, -0.05, 0.32, 0.38) & ~_oval(x, y, 0.6, -0.05, 0.18, 0.24)
+    spout = _stroke(x, y, (-0.5, -0.25), (-0.88, 0.3), 0.2)
+    body = _oval(x, y, 0, -0.18, 0.66, 0.54)
+    return [
+        (handle | spout, "accent"),
+        (body, "accent"),
+        (body & (np.abs(y + 0.18) < 0.13), "neutral"),
+        (_oval(x, y, 0, 0.36, 0.36, 0.12), "neutral"),
+        (_oval(x, y, 0, 0.55, 0.11, 0.11), "accent"),
+        (_rect(x, y, -0.36, -0.8, 0.36, -0.66), "neutral"),
+    ]
+
+
+def _lamp(x, y):
+    shade = _polygon(x, y, [(-0.62, 0.02), (-0.34, 0.86), (0.34, 0.86), (0.62, 0.02)])
+    return [
+        (_rect(x, y, -0.06, -0.6, 0.06, 0.1), "neutral"),
+        (_oval(x, y, 0, -0.42, 0.24, 0.28), "secondary"),
+        (_rect(x, y, -0.36, -0.86, 0.36, -0.7), "muted"),
+        (shade, "neutral"),
+        (shade & (np.abs(y - 0.14) < 0.06), "accent"),
+    ]
+
+
+def _sneaker(x, y):
+    upper = _polygon(
+        x,
+        y,
+        [
+            (-0.86, -0.4),
+            (-0.82, 0.5),
+            (-0.3, 0.5),
+            (-0.1, 0.16),
+            (0.5, -0.04),
+            (0.86, -0.24),
+            (0.88, -0.4),
+        ],
+    )
+    laces = np.zeros(x.shape, bool)
+    for at in (-0.12, 0.06, 0.24):
+        laces |= _stroke(x, y, (at - 0.1, 0.0), (at + 0.06, 0.22), 0.06)
+    return [
+        (upper, "secondary"),
+        (upper & (x > 0.52), "neutral"),
+        (_polygon(x, y, [(-0.6, -0.3), (-0.42, -0.3), (-0.1, 0.1), (-0.3, 0.1)]), "accent"),
+        (laces & upper, "neutral"),
+        (_rect(x, y, -0.9, -0.6, 0.92, -0.38), "neutral"),
+        (_rect(x, y, -0.9, -0.54, 0.92, -0.48), "accent"),
+    ]
+
+
+def _boombox(x, y):
+    layers = [
+        (_rect(x, y, -0.6, 0.3, 0.6, 0.66) & ~_rect(x, y, -0.5, 0.3, 0.5, 0.56), "neutral"),
+        (_rect(x, y, -0.92, -0.56, 0.92, 0.38), "muted"),
+        (_rect(x, y, -0.92, 0.2, 0.92, 0.28), "accent"),
+        (_rect(x, y, -0.2, -0.3, 0.2, 0.06), "neutral"),
+    ]
+    for side in (-0.56, 0.56):
+        layers += [
+            (_oval(x, y, side, -0.16, 0.3, 0.3), "neutral"),
+            (_oval(x, y, side, -0.16, 0.23, 0.23), "primary"),
+            (_oval(x, y, side, -0.16, 0.09, 0.09), "secondary"),
+        ]
+    for reel in (-0.09, 0.09):
+        layers.append((_oval(x, y, reel, -0.12, 0.06, 0.06), "primary"))
+    return layers
+
+
+def _vase(x, y):
+    stems = _stroke(x, y, (0, 0), (-0.3, 0.6), 0.06) | _stroke(x, y, (0, 0), (0.3, 0.5), 0.06)
+    body = _oval(x, y, 0, -0.45, 0.42, 0.42) | _rect(x, y, -0.18, -0.2, 0.18, 0.1)
+    layers = [
+        (stems, "secondary"),
+        (body, "muted"),
+        (body & (np.abs(y + 0.45 + 0.08 * np.sign(np.sin(x * 22))) < 0.05), "neutral"),
+        (_rect(x, y, -0.25, 0.06, 0.25, 0.15), "neutral"),
+    ]
+    for fx, fy, color in ((-0.3, 0.62, "accent"), (0.3, 0.52, "neutral")):
+        reach = 0.2 + 0.07 * np.cos(5 * np.arctan2(y - fy, x - fx))
+        layers.append((np.hypot(x - fx, y - fy) < reach, color))
+        layers.append((_oval(x, y, fx, fy, 0.08, 0.08), "primary"))
+    return layers
+
+
+def _teddy(x, y):
+    fur = _oval(x, y, 0, 0.32, 0.44, 0.4) | _oval(x, y, 0, -0.4, 0.46, 0.46)
+    ears, inner = np.zeros(x.shape, bool), np.zeros(x.shape, bool)
+    limbs = np.zeros(x.shape, bool)
+    for side in (-1, 1):
+        ears |= _oval(x, y, side * 0.36, 0.66, 0.19, 0.19)
+        inner |= _oval(x, y, side * 0.36, 0.66, 0.1, 0.1)
+        limbs |= _oval(x, y, side * 0.5, -0.2, 0.2, 0.2)
+        limbs |= _oval(x, y, side * 0.42, -0.72, 0.24, 0.2)
+    eyes = _oval(x, y, -0.16, 0.4, 0.055, 0.055) | _oval(x, y, 0.16, 0.4, 0.055, 0.055)
+    return [
+        (ears | limbs | fur, "accent"),
+        (inner | _oval(x, y, 0, -0.42, 0.28, 0.3), "neutral"),
+        (_oval(x, y, 0, 0.2, 0.2, 0.15), "neutral"),
+        (eyes | _oval(x, y, 0, 0.25, 0.07, 0.05), "primary"),
+        (_oval(x, y, -0.14, -0.06, 0.14, 0.09), "secondary"),
+        (_oval(x, y, 0.14, -0.06, 0.14, 0.09), "secondary"),
+    ]
+
+
+ARCADE_ITEMS = [_teapot, _lamp, _sneaker, _boombox, _vase, _teddy]
+
+
+def arcade_items() -> None:
+    """Things from a thrift store, one above the other on nothing: what the
+    arcade screens show where no player's item does."""
+    x, y = _canvas()
+    cells = []
+    for draw in ARCADE_ITEMS:
+        cell = np.zeros((*x.shape, 4), np.float32)
+        for mask, color in draw(x, y):
+            cell[mask] = (*L.rgb(L.PALETTE[color]), 1.0)
+        cell = cell.reshape(SYMBOL, _FINE, SYMBOL, _FINE, 4).mean(axis=(1, 3))
+        # The color of what is there, not mixed with the nothing beside it.
+        cell[..., :3] /= np.maximum(cell[..., 3:], 1e-6)
+        cells.append(cell)
+    save("arcade_items", np.concatenate(cells, axis=0))
+
+
 def main() -> None:
     draw = {
         "tile": tile,
@@ -340,7 +539,9 @@ def main() -> None:
     for name, detail in L.DETAILS.items():
         draw[name](detail)
     water()
+    casino_carpet()
     slot_symbols()
+    arcade_items()
 
 
 if __name__ == "__main__":

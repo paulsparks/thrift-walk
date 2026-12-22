@@ -282,7 +282,7 @@ func start(id: int, user_id: String, stake: int) -> Dictionary:
 	)
 	_starting.erase(user_id)
 	if not (taken.ok as bool):
-		if Api.is_outage(taken.status as int):
+		if Tokens.unconfirmed(taken):
 			# No hand is dealt, so nothing else settles the round: if the
 			# backend keeps the bet, the round is refunded.
 			var round_id := game.round_id
@@ -375,7 +375,7 @@ func _raise(id: int, game: Deal, bet_name: String) -> Dictionary:
 	# Refused: they have the time they had when they asked, and no more, so
 	# asking over and over cannot keep a hand open.
 	game.deadline += Time.get_ticks_msec() - asked
-	if Api.is_outage(taken.status as int):
+	if Tokens.unconfirmed(taken):
 		# The hand is played without these tokens. If the backend took them
 		# after all and keeps them, they are paid back with the hand.
 		var stake := game.stake

@@ -451,6 +451,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 "casino-void",
                 "casino-close",
                 "casino-refund",
+                "casino-hand",
             ]) {
                 const body = {
                     sessionId: a.sessionId,
@@ -1971,6 +1972,241 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.equal((await openBets()).length, 1);
         await consistent(a.id);
         await consistent(b.id);
+    });
+
+    await t.test("a poker hand is settled whole or not at all", async () => {
+        type Settled = {
+            players: (Held & { playerId: string })[];
+            replayed: boolean;
+        };
+        const settle = (requestId: unknown, seats: unknown) =>
+            serverOperation(serverRequest(), "casino-hand", {
+                requestId,
+                seats,
+            }) as Promise<Settled>;
+        const kept = await openBets();
+        // Dee's session ended in an earlier check: she signs in again.
+        const { token } = await auth.api.signInEmail({
+            body: { email: "dee@example.test", password: "TestPassword123!" },
+        });
+        const session = await db.session.findUniqueOrThrow({
+            where: { token },
+        });
+        const dee = { ...d, sessionId: session.id };
+        const start = {
+            a: await getTokenSummary(a.id),
+            b: await getTokenSummary(b.id),
+            d: await getTokenSummary(d.id),
+        };
+        // Tokens to play with, which count as nothing earned.
+        for (const player of [a, b, d])
+            await credit(player.id, 40, { reason: "casino_refund" });
+        const sit = async (player: typeof a, amount: number) => {
+            const round = `poker-${randomUUID()}`;
+            await debit(player.sessionId, amount, { round });
+            return round;
+        };
+        const open = async () =>
+            Object.fromEntries(
+                (await openBets())
+                    .filter((bet) => bet.round.startsWith("poker-"))
+                    .map((bet) => [bet.round, [bet.userId, bet.amount]]),
+            );
+        const rounds = {
+            a: await sit(a, 20),
+            b: await sit(b, 20),
+            d: await sit(dee, 10),
+        };
+        // Alice won 28: Bob has 2 of his 20 left, and Dee is out.
+        const next = {
+            a: `poker-${randomUUID()}`,
+            b: `poker-${randomUUID()}`,
+        };
+        const hand = [
+            {
+                playerId: d.id,
+                round: rounds.d,
+                amount: 0,
+                earned: 0,
+                chips: 0,
+            },
+            {
+                playerId: a.id,
+                round: rounds.a,
+                amount: 48,
+                earned: 0,
+                chips: 48,
+                newRound: next.a,
+            },
+            {
+                playerId: b.id,
+                round: rounds.b,
+                amount: 2,
+                earned: 0,
+                chips: 2,
+                newRound: next.b,
+            },
+        ];
+        const before = { open: await open(), a: await ledger(a.id) };
+        const unchanged = async () => {
+            assert.deepEqual(await open(), before.open);
+            assert.deepEqual(await ledger(a.id), before.a);
+            for (const player of [a, b, d]) await consistent(player.id);
+        };
+        const but = (index: number, change: object) =>
+            hand.map((seat, i) =>
+                i === index ? { ...seat, ...change } : seat,
+            );
+        // One seat that cannot be settled, whichever it is, and none is.
+        for (const [index, change, status, code] of [
+            [0, { round: "poker-gone" }, 409, "BET_NOT_OPEN"],
+            [1, { round: "poker-gone" }, 409, "BET_NOT_OPEN"],
+            [2, { round: "poker-gone" }, 409, "BET_NOT_OPEN"],
+            [0, { playerId: "nobody" }, 404, "NOT_FOUND"],
+            [0, { playerId: a.id }, 422, "INVALID_INPUT"],
+            [2, { chips: 3 }, 422, "INVALID_AMOUNT"],
+            [2, { earned: 3 }, 422, "INVALID_AMOUNT"],
+            [2, { amount: -1 }, 422, "INVALID_AMOUNT"],
+            [2, { amount: MAX_TOKEN_AMOUNT + 1 }, 422, "INVALID_AMOUNT"],
+            [2, { newRound: undefined }, 422, undefined],
+            [2, { newRound: rounds.b }, 422, "INVALID_INPUT"],
+        ] as const) {
+            await rejects(
+                () => settle(randomUUID(), but(index, change)),
+                status,
+                code,
+            );
+            await unchanged();
+        }
+        for (const seats of [undefined, [], [null], Array(11).fill(hand[0])])
+            await rejects(() => settle(randomUUID(), seats), 422);
+        for (const bad of [undefined, "", "r".repeat(81)])
+            await rejects(() => settle(bad, hand), 422);
+        // An account that can hold no more stands in the way of them all.
+        await pool.query(
+            `UPDATE token_account SET balance = balance + 2147483000 WHERE "userId"=$1`,
+            [b.id],
+        );
+        await rejects(
+            () => settle(randomUUID(), but(2, { amount: 700 })),
+            409,
+            "TOKEN_LIMIT",
+        );
+        await pool.query(
+            `UPDATE token_account SET balance = balance - 2147483000 WHERE "userId"=$1`,
+            [b.id],
+        );
+        await unchanged();
+        // The hand, sent twice at once and once more later: done once.
+        const requestId = `hand-${randomUUID()}`;
+        const twice = await Promise.all([
+            settle(requestId, hand),
+            settle(requestId, hand),
+        ]);
+        assert.deepEqual(twice.map((r) => r.replayed).sort(), [false, true]);
+        const again = await settle(requestId, hand);
+        assert.equal(again.replayed, true);
+        assert.deepEqual(await open(), {
+            [next.a]: [a.id, 48],
+            [next.b]: [b.id, 2],
+        });
+        for (const [player, summary, spent] of [
+            [a, start.a, 20],
+            [b, start.b, 20],
+            [d, start.d, 10],
+        ] as const) {
+            const now = {
+                balance: summary.balance + 40 - spent,
+                lifetimeEarned: summary.lifetimeEarned,
+            };
+            assert.deepEqual(await getTokenSummary(player.id), now);
+            assert.deepEqual(
+                again.players.find((p) => p.playerId === player.id),
+                { playerId: player.id, ...now },
+            );
+            await consistent(player.id);
+        }
+        assert.deepEqual(
+            (await ledger(a.id))
+                .filter((entry) => entry.requestKey?.startsWith(requestId))
+                .map((entry) => [entry.reason, entry.amount, entry.requestKey])
+                .sort(),
+            [
+                ["casino_bet", -48, `${requestId}:chips`],
+                ["casino_win", 48, `${requestId}:win`],
+            ],
+        );
+        // The same ID for another hand is refused, and settles nothing.
+        await rejects(
+            () => settle(requestId, but(1, { amount: 50 })),
+            409,
+            "REQUEST_REUSED",
+        );
+        // Hands at the same moment between the same players, named in
+        // opposite orders, take turns; two for the same chips cannot both be.
+        for (let i = 0; i < 10; i++) {
+            const tables = await Promise.all(
+                [0, 1].map(async () => [await sit(a, 1), await sit(b, 1)]),
+            );
+            const hands = tables.map(([mine, theirs], side) => {
+                const seats = [
+                    { playerId: a.id, round: mine, amount: 2 },
+                    { playerId: b.id, round: theirs, amount: 0 },
+                ].map((seat) => ({ ...seat, earned: 0, chips: 0 }));
+                return side ? seats.reverse() : seats;
+            });
+            const results = await Promise.allSettled(
+                [...hands, ...hands].map((seats) =>
+                    settle(randomUUID(), seats),
+                ),
+            );
+            assert.equal(
+                results.filter((r) => r.status === "fulfilled").length,
+                2,
+            );
+            for (const result of results)
+                if (result.status === "rejected")
+                    assert.equal(result.reason.code, "BET_NOT_OPEN");
+            // Bob gets his two tokens back for the next time round.
+            await credit(b.id, 2, { reason: "casino_refund" });
+        }
+        // A server that stopped here gives back the chips after the hand,
+        // and the hand it was still sending is refused.
+        for (const round of Object.values(next)) await refundBets({ round });
+        assert.equal(
+            (await getTokenSummary(a.id)).balance,
+            start.a.balance + 40 - 20 + 48 + 20,
+        );
+        assert.equal(
+            (await getTokenSummary(b.id)).balance,
+            start.b.balance + 40 - 20 + 2,
+        );
+        await rejects(
+            () =>
+                settle(randomUUID(), [
+                    { ...hand[1], round: next.a, newRound: "poker-a" },
+                    { ...hand[2], round: next.b, newRound: "poker-b" },
+                ]),
+            409,
+            "BET_NOT_OPEN",
+        );
+        assert.deepEqual(await openBets(), kept);
+        // Winnings count towards the lifetime total up to the day's cap. She
+        // may have left by the time she is paid.
+        const round = await sit(dee, 5);
+        await db.session.delete({ where: { id: dee.sessionId } });
+        await settle(randomUUID(), [
+            {
+                playerId: d.id,
+                round,
+                amount: 5 + 2 * CASINO_DAILY_EARN_CAP,
+                earned: 2 * CASINO_DAILY_EARN_CAP,
+                chips: 0,
+            },
+        ]);
+        const capped = (await getTokenSummary(d.id)).lifetimeEarned;
+        assert.ok(capped <= start.d.lifetimeEarned + CASINO_DAILY_EARN_CAP);
+        for (const player of [a, b, d]) await consistent(player.id);
     });
 
     await t.test(

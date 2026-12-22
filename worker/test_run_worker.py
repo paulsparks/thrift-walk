@@ -17,6 +17,7 @@ from psycopg import sql
 
 import run_worker
 import scan_jobs
+from diagnostics import ScanError
 
 
 class QueueLoopTests(unittest.TestCase):
@@ -146,7 +147,7 @@ class ScratchCleanupTests(unittest.TestCase):
             def killed(*_args):
                 # run_pipeline's finally never runs when the child is killed.
                 (job / "work-abc" / "images").mkdir(parents=True)
-                raise TimeoutError("Scan exceeded the 5-minute processing limit")
+                raise ScanError("The scan took longer than 5 minutes")
 
             conn = MagicMock()
             with (
@@ -157,8 +158,49 @@ class ScratchCleanupTests(unittest.TestCase):
             ):
                 run_worker.process(conn, root, "scan-1")
             fail.assert_called_once()
-            self.assertIn("TimeoutError", fail.call_args.args[2])
+            self.assertEqual(
+                fail.call_args.args[2], "The scan took longer than 5 minutes"
+            )
             self.assertEqual(list(job.iterdir()), [])
+
+
+class FailureMessageTests(unittest.TestCase):
+    def stored_message(self, run_supervised=run_worker.run_supervised):
+        """What process() saves on a scan of one photo, which the site shows."""
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = ("Processing",)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(run_worker, "claim", return_value=["scan-1/01.jpg"]),
+            patch.object(run_worker, "run_supervised", run_supervised),
+            patch.object(run_worker, "fail") as fail,
+            self.assertLogs("worker", level="ERROR") as logs,
+        ):
+            run_worker.process(conn, Path(tmp).resolve(), "scan-1")
+        self.logged = "\n".join(logs.output)
+        fail.assert_called_once()
+        return fail.call_args.args[2]
+
+    def test_a_reason_for_the_player_survives_the_child_process(self):
+        # A real child: the pipeline refuses a single photo before any model.
+        self.assertEqual(self.stored_message(), "A scan requires 3 to 20 photos")
+
+    def test_an_internal_error_stays_in_the_log(self):
+        def run_supervised(conn, job_id, photos, model):
+            channel = MagicMock()
+            failure = RuntimeError("Command '/srv/secret/unwrap.py' failed")
+            with (
+                patch.object(run_worker.os, "setsid"),
+                patch.object(run_worker, "run_pipeline", side_effect=failure),
+            ):
+                run_worker.reconstruct(photos, model, channel)
+            kind, value = channel.send.call_args.args[0]
+            self.assertEqual(kind, "error")
+            raise RuntimeError(value)
+
+        message = self.stored_message(run_supervised=run_supervised)
+        self.assertEqual(message, run_worker.GENERAL_FAILURE)
+        self.assertIn("/srv/secret/unwrap.py", self.logged)
 
 
 MIGRATIONS = scan_jobs.REPOSITORY_ROOT / "web/zenstack/migrations"
@@ -275,6 +317,7 @@ class SupervisionTests(unittest.TestCase):
                 "generate_preview",
                 side_effect=RuntimeError("Render failed"),
             ),
+            self.assertLogs("worker", level="ERROR"),
         ):
             run_worker.reconstruct([], "model.glb", channel)
         self.assertEqual(channel.send.call_args.args[0][0], "error")
@@ -310,7 +353,7 @@ class SupervisionTests(unittest.TestCase):
             patch.object(run_worker.time, "monotonic", side_effect=[0, 301]),
             patch.object(run_worker.os, "killpg") as kill,
         ):
-            with self.assertRaises(TimeoutError):
+            with self.assertRaisesRegex(ScanError, "longer than 5 minutes"):
                 run_worker.run_supervised(conn, "job", [], "model.glb")
         kill.assert_called_once()
 

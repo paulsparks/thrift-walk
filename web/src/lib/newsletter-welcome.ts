@@ -142,6 +142,78 @@ function contactLines(contact: SiteConfig) {
     return lines;
 }
 
+/**
+ * The email that asks someone who unsubscribed to confirm they want to be
+ * back on the list (sendRejoin in lib/newsletter.ts). It has no unsubscribe
+ * link: the address is off the list and stays off unless they confirm.
+ */
+export function rejoinEmail(url: string): Omit<EmailMessage, "to"> {
+    const e = escapeHtml;
+    const subject = "Confirm you’re rejoining the ThriftWalk list";
+    const lead =
+        "Someone signed in to ThriftWalk with this email address asked to put it back on the mailing list. If that was you, open the link and press the button there. The link works for 24 hours.";
+    const ignore =
+        "If that wasn’t you, ignore this email. This address stays off the list.";
+    const para = (text: string) =>
+        `<p class="tw-ink" style="margin:0 0 20px 0;font:17px/1.55 ${SANS};color:${NAVY};">${e(text)}</p>`;
+    return {
+        subject,
+        text: [
+            "THRIFT WALK MALL",
+            "",
+            "BACK ON THE LIST?",
+            "",
+            lead,
+            "",
+            url,
+            "",
+            ignore,
+            "",
+        ].join("\n"),
+        html: `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<title>${e(subject)}</title>
+<style>
+@media (prefers-color-scheme:dark){
+.tw-page{background:#14171C !important;}
+.tw-paper{background:${NAVY} !important;}
+.tw-ink{color:${CREAM} !important;}
+.tw-btn{background:${TEAL} !important;color:${NAVY} !important;}
+}
+</style>
+</head>
+<body class="tw-page" style="margin:0;padding:0;background:${WALL};">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="tw-page" bgcolor="${WALL}" style="width:100%;background:${WALL};">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" class="tw-paper" bgcolor="${CREAM}" style="width:100%;max-width:600px;border:2px solid ${NAVY};background:${CREAM};">
+<tr><td bgcolor="${NAVY}" align="center" style="background:${NAVY};padding:24px 20px;">
+<span style="font:bold 22px/1.1 ${MONO};letter-spacing:4px;color:${CORAL};">THRIFT&nbsp;WALK</span><span style="font:bold 22px/1.1 ${MONO};letter-spacing:4px;color:${TEAL};">&nbsp;MALL</span>
+</td></tr>
+${rails()}
+<tr><td class="tw-ink" style="padding:30px 32px 10px 32px;font:17px/1.55 ${SANS};color:${NAVY};">
+<h1 class="tw-ink" style="margin:0 0 14px 0;font:900 28px/1.15 ${DISPLAY};color:${NAVY};">Back on the list?</h1>
+${para(lead)}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td class="tw-btn" bgcolor="${NAVY}" style="background:${NAVY};border-radius:22px;">
+<a class="tw-btn" href="${e(url)}" style="display:inline-block;padding:12px 22px;font:bold 16px/1.2 ${SANS};color:${CREAM};text-decoration:none;border-radius:22px;">Rejoin the list</a>
+</td></tr></table>
+<p class="tw-ink" style="margin:20px 0 6px 0;font:15px/1.5 ${SANS};color:${NAVY};">If the button doesn’t work, copy this link into your browser:</p>
+<p class="tw-ink" style="margin:0 0 20px 0;font:14px/1.5 ${MONO};color:${NAVY};word-break:break-all;">${e(url)}</p>
+${para(ignore)}
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>
+`,
+    };
+}
+
 function welcomeHtml({ origin, unsubscribeUrl, contact, test }: WelcomeInput) {
     const e = escapeHtml;
     const host = hostOf(origin);

@@ -75,6 +75,18 @@ class DatabaseTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.conn.execute("SELECT status FROM scan_job").fetchone(), ("Failed",))
 
+    def test_a_failed_job_stores_the_reason_for_the_player(self):
+        self.add("job")
+        self.tick()
+        self.session.get.return_value.json.return_value = {
+            "status": "FAILED", "error": '{"user_message": "Photo 3 could not be read."}',
+        }
+        self.tick()
+        self.assertEqual(
+            self.conn.execute("SELECT status,error FROM scan_job").fetchone(),
+            ("Failed", "Photo 3 could not be read."),
+        )
+
     def test_start_timeout_cancels_remote_job(self):
         self.add("job")
         self.tick()

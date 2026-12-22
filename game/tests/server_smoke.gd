@@ -23,14 +23,49 @@ var _world_delay := 0.0
 var _world_revision := 0
 # How the stand-in answers a stall release, if not with 409.
 var _release_status := ""
+# How it answers a session check, likewise, and how many it was asked for.
+var _validate_status := ""
+var _session_checks := 0
+# How many stall releases players asked it for.
+var _releases := 0
 
 
-## The client's copy of server.gd, which notes what it is told to remove.
+## The client's copy of server.gd, which notes what it is told.
 class RemoteServer:
 	extends "res://scripts/server/server.gd"
 	var despawned: Array[int] = []
+	var snapshots_received := 0
+	var revisions: Array[int] = []
+	## Why it was disconnected: whether the session had ended, each time told.
+	var session_failures: Array[bool] = []
+	## The client's own mall, or null while it shares the server's.
+	var mall: Node3D
+	## Messages are lost, as when a browser's buffer is full.
+	var deaf := false
+
+	func current_world() -> Node:
+		return mall if mall != null else super()
+
+	func _player_states(ints: PackedInt32Array, floats: PackedFloat32Array) -> void:
+		snapshots_received += 1
+		if not deaf:
+			super(ints, floats)
+
+	func world_changed(revision: int) -> void:
+		if not deaf:
+			revisions.append(revision)
+			super(revision)
+
+	func _session_failed(expired: bool) -> void:
+		session_failures.append(expired)
+
+	func _spawn_player_local(peer_id: int, at: Vector3, shown_name: String) -> void:
+		if not deaf:
+			super(peer_id, at, shown_name)
 
 	func _despawn_player_local(peer_id: int) -> void:
+		if deaf:
+			return
 		despawned.append(peer_id)
 		super(peer_id)
 
@@ -58,7 +93,9 @@ func _ready() -> void:
 		port = 18093
 	check(host.create_server(port, "127.0.0.1") == OK, "loopback WebSocket server starts")
 	multiplayer.multiplayer_peer = host
-	var client_root := Node.new()
+	# A viewport, so that the client's mall has a physics space of its own.
+	var client_root := SubViewport.new()
+	client_root.own_world_3d = true
 	client_root.name = "Client"
 	get_tree().root.add_child(client_root)
 	var client_api := SceneMultiplayer.new()
@@ -83,6 +120,9 @@ func _ready() -> void:
 		await _check_late_session_check(id, remote)
 		await _check_command_cache(id, remote)
 		await _check_world_changes(remote)
+		await _check_hidden_tab(id, remote, client_root)
+		# Last: it ends with the client disconnected.
+		await _check_session_end(id, remote)
 	else:
 		check(false, "the client connects")
 	await _check_slow_release()
@@ -186,6 +226,139 @@ func _check_world_changes(remote: RemoteServer) -> void:
 	remote._world_ready = false
 	Market.clear()
 	Api.base_url = AWAY
+
+
+## A browser tab in the background neither sends nor reads. The server stops
+## sending it snapshots, which would fill its buffer, and when it is back tells
+## it who is in the mall: messages about that may have been lost. A player who
+## only stands still is not taken for one.
+func _check_hidden_tab(id: int, remote: RemoteServer, client_root: SubViewport) -> void:
+	var leaver := id + 1
+	var joiner := id + 2
+	Server._despawn_player_local(id)
+	var mall := Node3D.new()
+	mall.name = "RetroMall"
+	client_root.add_child(mall)
+	_add_floor(mall)
+	_add_floor(get_tree().current_scene)
+	await _ticks(2)
+	remote.mall = mall
+	remote._world_ready = true
+	Market.revision = 5
+	# An array, so that the function below can add to it.
+	var told: Array[int] = []
+	var note := func(peer: int) -> void: told.append(peer)
+	Server.player_entered.connect(note)
+	Server._identities[id] = {
+		"sessionId": "s",
+		"userId": "user-a",
+		"name": "A",
+		"checked": Time.get_ticks_msec(),
+		"heard": Time.get_ticks_msec(),
+		"ready": false
+	}
+	Server._spawn_player_local(leaver, Vector3(3, 1, 0), "Leaver")
+	remote._client_ready.rpc_id(1)
+	await _until(func() -> bool: return _shows(mall, id) and _shows(mall, leaver), 120)
+	check(_shows(mall, id) and _shows(mall, leaver), "the client shows itself and the other player")
+	# Long enough to land and settle, and then to be taken for quiet twice over.
+	await _ticks(90)
+	remote.snapshots_received = 0
+	remote.revisions.clear()
+	await _ticks(2 * Server.QUIET_TICKS + 30)
+	check(remote.snapshots_received > 0, "a player standing still is sent snapshots")
+	check(told == [id], "and is not told everything again")
+
+	client_root.process_mode = Node.PROCESS_MODE_DISABLED
+	remote.deaf = true
+	await _ticks(Server.QUIET_TICKS + 15)
+	remote.snapshots_received = 0
+	Server._peer_disconnected(leaver)
+	Server._spawn_player_local(joiner, Vector3(-3, 1, 0), "Joiner")
+	Server._spawn_player.rpc_id(id, joiner, Vector3(-3, 1, 0), "Joiner")
+	await _ticks(90)
+	check(remote.snapshots_received == 0, "a hidden tab is sent no snapshots")
+	check(_shows(mall, leaver) and not _shows(mall, joiner), "and it missed who came and went")
+
+	var body := mall.get_node_or_null("Player_%d" % id)
+	remote.deaf = false
+	client_root.process_mode = Node.PROCESS_MODE_INHERIT
+	await _until(func() -> bool: return _shows(mall, joiner) and not _shows(mall, leaver), 120)
+	check(not _shows(mall, leaver), "back again, it no longer shows a player who left")
+	check(_shows(mall, joiner), "and shows one who came")
+	check(
+		body != null and mall.get_node_or_null("Player_%d" % id) == body,
+		"its own player is left as it was"
+	)
+	check(told == [id, id], "the tables and the tokens are told that it is back")
+	check(remote.revisions == [5], "and it hears the world's revision")
+	await _ticks(Server.QUIET_TICKS + 30)
+	check(remote.snapshots_received > 0, "snapshots go out to it again")
+	check(told == [id, id], "and it is told everything only once")
+	Server.player_entered.disconnect(note)
+	remote._world_ready = false
+	Market.clear()
+
+
+## A player whose session has ended is told so before the connection closes,
+## and until it does can do nothing more.
+func _check_session_end(id: int, remote: RemoteServer) -> void:
+	var gone: Array[int] = []
+	var note := func(peer: int) -> void: gone.append(peer)
+	multiplayer.peer_disconnected.connect(note)
+	Server._identities[id].checked = Time.get_ticks_msec()
+	Server._identities[id].heard = Time.get_ticks_msec()
+	check(Server.in_world(id), "the player is in the mall")
+	check(not Server._make_room("user-a"), "and holds their account's place")
+	Api.base_url = _backend_url
+	_validate_status = "401 Unauthorized"
+	Server._revalidate()
+	await _until_ms(
+		func() -> bool: return Server._leaving(id) or not Server._identities.has(id), 3000
+	)
+	check(Server._open(id), "the connection stays open for the message")
+	if not Server._open(id):
+		await _ticks(30)
+		check(remote.session_failures == [true], "or the player is told nothing")
+		multiplayer.peer_disconnected.disconnect(note)
+		return
+	check(not Server.in_world(id), "but bets, claims and chat are refused")
+	remote._command.rpc_id(1, {"op": "release", "requestId": "r2", "stallId": "stall-1"})
+	Server._identities[id].ready = false
+	remote._client_ready.rpc_id(1)
+	Server._revalidate()
+	await _until_ms(func() -> bool: return not remote.session_failures.is_empty(), 300)
+	check(remote.session_failures == [true], "the player is told that the session ended")
+	await _ticks(5)
+	check(Server._identities.has(id), "all of this happens before the connection closes")
+	check(not (Server._identities[id].ready as bool), "they can not enter the mall")
+	await _until_ms(func() -> bool: return not gone.is_empty(), 3000)
+	check(gone == [id], "then the connection closes")
+	check(not Server._identities.has(id), "and the server forgets the player")
+	check(_session_checks == 1, "the session was checked once")
+	check(_releases == 0, "and no command reached the backend")
+	await _until_ms(func() -> bool: return gone.size() > 1, 700)
+	check(gone == [id], "nobody is disconnected twice")
+	multiplayer.peer_disconnected.disconnect(note)
+	_validate_status = ""
+	Api.base_url = AWAY
+
+
+func _shows(mall: Node3D, id: int) -> bool:
+	return mall.has_node("Player_%d" % id)
+
+
+func _add_floor(world: Node) -> void:
+	var shape := CollisionShape3D.new()
+	shape.shape = WorldBoundaryShape3D.new()
+	var body := StaticBody3D.new()
+	body.add_child(shape)
+	world.add_child(body)
+
+
+func _ticks(count: int) -> void:
+	for tick in count:
+		await get_tree().physics_frame
 
 
 ## The world as the backend gives it to a player: BIG_WORLD_ITEMS items with
@@ -334,6 +507,14 @@ func _refuse(connection: StreamPeerTCP) -> void:
 		and not _release_status.is_empty()
 	):
 		status = _release_status
+	elif (
+		received.begins_with("POST /api/market/server/validate ")
+		and not _validate_status.is_empty()
+	):
+		_session_checks += 1
+		status = _validate_status
+	elif received.begins_with("POST /api/market/server/release "):
+		_releases += 1
 	elif received.begins_with("GET /api/market/world "):
 		_world_requests += 1
 		var revision := _world_revision if _world_revision > 0 else _world_requests

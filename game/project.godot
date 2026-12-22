@@ -33,6 +33,10 @@ BlackjackGame="*res://scripts/casino/blackjack_game.gd"
 PokerGame="*res://scripts/casino/poker_game.gd"
 Context="*res://scripts/interactive/context.gd"
 
+[compression]
+
+formats/zstd/compression_level=19
+
 [debug]
 
 gdscript/warnings/untyped_declaration=2
@@ -136,4 +140,13 @@ sprint={
 rendering_device/driver.windows="d3d12"
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
+textures/webp_compression/compression_method=6
+textures/webp_compression/lossless_compression_factor=100.0
 limits/opengl/max_lights_per_object=16
+lights_and_shadows/positional_shadow/atlas_quadrant_0_subdiv=3
+lights_and_shadows/positional_shadow/atlas_quadrant_1_subdiv=3
+lights_and_shadows/positional_shadow/atlas_quadrant_3_subdiv=3
+
+[threading]
+
+worker_pool/max_threads.dedicated_server=1

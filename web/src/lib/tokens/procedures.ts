@@ -403,6 +403,154 @@ async function refundBets(
     };
 }
 
+/** The most seats one hand can settle; the poker table has five. */
+const MAX_HAND_SEATS = 10;
+
+type HandSeat = {
+    userId: string;
+    round: string;
+    amount: number;
+    earned: number;
+    chips: number;
+    newRound?: string;
+};
+
+// One seat of a hand, checked. See casinoHand.
+function handSeat(value: unknown): HandSeat {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        fail(422, "INVALID_INPUT", "Each seat is an object.");
+    const seat = value as Record<string, unknown>;
+    const amount = seat.amount === 0 ? 0 : tokenAmount(seat.amount);
+    const chips = seat.chips === 0 ? 0 : tokenAmount(seat.chips);
+    // Chips are only ever bought with what the same seat is paid here, so
+    // settling a hand can never take tokens from a balance.
+    if (chips > amount)
+        fail(422, "INVALID_AMOUNT", "A seat cannot keep more than it is paid.");
+    const round = casinoRound(seat.round);
+    const newRound = chips > 0 ? casinoRound(seat.newRound) : undefined;
+    if (newRound === round)
+        fail(422, "INVALID_INPUT", "The chips kept need a round of their own.");
+    return {
+        userId: text(seat.playerId, "Player ID"),
+        round,
+        amount,
+        earned: tokenEarned(seat.earned, amount),
+        chips,
+        newRound,
+    };
+}
+
+/**
+ * Settles a whole poker hand: every seat whose chips changed, or none of
+ * them. A game server that stops at any moment therefore leaves open either
+ * everyone's chips from before the hand or everyone's from after it, and
+ * refunding them (casinoRefund) neither makes nor loses tokens.
+ *
+ * For each seat, the player's open bets on `round` are settled for `amount`
+ * tokens (0 closes them as lost), of which `earned` are asked to count
+ * towards the lifetime total, as in tokenCredit. Then `chips` of those tokens
+ * (0 for a player who has got up) are taken again as an open bet on
+ * `newRound`. The player's session is not asked for: they were at the table,
+ * and only what they have just been paid is taken.
+ *
+ * Applied once per `requestId`, which the ledger's keys are made from.
+ *
+ * Not a ZenStack procedure: serverOperation (../market/service.ts) calls it
+ * on the internal client once it has authenticated the game server.
+ */
+export async function casinoHand(
+    client: Client,
+    args: { requestId: unknown; seats: unknown },
+    now = new Date(),
+) {
+    const requestId = text(args.requestId, "Request ID", 80);
+    const winKey = `${requestId}:win`;
+    const chipsKey = betKey(`${requestId}:chips`);
+    if (
+        !Array.isArray(args.seats) ||
+        args.seats.length < 1 ||
+        args.seats.length > MAX_HAND_SEATS
+    )
+        fail(422, "INVALID_INPUT", `A hand has 1 to ${MAX_HAND_SEATS} seats.`);
+    // Accounts are always taken in the same order, so that two hands at once
+    // wait for each other rather than deadlock.
+    const seats = args.seats
+        .map(handSeat)
+        .sort((a, b) => (a.userId < b.userId ? -1 : 1));
+    const ids = seats.map((seat) => seat.userId);
+    if (new Set(ids).size !== ids.length)
+        fail(422, "INVALID_INPUT", "A player has one seat in a hand.");
+    return client.$transaction(async (tx) => {
+        const found = await tx.user.count({ where: { id: { in: ids } } });
+        if (found !== ids.length) fail(404, "NOT_FOUND", "Player not found.");
+        const players = [];
+        // How the seats that are paid went: all are new, or all replays.
+        const paid = { fresh: 0, replayed: 0 };
+        let notOpen = 0;
+        for (const {
+            userId,
+            round,
+            amount,
+            earned,
+            chips,
+            newRound,
+        } of seats) {
+            let account = await lockAccount(tx, userId);
+            if (amount > 0) {
+                const win = await creditTokens(
+                    tx,
+                    userId,
+                    {
+                        amount,
+                        earned,
+                        reason: "casino_win",
+                        requestKey: winKey,
+                        round,
+                    },
+                    now,
+                );
+                paid[win.replayed ? "replayed" : "fresh"]++;
+                account = win;
+            } else {
+                const closed = await tx.casinoBet.deleteMany({
+                    where: { userId, round },
+                });
+                if (closed.count === 0) notOpen++;
+            }
+            if (chips > 0)
+                account = await change(
+                    tx,
+                    userId,
+                    {
+                        amount: -chips,
+                        earned: 0,
+                        reason: "casino_bet",
+                        requestKey: chipsKey,
+                    },
+                    { open: newRound },
+                );
+            players.push({
+                playerId: userId,
+                balance: account.balance,
+                lifetimeEarned: account.lifetimeEarned,
+            });
+        }
+        if (paid.fresh > 0 && paid.replayed > 0)
+            fail(
+                409,
+                "REQUEST_REUSED",
+                "Request ID was already used for different data.",
+            );
+        // A losing seat leaves nothing in the ledger, so a repeated request
+        // is known by the seats that were paid. If this is the first time,
+        // a loser whose bet is gone was refunded: the winners must not be
+        // paid with it. (A hand that pays nobody makes no tokens either way.)
+        if (paid.fresh > 0 && notOpen > 0)
+            fail(409, "BET_NOT_OPEN", "That bet has already been settled.");
+        return { players, replayed: paid.replayed > 0 };
+    });
+}
+
 /** A player's tokens. Someone who has never had any has none. */
 export async function tokenBalance(client: Client, userId: string) {
     const account = await client.tokenAccount.findUnique({

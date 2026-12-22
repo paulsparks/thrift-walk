@@ -14,8 +14,9 @@ extends Node
 ##   is not taken for the next.
 ## - The house's player: it sits in with a player who is alone, costs the
 ##   bank nothing, and leaves for a second player.
-## - A backend out of reach, slow, or refusing, and chips it took after all
-##   when they could not be bought back after a hand.
+## - A backend out of reach, slow, or refusing.
+## - Every hand is settled in one request, so that a server that stops at any
+##   moment leaves everyone's chips open from before it or from after it.
 ## - Hundreds of hands played by chance between three players: every token
 ##   is accounted for.
 ##
@@ -33,10 +34,12 @@ class Bank:
 	extends CasinoSmoke.Bank
 	## This many debits are refused before one gets through.
 	var failing_debits := 0
-	## This many credits are refused for good: there is no asking again.
-	var refused_credits := 0
-	## The next debit from this account is made, but its answer is lost.
-	var lose_debit_for := ""
+	## Hands with this account in them are refused for good.
+	var refuse_for := ""
+	## The next hand is settled, but its answer is lost.
+	var lose_hand := false
+	## The seats of every hand that was settled.
+	var hands: Array[Array] = []
 
 	func debit(
 		id: int, amount: int, reason: String, request_id: String, round_id: String = ""
@@ -45,24 +48,60 @@ class Bank:
 			failing_debits -= 1
 			calls.append("refused " + request_id)
 			return _refusal(503, "UNAVAILABLE")
-		var answer: Dictionary = await super(id, amount, reason, request_id, round_id)
-		if lose_debit_for != "" and users.get(id, "") == lose_debit_for:
-			lose_debit_for = ""
-			return _refusal(0, "UNREACHABLE")
-		return answer
+		return await super(id, amount, reason, request_id, round_id)
 
-	func credit(
-		user_id: String,
-		amount: int,
-		reason: String,
-		request_id: String,
-		counted: int = -1,
-		round_id: String = ""
-	) -> Dictionary:
-		if refused_credits > 0:
-			refused_credits -= 1
-			return _refusal(409, "TOKEN_LIMIT")
-		return await super(user_id, amount, reason, request_id, counted, round_id)
+	## As casinoHand in web/src/lib/tokens/procedures.ts: all of it or nothing.
+	func settle_hand(request_id: String, seats: Array[Dictionary]) -> Dictionary:
+		if not await _work("hand " + request_id):
+			return _refusal(0, "UNREACHABLE")
+		if failing_credits > 0:
+			failing_credits -= 1
+			return _refusal(503, "UNAVAILABLE")
+		if applied.has(request_id):
+			return _reply(_answer("", {"replayed": true}))
+		var code := _objection(seats)
+		if code != "":
+			return _refusal(409, code)
+		for seat in seats:
+			var user_id := str(seat.playerId)
+			var amount := seat.amount as int
+			var chips := seat.chips as int
+			for bet_id in _on_round(seat):
+				open.erase(bet_id)
+			balances[user_id] = balances[user_id] + amount - chips
+			earned[user_id] = (earned.get(user_id, 0) as int) + (seat.earned as int)
+			if amount > 0:
+				credits.append(
+					{"user": user_id, "amount": amount, "key": user_id + " " + request_id}
+				)
+			if chips > 0:
+				open[user_id + " " + request_id] = {
+					"user": user_id, "amount": chips, "round": seat.newRound
+				}
+		hands.append(seats)
+		applied[request_id] = _answer("")
+		if lose_hand:
+			lose_hand = false
+			return _refusal(0, "UNREACHABLE")
+		return _reply(applied[request_id])
+
+	func _objection(seats: Array[Dictionary]) -> String:
+		for seat in seats:
+			if str(seat.playerId) == refuse_for:
+				return "TOKEN_LIMIT"
+			if _on_round(seat).is_empty():
+				return "BET_NOT_OPEN"
+			if (seat.chips as int) > (seat.amount as int):
+				return "INVALID_AMOUNT"
+		return ""
+
+	## The open bets a seat's chips stand on.
+	func _on_round(seat: Dictionary) -> Array[String]:
+		var bets: Array[String] = []
+		for bet_id in open:
+			if open[bet_id].user == seat.playerId and open[bet_id].round == seat.round:
+				bets.append(bet_id)
+		return bets
 
 
 var _failed := false
@@ -95,8 +134,9 @@ func _ready() -> void:
 	await _check_all_in()
 	await _check_books()
 	await _check_late_moves()
-	await _check_kept_chips()
+	await _check_one_hand()
 	await _check_stopped()
+	await _check_request()
 	print("HOLDEM_SMOKE_PASS" if not _failed else "HOLDEM_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
 
@@ -529,17 +569,18 @@ func _check_trouble() -> void:
 	check(
 		_held("alice") + _held("bob") + _open("alice") + _open("bob") == 200, "and no token is lost"
 	)
-	# Chips that cannot be put back on the backend: the player is paid and
-	# stood up, and no chip is left that the backend does not hold.
+	# A hand that is settled, but whose answer is lost, is asked for again
+	# and changes nothing more.
 	number += 1
 	check(await _until(_dealt(number)), "another hand")
-	hand = _round()
-	_bank.failing_debits = 1
-	check(PokerGame.play(_place(hand.turn).user_id, FOLD).ok as bool, "another fold")
-	check(await _until(_paid_out), "is paid")
-	check(_seat("alice").gone and _open("alice") == 0, "alice, whose chips were refused, is up")
-	check(_open("bob") == _chips("bob"), "bob plays on with his")
-	check(_held("alice") + _held("bob") + _open("bob") == 200, "and all 200 tokens are someone's")
+	_bank.lose_hand = true
+	var settled := _bank.hands.size()
+	check(PokerGame.play(_place(_round().turn).user_id, FOLD).ok as bool, "another fold")
+	check(await _until(_paid_out) and not _bank.lose_hand, "is paid")
+	check(_bank.hands.size() == settled + 1, "once, though it was asked for twice")
+	check(_open("alice") == _chips("alice") and _open("bob") == _chips("bob"), "to the chip")
+	check(_held("alice") + _held("bob") + _open("alice") + _open("bob") == 200, "all 200 are there")
+	check(PokerGame.leave_seat("alice").ok as bool, "alice gets up")
 	# A player who has left the mall is stood up and paid.
 	check(await _until(func() -> bool: return _round() == null), "the table is cleared")
 	PokerGame.watch_players = true
@@ -618,12 +659,14 @@ func _check_all_in() -> void:
 	# up, and what she bought in with stays open, to be given back when the
 	# game server next starts.
 	check(await _until(_dealt(number + 1)), "the two play on")
-	_bank.refused_credits = 1
+	_bank.refuse_for = "alice"
 	var before := _held("alice")
 	var chips := _open("alice")
 	check(PokerGame.leave_seat("alice").ok as bool and await _until(_paid_out), "alice gets up")
 	check(_held("alice") == before and _open("alice") == chips, "unpaid, her bet is still open")
 	check(_seat("alice") == null or _seat("alice").gone, "and she is up")
+	check(_open("cat") == _chips("cat"), "cat's chips are settled without her")
+	_bank.refuse_for = ""
 	check(await _until(func() -> bool: return _round() == null), "the table is cleared")
 	check(PokerGame.leave_seat("cat").ok as bool, "cat gets up")
 	check(await _until(func() -> bool: return _banking() == 0 and _open("cat") == 0), "and is paid")
@@ -774,26 +817,70 @@ func _check_late_moves() -> void:
 	check(_held("alice") + _held("bob") == 200, "no token is lost")
 
 
-## Chips that cannot be bought back after a hand, when the backend took the
-## tokens after all (its answer was lost) and will not call them off: they
-## are given back once the player is up, not left open until a restart.
-func _check_kept_chips() -> void:
-	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
+## The server stops at any moment from the end of a hand on: what the backend
+## holds open is everyone's chips from before the hand or everyone's from
+## after it, so refunding them makes and loses nothing. So it is while a hand
+## goes on that somebody has got up from.
+func _check_one_hand() -> void:
+	_bank.balances = {"alice": 100, "bob": 100, "cat": 100}
+	await _three_play()
+	# Bob, who has put in 6, gets up: he is paid for the rest at once.
+	check(PokerGame.leave_seat("bob").ok as bool and not _round().over, "bob gets up: they go on")
+	check(await _until(func() -> bool: return _banking() == 0), "and is paid")
+	check(_held("bob") == 94 and _open("bob") == 6, "for 14, while his 6 in the pot stay open")
+	check(_refunded() == [100, 100, 100], "a stop now gives everyone what they came with")
+	_bank.hands.clear()
+	_bank.delay = 0.1
+	check(_play("f") and _round().over, "alice folds, and cat has won")
+	_bank.delay = 0.0
+	check(_refunded() == [100, 100, 100], "a stop before the hand is settled: the same")
+	check(await _until(_paid_out), "it is settled")
+	check(_bank.hands.size() == 1 and _bank.hands[0].size() == 3, "all three in one request")
+	check(_refunded() == [96, 94, 110], "and a stop now gives everyone what they have")
+	check(_open("bob") == 0, "bob's 6 are gone")
+	await _all_leave()
+	# Again, with the backend out of reach from before bob gets up until
+	# after the hand: he is paid first, and then the hand is settled.
+	await _three_play()
+	_bank.down = true
+	check(PokerGame.leave_seat("bob").ok as bool and _play("f") and _round().over, "a second hand")
+	await _wait(0.1)
+	check(_refunded() == [96, 94, 110], "nothing is settled, for anyone")
+	_bank.hands.clear()
+	_bank.down = false
+	check(await _until(_paid_out), "it is settled in the end")
+	check(_bank.hands.size() == 2 and _bank.hands[1].size() == 3, "bob, and then the hand")
+	check(_refunded() == [92, 88, 120], "to the chip")
+	await _all_leave()
+	check(_refunded() == [92, 88, 120], "300 tokens in all")
+
+
+## Alice, bob and cat sit down with 20 each, and bet 4, 6 and 8 before the
+## flop: it is alice's move.
+func _three_play() -> void:
+	PokerGame.set("_button", Poker.SEATS - 1)
 	await _sit("alice", 20)
-	await _sit("bob", 20)
-	var number := _number() + 1
-	check(await _until(_dealt(number)), "a hand for kept chips")
-	_bank.lose_debit_for = "alice"
-	_bank.refused_voids = 1
-	check(PokerGame.play(_place(_round().turn).user_id, FOLD).ok as bool, "a fold")
-	check(await _until(_paid_out), "the hand is paid")
-	check(_seat("alice").gone and _bank.lose_debit_for == "", "alice's chips are refused: up")
-	check(await _until(func() -> bool: return _bank.refused_voids == 0), "the bank keeps them")
-	check(await _until(func() -> bool: return _open("alice") == 0), "and then gives them back")
-	check(_held("alice") + _held("bob") + _open("bob") == 200, "every token is someone's")
-	check(PokerGame.leave_seat("bob").ok as bool, "bob gets up")
+	_bank.delay = 0.05
+	(func() -> void: await _sit("bob", 20)).call()
+	(func() -> void: await _sit("cat", 20)).call()
+	_bank.delay = 0.0
+	check(await _until(_dealt(_number() + 1)) and _round().dealt[2], "three are dealt a hand")
+	check(_play("r r r") and _round().turn == 0, "and bet")
+
+
+func _all_leave() -> void:
+	for user_id: String in _users:
+		PokerGame.leave_seat(user_id)
 	check(await _until(func() -> bool: return _settled() and _round() == null), "table cleared")
-	check(_held("alice") + _held("bob") == 200, "and all 200 are back with them")
+
+
+## What alice, bob and cat would have if the server stopped now and the next
+## one refunded every bet left open.
+func _refunded() -> Array[int]:
+	var all: Array[int] = []
+	for user_id: String in _users:
+		all.append(_held(user_id) + _open(user_id))
+	return all
 
 
 func _check_stopped() -> void:
@@ -814,3 +901,50 @@ func _check_stopped() -> void:
 	await _bank.refund_round()
 	check(_held("alice") == 80 + alice, "alice has what she had after the first hand")
 	check(_held("bob") == 80 + bob, "and so has bob: the unfinished hand does not count")
+
+
+# --- What the backend is sent ------------------------------------------------------------
+
+
+## The one request a hand is settled with (Tokens.settle_hand), to a stand-in
+## for the backend that does not answer the first time it is asked.
+func _check_request() -> void:
+	var base_url := Api.base_url
+	var server := TCPServer.new()
+	check(server.listen(0, "127.0.0.1") == OK, "the stand-in backend starts")
+	Api.base_url = "http://127.0.0.1:%d" % server.get_local_port()
+	Tokens.retry_seconds = 0.05
+	var seats: Array[Dictionary] = [
+		{"playerId": "alice", "round": "r1", "amount": 28, "earned": 8, "chips": 28},
+		{"playerId": "bob", "round": "r2", "amount": 0, "earned": 0, "chips": 0},
+	]
+	seats[0]["newRound"] = "r3"
+	var results: Array[Dictionary] = []
+	(func() -> void: results.append(await Tokens.settle_hand("hand-1", seats))).call()
+	var calling := Tokens.get("_calling") as Dictionary
+	check(calling.has("alice") and calling.has("bob"), "their other calls wait for it")
+	var sent: Array[String] = []
+	for reply: String in ["503 Service Unavailable", "200 OK"]:
+		check(await _until(server.is_connection_available), "the backend is asked")
+		var connection := server.take_connection()
+		var received := ""
+		while not received.ends_with("}") and connection.poll() == OK:
+			if connection.get_available_bytes() > 0:
+				received += connection.get_utf8_string(connection.get_available_bytes())
+			await get_tree().process_frame
+		sent.append(received)
+		var answer := '{"players":[{"playerId":"alice","balance":9,"lifetimeEarned":9}]}'
+		var head := "HTTP/1.1 %s\r\nContent-Type: application/json\r\n" % reply
+		head += "Content-Length: %d\r\nConnection: close\r\n\r\n" % answer.length()
+		connection.put_data((head + answer).to_utf8_buffer())
+		await _wait(0.1)
+		connection.disconnect_from_host()
+	check(await _until(func() -> bool: return results.size() == 1), "and answers")
+	check(results[0].ok as bool and calling.is_empty(), "the hand is settled")
+	check(sent[0].begins_with("POST /api/market/server/casino-hand "), "by the hand's own request")
+	var body := sent[0].get_slice("\r\n\r\n", 1)
+	check(sent[1].get_slice("\r\n\r\n", 1) == body, "asked again as it was")
+	check(body.contains('"requestId":"hand-1"'), "under its ID")
+	check(body.contains('"amount":28,') and body.contains('"newRound":"r3"'), "to the chip")
+	server.stop()
+	Api.base_url = base_url

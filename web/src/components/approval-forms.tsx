@@ -26,17 +26,24 @@ export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
                     id="approval-code"
                     name="code"
                     type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]{6}"
+                    inputMode="text"
+                    // Spaces, dashes and lower case are fine: the server
+                    // tidies the code (lib/approval.ts, normalizeCode).
+                    pattern="[A-Za-z0-9\s\p{Pd}]{6,30}"
+                    title="10 letters and digits (older codes are six digits)"
                     minLength={6}
-                    maxLength={6}
+                    maxLength={30}
+                    autoCapitalize="characters"
+                    autoCorrect="off"
+                    spellCheck={false}
                     autoComplete="one-time-code"
                     aria-describedby="approval-code-hint"
-                    className="input h-14 w-full border-base-content/70 text-center font-sign text-2xl tracking-[0.5em]"
+                    className="input h-14 w-full border-base-content/70 text-center font-sign text-2xl uppercase tracking-[0.15em]"
                     required
                 />
                 <p id="approval-code-hint" className="text-sm opacity-80">
-                    Six digits.
+                    10 letters and digits. Older codes are six digits. Capitals,
+                    spaces and dashes don&apos;t matter.
                 </p>
             </div>
             <FormError message={error} />
@@ -102,7 +109,7 @@ function ApprovalCodeRow({ code, isNew }: { code: string; isNew: boolean }) {
     return (
         <li className="border-base-content/20 border-t-2 py-3 first:border-t-0">
             <form action={remove} className="flex flex-wrap items-center gap-2">
-                <code className="mr-auto select-all font-sign text-2xl font-bold tracking-[0.25em] tabular-nums">
+                <code className="mr-auto select-all font-sign text-2xl font-bold tracking-[0.15em] tabular-nums">
                     {code}
                 </code>
                 {isNew && (
@@ -158,9 +165,10 @@ export function ApprovalCodes({ codes }: { codes: string[] }) {
                     </h2>
                     <p className="mt-2 opacity-80">
                         New accounts can&apos;t enter until they redeem one of
-                        these six-digit codes, which the sign-up and approval
-                        pages call an invite code. Each code approves one
-                        account and stays valid until it is used or deleted.
+                        these codes, which the sign-up and approval pages call
+                        an invite code. New codes are 10 letters and digits.
+                        Each code approves one account and stays valid until it
+                        is used or deleted.
                     </p>
                 </div>
                 <form action={action}>

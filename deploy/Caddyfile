@@ -16,8 +16,13 @@
 		defer
 	}
 
-	# Do not cache old game exports across deployments.
-	@game_assets path /game/*
+	# Do not cache old game exports across deployments. Files with a hash of
+	# their contents in their name never change; the web app has browsers keep
+	# those (web/next.config.ts).
+	@game_assets {
+		path /game/*
+		not path_regexp ^/game/index\.[0-9a-f]{12}\.
+	}
 	header @game_assets Cache-Control "no-cache"
 
 	# Only Compose's internal health probe needs this endpoint.

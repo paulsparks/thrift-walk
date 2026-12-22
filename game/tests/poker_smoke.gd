@@ -431,6 +431,10 @@ func _check_all_in() -> void:
 	# With a third player the blind is still 2 to everyone else.
 	hand = _deal([20, 20, 1], 0, "Ks Kh As Ah Qs Qh 2d 7c 9h Jd 3s")
 	check(hand.turn == 0 and hand.to_call(0) == 2, "a short big blind is still a blind of 2")
+	# Until only the two blinds are left, at 1 each: nothing more to ask.
+	check(_play(hand, "f") and hand.over and hand.shown, "the small blind has matched it")
+	check(hand.paid == PackedInt32Array([0, 1, 1]), "for 1 each")
+	check(hand.stacks == PackedInt32Array([20, 19, 2]), "and the aces win the pot of 2")
 
 
 ## A player who gets up gives up their hand, whoever's turn it is.

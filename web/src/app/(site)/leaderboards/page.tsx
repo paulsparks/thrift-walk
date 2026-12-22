@@ -162,7 +162,7 @@ export default async function Leaderboards() {
             <PageHero
                 eyebrow="High scores"
                 title="Leaderboards"
-                lead="The top 10 players by level, scans and tokens, the busiest stalls and the most wanted items. Counted fresh every time you load the page."
+                lead="The top 10 players by level, scans and tokens, the busiest stalls and the most wanted items. Updated every few seconds."
             />
 
             <TopPlayers board={levels} />

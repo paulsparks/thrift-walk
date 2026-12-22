@@ -693,7 +693,7 @@ func _new_store() -> void:
 	name_field.max_length = 120
 	button("Create store", func() -> void: _create_store(name_field.text), null, false, true)
 	button("Back", refresh_inventory)
-	name_field.grab_focus()
+	WebPrompt.focus(name_field)
 
 
 func _create_store(store_name: String) -> void:

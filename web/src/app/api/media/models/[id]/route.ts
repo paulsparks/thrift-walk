@@ -1,5 +1,5 @@
 import { db } from "@/lib/db";
-import { readScanAsset } from "@/lib/scan-storage";
+import { scanAssetResponse } from "@/lib/scan-storage";
 
 export const runtime = "nodejs";
 
@@ -20,17 +20,12 @@ export async function GET(
     });
     if (!scan?.glbPath)
         return new Response("Model unavailable", { status: 404 });
-    const asset = await readScanAsset(
+    const response = await scanAssetResponse(
+        req,
         id,
         scan.glbPath,
         new URL(req.url).searchParams.get("preview") === "1",
+        { "X-Content-Type-Options": "nosniff" },
     );
-    if (!asset) return new Response("Model unavailable", { status: 404 });
-    return new Response(asset.data, {
-        headers: {
-            "Content-Type": asset.contentType,
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "no-store",
-        },
-    });
+    return response ?? new Response("Model unavailable", { status: 404 });
 }

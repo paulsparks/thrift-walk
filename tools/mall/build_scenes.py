@@ -229,6 +229,36 @@ def water_material() -> str:
             "shader_parameter/ripples": 'ExtResource("2")',
             "shader_parameter/ripple_size": num(L.WATER_EXTENT),
             "shader_parameter/glow": num(surface.emission),
+            "shader_parameter/landings": "Vector2({}, {})".format(
+                *(num(fall[1]) for fall in L.FOUNTAIN_FALLS)
+            ),
+        },
+    )
+
+
+def carpet_material() -> str:
+    """The casino's carpet as the editor shows it; MallFinish adds the pile."""
+    repeat = num(1 / L.CASINO_CARPET_EXTENT)
+    return resource(
+        "StandardMaterial3D",
+        [("Texture2D", TEXTURES + "casino_carpet.png")],
+        {
+            "resource_name": quote("carpet_casino"),
+            "albedo_texture": 'ExtResource("1")',
+            "uv1_scale": f"Vector3({repeat}, {repeat}, {repeat})",
+            "texture_filter": "5",
+        },
+    )
+
+
+def bulb_material() -> str:
+    return resource(
+        "ShaderMaterial",
+        [("Shader", "res://resources/shaders/bulbs.gdshader")],
+        {
+            "resource_name": quote("bulbs"),
+            "shader": 'ExtResource("1")',
+            "shader_parameter/width": num(L.BULB_STRIP),
         },
     )
 
@@ -243,6 +273,8 @@ def write_materials() -> set[str]:
         if surface.detail
     }
     texts["water"] = water_material()
+    texts["carpet_casino"] = carpet_material()
+    texts["bulbs"] = bulb_material()
     for stale in folder.glob("*.tres"):
         if stale.stem not in texts:
             stale.unlink()
@@ -320,6 +352,71 @@ def prop(model: str, root_name: str) -> Scene:
     scene.node("Model", parent=".", instance=MODELS + model + ".glb")
     body = scene.node("Body", "StaticBody3D", ".")
     scene.colliders(model, body)
+    return scene
+
+
+def shader_material(scene: Scene, shader: str, **params: str) -> str:
+    return scene.sub(
+        "ShaderMaterial",
+        {
+            "shader": scene.ext("Shader", f"res://resources/shaders/{shader}.gdshader"),
+            **{f"shader_parameter/{key}": value for key, value in params.items()},
+        },
+    )
+
+
+def open_cylinder(scene: Scene, top: float, bottom: float, height: float, rings: int):
+    """A round sheet with nothing at either end. Its v runs from the top (0) to
+    the bottom (0.5): Godot keeps the other half of the texture for the ends."""
+    return scene.sub(
+        "CylinderMesh",
+        {
+            "top_radius": num(top),
+            "bottom_radius": num(bottom),
+            "height": num(height),
+            "radial_segments": str(L.FOUNTAIN_SEGMENTS),
+            "rings": str(rings),
+            "cap_top": "false",
+            "cap_bottom": "false",
+        },
+    )
+
+
+def fountain() -> Scene:
+    """The fountain, with the water falling from basin to basin."""
+    scene = prop("fountain", "Fountain")
+    for index, (lip, landing, top, bottom) in enumerate(L.FOUNTAIN_FALLS, start=1):
+        scene.node(
+            f"Fall{index}",
+            "MeshInstance3D",
+            ".",
+            transform=transform(0, (top + bottom) / 2, 0),
+            cast_shadow="0",
+            mesh=open_cylinder(scene, lip, landing, top - bottom, 8),
+            surface_material_override__0=shader_material(
+                scene,
+                "falling_water",
+                lip=num(lip),
+                landing=num(landing),
+                streaks=num(round(64 * lip)),
+            ),
+        )
+    return scene
+
+
+def arcade_cabinet() -> Scene:
+    """An arcade cabinet with a game running on its screen."""
+    scene = prop("arcade_cabinet", "ArcadeCabinet")
+    width, height = L.ARCADE_SCREEN_SIZE
+    scene.node(
+        "Screen",
+        "MeshInstance3D",
+        ".",
+        transform=transform(*L.ARCADE_SCREEN),
+        cast_shadow="0",
+        mesh=scene.sub("QuadMesh", {"size": f"Vector2({num(width)}, {num(height)})"}),
+        surface_material_override__0=shader_material(scene, "arcade_screen"),
+    )
     return scene
 
 
@@ -467,6 +564,7 @@ def slot_machine() -> Scene:
         window_size=f"Vector2({num(L.SLOT_WINDOW_SIZE[0])}, {num(L.SLOT_WINDOW_SIZE[1])})",
     )
     scene.node("Model", parent=".", instance=MODELS + "slot_machine.glb")
+    scene.node("Lights", parent=".", instance=MODELS + "slot_lights.glb")
     body = scene.node("Body", "StaticBody3D", ".")
     scene.colliders("slot_machine", body)
     scene.node("Panel", parent=body, instance=MODELS + "slot_panel.glb")
@@ -651,6 +749,23 @@ def card_table(game: str) -> Scene:
     return scene
 
 
+def _table_lamp(scene, lights, name, x, z, energy="2.3", reach="2.6", up=1.5) -> None:
+    """A lamp low over a table: a pool of light on the cloth and the carpet
+    round it. No shadows: the room's one shadow light is over the roulette
+    table. An omni light, like every other in the mall: with a spotlight about,
+    the browser has to prepare every material a second time (see Loading time
+    in the README)."""
+    scene.node(
+        name,
+        "OmniLight3D",
+        lights,
+        transform=transform(x, L.CARD_TABLE_TOP + up, z),
+        light_color=color(L.PALETTE["neutral"]),
+        light_energy=energy,
+        omni_range=reach,
+    )
+
+
 def casino(scene: Scene, lights: str) -> None:
     """Adds the casino beyond the lobby's front wall to the map."""
     scene.node(
@@ -659,6 +774,7 @@ def casino(scene: Scene, lights: str) -> None:
         instance=MODELS + "casino_shell.glb",
         groups=[BATCH_REGION],
     )
+    scene.node("CasinoLights", parent=".", instance=MODELS + "casino_lights.glb")
     body = scene.node("CasinoBody", "StaticBody3D", ".")
     scene.colliders("casino_shell", body)
 
@@ -683,7 +799,7 @@ def casino(scene: Scene, lights: str) -> None:
         lights,
         transform=transform(0, 3.6, z0 + 2.0),
         light_color=warm,
-        light_energy="0.5",
+        light_energy="0.3",
         omni_range="6.0",
     )
     scene.node(
@@ -704,7 +820,7 @@ def casino(scene: Scene, lights: str) -> None:
             groups=["mall_pulse"],
             transform=transform(side * 6.4, 2.4, 16.0),
             light_color=color(L.PALETTE["secondary"]),
-            light_energy="0.5",
+            light_energy="0.8",
             omni_range="5.5",
         )
 
@@ -726,6 +842,8 @@ def casino(scene: Scene, lights: str) -> None:
         instance=CASINO + "roulette_table.tscn",
         transform=transform(tx, ty, tz, tyaw),
     )
+    # A lamp over the wheel and the betting layout, like the card tables' below.
+    _table_lamp(scene, lights, "CasinoRoulette", tx, tz, energy="1.4", reach="3.2")
     for name, place in (
         ("Baccarat", L.BACCARAT_TABLE),
         ("Blackjack", L.BLACKJACK_TABLE),
@@ -738,17 +856,14 @@ def casino(scene: Scene, lights: str) -> None:
             instance=CASINO + f"{name.lower()}_table.tscn",
             transform=transform(x, y, z, yaw),
         )
-        # A lamp over the cloth. No shadows: the room's one shadow light is
-        # over the roulette table.
-        scene.node(
-            f"Casino{name}",
-            "OmniLight3D",
-            lights,
-            transform=transform(x, 3.2, z - 0.4),
-            light_color=warm,
-            light_energy="0.7",
-            omni_range="4.5",
-        )
+        # (The tables are turned half way round.)
+        if name == "Poker":
+            _table_lamp(scene, lights, "CasinoPoker", x, z - 0.4)
+        else:
+            # Right below the board that hangs there: from in front of it, the
+            # lamp would wash out what is written on it.
+            under = z - L.CARD_SIGN[2]
+            _table_lamp(scene, lights, f"Casino{name}", x, under, reach="2.4", up=1.3)
     for index, (x, z) in enumerate(L.CASINO_PALMS, start=1):
         scene.node(
             f"Palm{index}",
@@ -809,7 +924,7 @@ def mall() -> Scene:
 
     lights = scene.node("Lights", "Node3D", ".")
     warm = color(L.PALETTE["neutral"])
-    for index, (x, z) in enumerate(((-5.5, 4.5), (5.5, 4.5), (0.0, -4.5)), start=1):
+    for index, (x, z) in enumerate(L.LOBBY_LIGHTS, start=1):
         scene.node(
             f"Lobby{index}",
             "OmniLight3D",
@@ -904,10 +1019,17 @@ def mall() -> Scene:
             instance=PROPS + "bench.tscn",
             transform=transform(x, 0, z, yaw),
         )
+    # Runs the games on the cabinets' screens.
+    arcades = scene.node(
+        "Arcades",
+        "Node3D",
+        lobby,
+        script=scene.ext("Script", "res://scripts/world/arcade_row.gd"),
+    )
     for index, (x, z, yaw) in enumerate(L.LOBBY_ARCADES, start=1):
         scene.node(
             f"Arcade{index}",
-            parent=lobby,
+            parent=arcades,
             instance=PROPS + "arcade_cabinet.tscn",
             transform=transform(x, 0, z, yaw),
         )
@@ -971,12 +1093,9 @@ def main() -> None:
     )
     stall_sign().write(GAME / "scenes/objects/store/stall_sign.tscn")
     stall().write(GAME / "scenes/objects/store/stall.tscn")
-    for model, root in (
-        ("fountain", "Fountain"),
-        ("palm_planter", "PalmPlanter"),
-        ("bench", "Bench"),
-        ("arcade_cabinet", "ArcadeCabinet"),
-    ):
+    fountain().write(GAME / "scenes/objects/mall/fountain.tscn")
+    arcade_cabinet().write(GAME / "scenes/objects/mall/arcade_cabinet.tscn")
+    for model, root in (("palm_planter", "PalmPlanter"), ("bench", "Bench")):
         prop(model, root).write(GAME / f"scenes/objects/mall/{model}.tscn")
     slot_machine().write(GAME / "scenes/objects/casino/slot_machine.tscn")
     roulette_table().write(GAME / "scenes/objects/casino/roulette_table.tscn")

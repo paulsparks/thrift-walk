@@ -67,8 +67,8 @@ func _check_unit() -> void:
 	unit.queue_free()
 
 
-## What the batcher must not touch: anything the player can interact with
-## (ObjectHighlight swaps its materials), and a unit that is already batched.
+## What the batcher must not take apart: a model the player can interact with
+## (ObjectHighlight looks for it there), and a unit that is already batched.
 func _check_left_alone() -> void:
 	var root := Node3D.new()
 	add_child(root)
@@ -77,10 +77,10 @@ func _check_left_alone() -> void:
 	root.add_child(body)
 	var grey := Color(0.5, 0.5, 0.5)
 	var held := _box(body, Vector3.ZERO, [_material(grey, 0.5), _material(Color.WHITE, 0.5)])
-	var mesh := held.mesh
 	var free := _box(root, Vector3(3, 0, 0), [_material(grey, 0.5), _material(Color.WHITE, 0.5)])
-	check(StaticBatcher.batch(root) == 1, "only the scenery is merged")
-	check(held.mesh == mesh and held.visible, "an interactable model is left as it was")
+	check(StaticBatcher.batch(root) == 2, "both models are merged")
+	check(held.visible and held.mesh.get_surface_count() == 1, "an interactable one in place")
+	check(not body.has_node("StaticBatch"), "and not with anything else")
 	check(free.mesh.get_surface_count() == 1 and free.visible, "a lone model is merged in place")
 	check(_triangles(free.mesh) == 24, "with all its triangles")
 	check(StaticBatcher.batch(root) == 0, "batching twice changes nothing more")
@@ -128,8 +128,10 @@ func _check_mall() -> void:
 		var material := stalls.mesh.surface_get_material(surface) as BaseMaterial3D
 		if material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
 			unlit += 1
-			check(not material.vertex_color_use_as_albedo, "a glow keeps its own colour")
-	check(unlit >= 2, "the stalls' light panels and neon are unlit: %d" % unlit)
+	check(unlit == 1, "the stalls' light panels and neon are unlit, in one draw: %d" % unlit)
+	var shadow := mall.get_node("Stalls/StaticShadow") as MeshInstance3D
+	check(_triangles(shadow.mesh) == _triangles(stalls.mesh), "and all of it casts a shadow")
+	check(shadow.mesh.get_surface_count() == 1, "in one draw")
 	mall.queue_free()
 
 
@@ -160,9 +162,8 @@ func _check_region() -> void:
 	region.queue_free()
 
 
-## A material that only glows is drawn unlit, as bright as its glow, and two
-## glows are never merged into one tinted material (a vertex cannot be
-## brighter than white).
+## A material that only glows is drawn unlit, as bright as its glow, also when
+## several are merged (a vertex alone cannot be brighter than white).
 func _check_glow() -> void:
 	var root := Node3D.new()
 	add_child(root)
@@ -181,12 +182,12 @@ func _check_glow() -> void:
 	check(a != c, "and another glow another")
 	check(first.mesh.surface_get_material(1) == lit, "a lit material is left as it is")
 	StaticBatcher.batch(root)
-	for node: Node in root.find_children("*", "MeshInstance3D", true, false):
-		var mesh := (node as MeshInstance3D).mesh
-		for surface in mesh.get_surface_count():
-			var material := mesh.surface_get_material(surface) as BaseMaterial3D
-			if material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
-				check(not material.vertex_color_use_as_albedo, "a glow is never tinted")
+	check(second.mesh.get_surface_count() == 1, "two glows are merged")
+	var both := second.mesh.surface_get_material(0) as BaseMaterial3D
+	var brightest := 0.0
+	for tint: Color in second.mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]:
+		brightest = maxf(brightest, tint.r * both.albedo_color.r)
+	check(absf(brightest - a.albedo_color.r) < 0.01, "and stay as bright: %f" % brightest)
 	root.queue_free()
 
 

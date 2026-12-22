@@ -58,6 +58,8 @@ const SCRIPT := """
 })();
 """
 
+## Whether the game is running in a browser. Tests on a computer set it.
+static var in_browser := OS.has_feature("web")
 static var _bridge: JavaScriptObject
 # The field being typed into, and the callback the page calls when done.
 static var _field: LineEdit
@@ -67,17 +69,30 @@ static var _cancelled: Callable
 
 ## Whether text boxes need this (touch controls in a browser).
 static func needed() -> bool:
-	return OS.has_feature("web") and InputMode.touch
+	return in_browser and InputMode.touch
 
 
 ## Makes `field` open the HTML text field when it is tapped. `action` labels
 ## the button that accepts the text; `cancelled` is called if the player
 ## backs out.
 static func attach(field: LineEdit, action: String, cancelled: Callable = Callable()) -> void:
+	if needed():
+		# The game's own text box must never take the keyboard focus: while it
+		# has it, the engine keeps pulling the browser's focus back to itself,
+		# away from the HTML field, and what is typed there is lost. A tap gives
+		# focus before `gui_input` is sent, so `_tapped` is too late to stop it.
+		field.focus_mode = Control.FOCUS_NONE
 	field.gui_input.connect(
 		func(event: InputEvent) -> void: _tapped(field, event, action, cancelled)
 	)
 	field.tree_exiting.connect(func() -> void: close(field))
+
+
+## Puts the keyboard focus in `field` when its form opens, except where it is
+## typed in the HTML text field (see `attach`).
+static func focus(field: LineEdit) -> void:
+	if not needed():
+		field.grab_focus()
 
 
 static func _tapped(
@@ -85,9 +100,7 @@ static func _tapped(
 ) -> void:
 	if not needed() or not event is InputEventMouseButton:
 		return
-	# The game's own text box must not take the keyboard focus: while it has
-	# it, the engine keeps pulling the browser's focus back to itself, away
-	# from the HTML field. So the tap stops here.
+	# The text box itself does nothing with the tap (see `attach`).
 	field.accept_event()
 	var tap := event as InputEventMouseButton
 	# Opened as the finger lifts, the only moment a browser lets a page bring

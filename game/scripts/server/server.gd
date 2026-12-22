@@ -1,12 +1,15 @@
 extends Node
 signal connection_error(message: String)
 signal entered_world
-## Server only: this player's client has loaded the mall and their body is in it.
+## Server only: this player's client has loaded the mall and their body is in it,
+## or it is back after a time in which it may have missed messages (_catch_up).
+## Whoever keeps something a player has to know tells them now.
 signal player_entered(id: int)
 signal placement_result(result: Dictionary)
 const PORT := 8080
 const PLAYER_SCENE := preload("res://scenes/objects/player/player.tscn")
 const PacketGuard := preload("res://scripts/server/packet_guard.gd")
+const Snapshots := preload("res://scripts/server/snapshots.gd")
 const PLAYER_NODE_PREFIX := "Player_"
 const WORLD_SCENE := "res://scenes/maps/retro_mall.tscn"
 # Must match WORLD_ID in web/src/lib/market/validation.ts.
@@ -26,30 +29,22 @@ const SESSION_RETRY_MS := 5000
 # this long is taken for dead when its account joins again: a phone that lost
 # its signal leaves its socket open here for minutes.
 const SILENT_MS := 10000
-# Every player's state is sent to everyone at least this often, in physics
-# ticks. In between, a player who has not moved is only sent to themselves.
-const STATE_REFRESH_TICKS := 60
-# One player in a state snapshot: INTS whole numbers (peer id, the last input
-# the server simulated, flags) and FLOATS numbers (position, velocity, yaw, pitch).
-const STATE_INTS := 3
-const STATE_FLOATS := 8
-const STATE_ON_FLOOR := 1
-const STATE_CROUCHED := 2
+# A client that has sent nothing for this many physics ticks is not reading
+# either: a browser tab in the background runs no frames. The browser goes on
+# receiving into a buffer of 64 KiB, and once that is full every message is
+# lost, reliable ones too. Even a player standing still sends ten times in this
+# long (PlayerController.IDLE_SEND_TICKS). Counted in ticks, not in time, so
+# that a server that hangs for a moment does not take everyone for quiet.
+const QUIET_TICKS := 60
+# How long a player who is told why they are disconnected stays connected, so
+# that the message reaches them.
+const FAREWELL_SECONDS := 0.5
 
 
 class PlayerSpawn:
 	var peer_id: int
 	var position: Vector3
 	var display_name: String
-
-
-## Where one player is this tick, on its way to the clients (see sync_player),
-## or several players' states one after another.
-class PlayerState:
-	var ints: PackedInt32Array
-	var floats: PackedFloat32Array
-	## Differs from what everyone was last sent.
-	var changed := false
 
 
 var account_id := ""
@@ -74,11 +69,8 @@ var _next_stall_check := 0
 # from since. Nobody can join while it is away, so no stall's grace runs out.
 var _backend_away := false
 var _probing := false
-# Dedicated server only: this tick's player states by peer id, what was last
-# sent to everyone, and whether the next snapshot must carry every player.
-var _tick_states: Dictionary[int, PlayerState] = {}
-var _sent_states: Dictionary[int, PlayerState] = {}
-var _send_all_states := true
+# Dedicated server only: where the players are, on its way to the clients.
+var _snapshots := Snapshots.new()
 # Initialized at construction so it is valid before any autoload's _ready.
 var _dedicated := OS.has_feature("dedicated_server") or "--server" in OS.get_cmdline_user_args()
 
@@ -236,19 +228,53 @@ func admitted(id: int) -> bool:
 
 ## Whether this peer's socket is connected and open.
 func _open(id: int) -> bool:
-	if not multiplayer.has_multiplayer_peer() or not id in multiplayer.get_peers():
+	var peer := multiplayer.multiplayer_peer
+	var guard := peer as PacketGuard
+	var transport := guard.transport if guard != null else peer as WebSocketMultiplayerPeer
+	if transport == null or not id in multiplayer.get_peers():
 		return false
-	var transport := multiplayer.multiplayer_peer as WebSocketMultiplayerPeer
-	if multiplayer.multiplayer_peer is PacketGuard:
-		transport = (multiplayer.multiplayer_peer as PacketGuard).transport
-	var socket := transport.get_peer(id) if transport != null else null
+	var socket := transport.get_peer(id)
 	return socket != null and socket.get_ready_state() == WebSocketPeer.STATE_OPEN
 
 
 ## Notes that this player just sent something.
 func heard(id: int) -> void:
-	if _identities.has(id):
-		_identities[id].heard = Time.get_ticks_msec()
+	if not _identities.has(id):
+		return
+	var was_quiet := _quiet(id)
+	_identities[id].heard = Time.get_ticks_msec()
+	_identities[id].heard_tick = Engine.get_physics_frames()
+	if was_quiet and (_identities[id].ready as bool) and _players.has(id) and _open(id):
+		_catch_up(id)
+
+
+## Whether this player's client has stopped sending, and so reading. One that
+## has not begun yet is not quiet.
+func _quiet(id: int) -> bool:
+	var tick := Engine.get_physics_frames()
+	var last: int = (_identities[id] as Dictionary).get("heard_tick", tick)
+	return tick - last > QUIET_TICKS
+
+
+## Server only: this player's client reads again after a while in which it did
+## not, and any message sent meanwhile may be lost. Tells it how things stand.
+## (What was said in the chat is not repeated: the server does not keep it.)
+func _catch_up(id: int) -> void:
+	_players_here.rpc_id(id, PackedInt32Array(_players.keys()))
+	_send_players(id)
+	if Market.revision >= 0:
+		world_changed.rpc_id(id, Market.revision)
+	player_entered.emit(id)
+
+
+## Sends this player everyone in the mall, and where they are.
+func _send_players(id: int) -> void:
+	# The next snapshot carries those who are standing still as well.
+	_snapshots.refresh()
+	for peer_id in _players:
+		_spawn_player.rpc_id(
+			id, peer_id, _players[peer_id].global_position, _players[peer_id].display_name
+		)
 
 
 ## Makes sure no other connection is playing as this account. A live one stays,
@@ -261,7 +287,7 @@ func _make_room(user_id: String) -> bool:
 		var silent := (
 			Time.get_ticks_msec() - ((_identities[other] as Dictionary).get("heard", 0) as int)
 		)
-		if _open(other) and silent < SILENT_MS:
+		if _open(other) and silent < SILENT_MS and not _leaving(other):
 			return false
 		if multiplayer.has_multiplayer_peer() and other in multiplayer.get_peers():
 			(multiplayer as SceneMultiplayer).disconnect_peer(other)
@@ -285,66 +311,30 @@ func sync_player(
 	crouched: bool,
 	sequence: int
 ) -> void:
-	var state := PlayerState.new()
-	state.ints = PackedInt32Array(
-		[id, sequence, (STATE_ON_FLOOR if on_floor else 0) | (STATE_CROUCHED if crouched else 0)]
-	)
-	state.floats = PackedFloat32Array(
-		[position.x, position.y, position.z, velocity.x, velocity.y, velocity.z, yaw, pitch]
-	)
-	var sent: PlayerState = _sent_states.get(id)
-	# The sequence moves on every tick; only its owner needs it.
-	state.changed = sent == null or sent.ints[2] != state.ints[2] or sent.floats != state.floats
-	_tick_states[id] = state
+	_snapshots.note(id, position, velocity, yaw, pitch, on_floor, crouched, sequence)
 
 
 func _physics_process(_delta: float) -> void:
-	if _tick_states.is_empty():
+	if _snapshots.is_empty():
 		return
 	if multiplayer.has_multiplayer_peer() and multiplayer.is_server():
 		_send_states()
-	_tick_states.clear()
+	_snapshots.finish()
 
 
-## Sends this tick's player states. A player who moved, turned or changed
-## stance goes to everyone. One who did not goes only to their own client,
-## which needs to hear which of its inputs the server has got to. Mostly a
-## mall is people standing and looking, so this is most of the traffic saved.
+## Sends each client this tick's player states, as far as it needs them. One
+## that is not reading gets none: they would fill its buffer, and the messages
+## that must not be lost with them.
 func _send_states() -> void:
-	var shared := _shared_states()
+	_snapshots.start(Engine.get_physics_frames())
 	for peer in ready_peers():
-		var states := _states_for(peer, shared)
+		if _quiet(peer):
+			continue
+		var player: PlayerController = _players.get(peer)
+		var has_input := player != null and player._move_input != Vector2.ZERO
+		var states := _snapshots.for_client(peer, has_input)
 		if not states.ints.is_empty():
 			_player_states.rpc_id(peer, states.ints, states.floats)
-
-
-## The states every client is sent this tick, one after another: the players
-## who changed, or all of them when it is time to send everything again.
-func _shared_states() -> PlayerState:
-	var everyone := _send_all_states or Engine.get_physics_frames() % STATE_REFRESH_TICKS == 0
-	_send_all_states = false
-	var shared := PlayerState.new()
-	for id: int in _tick_states:
-		var state := _tick_states[id]
-		if state.changed or everyone:
-			state.changed = true
-			shared.ints.append_array(state.ints)
-			shared.floats.append_array(state.floats)
-			_sent_states[id] = state
-	return shared
-
-
-## What one client is sent: the shared states, and its own if not among them.
-func _states_for(peer: int, shared: PlayerState) -> PlayerState:
-	var own: PlayerState = _tick_states.get(peer)
-	if own == null or own.changed:
-		return shared
-	var states := PlayerState.new()
-	states.ints = shared.ints.duplicate()
-	states.floats = shared.floats.duplicate()
-	states.ints.append_array(own.ints)
-	states.floats.append_array(own.floats)
-	return states
 
 
 ## Whether this peer is an admitted player with a body in the mall.
@@ -391,8 +381,8 @@ func ready_peers() -> Array[int]:
 	return peers
 
 
-## Where the players are: STATE_INTS entries of `ints` and STATE_FLOATS of
-## `floats` for each player in the snapshot (see sync_player for the layout).
+## Where the players are: INTS entries of `ints` and FLOATS of `floats` for
+## each player in the snapshot (see snapshots.gd for the layout).
 @rpc("authority", "unreliable_ordered")
 func _player_states(ints: PackedInt32Array, floats: PackedFloat32Array) -> void:
 	# Snapshots may race reliable spawn/despawn messages. The autoload always
@@ -401,26 +391,30 @@ func _player_states(ints: PackedInt32Array, floats: PackedFloat32Array) -> void:
 		return
 	var world := current_world()
 	@warning_ignore("integer_division")
-	var count := ints.size() / STATE_INTS
-	if world == null or ints.size() != count * STATE_INTS or floats.size() != count * STATE_FLOATS:
+	var count := ints.size() / Snapshots.INTS
+	if (
+		world == null
+		or ints.size() != count * Snapshots.INTS
+		or floats.size() != count * Snapshots.FLOATS
+	):
 		return
 	for index in count:
-		var at := index * STATE_INTS
+		var at := index * Snapshots.INTS
 		var player := (
 			world.get_node_or_null(NodePath("%s%s" % [PLAYER_NODE_PREFIX, ints[at]]))
 			as PlayerController
 		)
 		if player == null:
 			continue
-		var from := index * STATE_FLOATS
+		var from := index * Snapshots.FLOATS
 		player._sync_state(
 			Vector3(floats[from], floats[from + 1], floats[from + 2]),
 			Vector3(floats[from + 3], floats[from + 4], floats[from + 5]),
 			floats[from + 6],
 			floats[from + 7],
-			(ints[at + 2] & STATE_ON_FLOOR) != 0,
+			(ints[at + 2] & Snapshots.ON_FLOOR) != 0,
 			ints[at + 1],
-			(ints[at + 2] & STATE_CROUCHED) != 0
+			(ints[at + 2] & Snapshots.CROUCHED) != 0
 		)
 
 
@@ -452,9 +446,7 @@ func _admit(ticket: String) -> void:
 			id,
 			"You are already in the market in another tab or window. Close it before joining here."
 		)
-		await get_tree().create_timer(0.5).timeout
-		if id in multiplayer.get_peers():
-			multiplayer.multiplayer_peer.disconnect_peer(id)
+		_disconnect_soon(id)
 		return
 	_identities[id] = {
 		"sessionId": result.data.sessionId,
@@ -489,10 +481,9 @@ func _admission_accepted(user_id: String) -> void:
 	var attempt := _attempt
 	get_tree().change_scene_to_file(WORLD_SCENE)
 	await get_tree().process_frame
-	# The mall's first frame prepares every shader it uses, which can hold a
-	# browser for over ten seconds. A request sent before it would run out of time
-	# during that wait even though the answer came back at once, so ask after it:
-	# the next frame starts once it is drawn.
+	# Merging the scenery holds the first frame up, and a request sent before it
+	# would lose that much of its time, so ask after it. The far longer wait, for
+	# the graphics card to prepare the mall (MallWarmup), comes after the answer.
 	await get_tree().process_frame
 	if attempt != _attempt:
 		return
@@ -503,6 +494,9 @@ func _admission_accepted(user_id: String) -> void:
 		_failed()
 		return
 	Market.apply_snapshot(result.data as Dictionary)
+	await MallWarmup.run(current_world())
+	if attempt != _attempt:
+		return
 	_world_ready = true
 	_client_ready.rpc_id(1)
 
@@ -516,14 +510,11 @@ func _client_ready() -> void:
 	# player on the loading screen. One that fails disconnects them anyway.
 	if not _identities.has(id) or not _open(id) or (_identities[id].ready as bool):
 		return
+	if _leaving(id):
+		return
 	heard(id)
 	_identities[id].ready = true
-	# The newcomer has not been sent anyone who is standing still.
-	_send_all_states = true
-	for peer_id in _players:
-		_spawn_player.rpc_id(
-			id, peer_id, _players[peer_id].global_position, _players[peer_id].display_name
-		)
+	_send_players(id)
 	var spawn := _choose_spawn()
 	_spawn_player_local(id, spawn, str(_identities[id].name))
 	# Everyone in the mall, the newcomer included, by connection as in
@@ -569,6 +560,16 @@ func _entered() -> void:
 	Market.poll_world()
 
 
+## Disconnects this peer once the message just sent to it has had time to
+## arrive: a client that finds its socket closed drops what it has not read.
+func _disconnect_soon(id: int) -> void:
+	var connected: int = _connected_at.get(id, 0)
+	await get_tree().create_timer(FAREWELL_SECONDS).timeout
+	# It may have left by itself meanwhile.
+	if (_connected_at.get(id, 0) as int) == connected and _open(id):
+		multiplayer.multiplayer_peer.disconnect_peer(id)
+
+
 func _process(_delta: float) -> void:
 	_flush_pending_spawns()
 	if not is_dedicated() or not multiplayer.has_multiplayer_peer():
@@ -599,7 +600,7 @@ func _flush_pending_spawns() -> void:
 func _revalidate() -> void:
 	_next_check = Time.get_ticks_msec() + 15000
 	for id: int in _identities.keys():
-		if not _validating.has(id):
+		if not _validating.has(id) and not _leaving(id):
 			_validate_peer(id)
 
 
@@ -619,9 +620,16 @@ func _validate_peer(id: int) -> void:
 	else:
 		if Api.is_outage(status):
 			_backend_away = true
+		# From here on admitted() is false, so nothing they still ask for is done.
 		_identities[id].checked = -SESSION_WINDOW_MS
+		_identities[id].leaving = true
 		_session_failed.rpc_id(id, status == 401)
-		multiplayer.multiplayer_peer.disconnect_peer(id)
+		_disconnect_soon(id)
+
+
+## Whether this player's session check failed and they are being disconnected.
+func _leaving(id: int) -> bool:
+	return (_identities.get(id, {}) as Dictionary).get("leaving", false)
 
 
 ## Whether a player whose session check failed this way stays for now. The
@@ -895,6 +903,24 @@ func _spawn_player_local(peer_id: int, spawn_position: Vector3, display_name: St
 	player.set_controlling_peer(peer_id)
 	if multiplayer.is_server():
 		_players[peer_id] = player
+	if _dedicated:
+		# Every frame, a player looks for what it could use and shows it. The
+		# server has nobody to show it to.
+		player.set_process(false)
+		player.ui.process_mode = Node.PROCESS_MODE_DISABLED
+
+
+## Everyone who is in the mall now. Whoever else this client still shows left
+## without it hearing of that (see _catch_up).
+@rpc("authority", "reliable")
+func _players_here(ids: PackedInt32Array) -> void:
+	var world := current_world()
+	if world == null:
+		return
+	for node: Node in world.get_children():
+		var player := node as PlayerController
+		if player != null and not ids.has(player.controlling_peer_id):
+			_despawn_player_local(player.controlling_peer_id)
 
 
 @rpc("authority", "reliable")
@@ -904,8 +930,7 @@ func _despawn_player(peer_id: int) -> void:
 
 func _despawn_player_local(peer_id: int) -> void:
 	_players.erase(peer_id)
-	_tick_states.erase(peer_id)
-	_sent_states.erase(peer_id)
+	_snapshots.forget(peer_id)
 	var remaining_spawns: Array[PlayerSpawn] = []
 	for pending_spawn in _pending_spawns:
 		if pending_spawn.peer_id != peer_id:

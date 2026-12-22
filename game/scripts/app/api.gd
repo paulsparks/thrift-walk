@@ -6,7 +6,7 @@ signal account_changed
 signal cleared
 signal client_outdated(message: String)
 # Must match GAME_PROTOCOL in web/src/lib/market/validation.ts.
-const PROTOCOL := 9
+const PROTOCOL := 10
 var user: Dictionary = {}
 var generation := 0
 var cookies: Dictionary = {}

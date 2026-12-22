@@ -84,18 +84,31 @@ FLOOR_REACH_HEIGHT = 0.3
 CHUNK = 1 << 18
 
 
+def open_upload(path) -> Image.Image:
+    """Open an uploaded photo with the decoders for the accepted formats only.
+
+    Pillow otherwise picks any of its decoders from the file's content, whatever
+    the file is called. A phone's multi-picture JPEG (MPO) opens as "JPEG"; "MPO"
+    is not a name Image.open knows. HEIF is there once pillow-heif is registered.
+    """
+    formats = ["JPEG", "PNG"]
+    if "HEIF" in Image.OPEN:
+        formats.append("HEIF")
+    return Image.open(path, formats=formats)
+
+
 def _upright_photo(path) -> np.ndarray:
     """Full-resolution RGB pixels with the EXIF rotation applied.
 
     prepare_images already registered pillow-heif if the upload needs it.
     """
-    with Image.open(path) as source:
+    with open_upload(path) as source:
         return np.asarray(ImageOps.exif_transpose(source).convert("RGB")).copy()
 
 
 def _upright_size(path) -> tuple[int, int]:
     """(width, height) of _upright_photo(path), without decoding the pixels."""
-    with Image.open(path) as source:
+    with open_upload(path) as source:
         width, height = source.size
         orientation = source.getexif().get(0x0112, 1)
     return (height, width) if orientation in (5, 6, 7, 8) else (width, height)

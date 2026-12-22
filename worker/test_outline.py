@@ -126,6 +126,11 @@ class OutlineTests(unittest.TestCase):
             self.assertEqual(count, 0)
             self.assertFalse(any("mask" in view for view in self.views))
 
+    def test_a_hung_model_leaves_time_to_finish_the_scan(self):
+        from run_worker import EXECUTION_TIMEOUT_SECONDS
+
+        self.assertLess(outline.TIMEOUT, EXECUTION_TIMEOUT_SECONDS / 2)
+
     def test_a_missing_birefnet_clone_is_named(self):
         with mock.patch.object(outline, "OUTLINE_DIR", self.folder / "nowhere"):
             with self.assertRaisesRegex(RuntimeError, "git submodule update"):

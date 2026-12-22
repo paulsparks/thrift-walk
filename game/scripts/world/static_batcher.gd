@@ -8,13 +8,14 @@ extends RefCounted
 ## materials are one surface in different palette colours. `batch` merges the
 ## models of each unit into a single mesh, and gives every set of materials
 ## that differ only in colour one shared material, with the colour stored on
-## the vertices instead.
+## the vertices instead. Shadows need no materials at all: each merged model
+## casts its shadow through a second one that is a single surface.
 ##
 ## Call `batch(map_root)` once the map is in the tree. A node in the
 ## "batch_unit" group has every mesh below it merged into one mesh; any other
-## mesh is regrouped by itself. Meshes under something the player can interact
-## with are left alone, because ObjectHighlight swaps their materials. Scene
-## files are not changed, so the editor still shows the original models.
+## mesh is regrouped by itself, and so are meshes under something the player
+## can interact with, which ObjectHighlight has to find there. Scene files are
+## not changed, so the editor still shows the original models.
 
 const UNIT_GROUP := &"batch_unit"
 const REGION_GROUP := &"batch_region"
@@ -56,8 +57,12 @@ class Unit:
 class Family:
 	var material: Material
 	var albedo := Color.WHITE
+	var roughness := 1.0
 	## Members differ in colour, so the colour is stored on the vertices.
 	var tinted := false
+	## The brightest channel of any member, at least 1. A vertex colour cannot
+	## be brighter than white, so glows are stored divided by this.
+	var brightest := 1.0
 
 
 ## One surface of one model, on its way into a merged mesh.
@@ -81,10 +86,12 @@ static func batch(root: Node3D) -> int:
 	# Stalls and props are instanced many times over: identical units share
 	# one merged mesh.
 	var merged: Dictionary[String, ArrayMesh] = {}
+	var casters: Dictionary[String, ArrayMesh] = {}
 	var arrays: Dictionary[String, Array] = {}
 	var saved := 0
-	for unit in units:
-		saved += _batch_unit(unit, families, merged, arrays)
+	# (A model that does not fit in its unit is added to the end.)
+	while not units.is_empty():
+		saved += _batch_unit(units.pop_front() as Unit, units, families, merged, casters, arrays)
 	return saved
 
 
@@ -181,12 +188,13 @@ static func unlit_glow(root: Node) -> void:
 
 ## What tells unlit glow materials apart: their colour, and the settings an
 ## unlit copy keeps that change how it is drawn. Two with the same key look
-## the same and can be one material.
-static func _glow_key(material: BaseMaterial3D) -> String:
+## the same and can be one material. Without `colour`, what tells apart the ones
+## that can be merged.
+static func _glow_key(material: BaseMaterial3D, colour := true) -> String:
 	return (
 		"%s|%d|%d|%d|%d|%s|%s|%d"
 		% [
-			material.albedo_color,
+			material.albedo_color if colour else Color.WHITE,
 			material.cull_mode,
 			material.depth_draw_mode,
 			material.render_priority,
@@ -232,6 +240,9 @@ static func _unlit(material: Material) -> Material:
 
 static func _gather(node: Node, unit: Unit, units: Array[Unit]) -> void:
 	if _interactive(node):
+		for model: Node in node.find_children("*", "MeshInstance3D", true, false):
+			if _plain(model as MeshInstance3D):
+				units.append(_alone(model as MeshInstance3D))
 		return
 	# A unit inside a region is part of the region's.
 	var region := unit != null and unit.root.is_in_group(REGION_GROUP)
@@ -242,14 +253,19 @@ static func _gather(node: Node, unit: Unit, units: Array[Unit]) -> void:
 			units.append(unit)
 	if node is MeshInstance3D and _plain(node as MeshInstance3D):
 		if unit == null:
-			var alone := Unit.new()
-			alone.root = node as Node3D
-			alone.meshes.append(node as MeshInstance3D)
-			units.append(alone)
+			units.append(_alone(node as MeshInstance3D))
 		else:
 			unit.meshes.append(node as MeshInstance3D)
 	for child in node.get_children():
 		_gather(child, unit, units)
+
+
+## A unit of one mesh by itself.
+static func _alone(instance: MeshInstance3D) -> Unit:
+	var unit := Unit.new()
+	unit.root = instance
+	unit.meshes.append(instance)
+	return unit
 
 
 ## Whether the player can look at and use this node (see InteractComponent).
@@ -304,20 +320,26 @@ static func _families(units: Array[Unit]) -> Dictionary[Material, Family]:
 					continue
 				var signature := _signature(material)
 				var family: Family = by_signature.get(signature)
+				var base := material as BaseMaterial3D
 				if family == null:
 					family = Family.new()
 					family.material = material
-					if material is BaseMaterial3D:
-						family.albedo = (material as BaseMaterial3D).albedo_color
+					if base != null:
+						family.albedo = base.albedo_color
+						family.roughness = base.roughness
 					by_signature[signature] = family
-				elif (material as BaseMaterial3D).albedo_color != family.albedo:
+				elif base.albedo_color != family.albedo or base.roughness != family.roughness:
 					family.tinted = true
+				if base != null:
+					var color := base.albedo_color
+					var most := maxf(maxf(color.r, color.g), color.b)
+					family.brightest = maxf(family.brightest, most)
 				families[material] = family
 	for family: Family in by_signature.values():
 		if family.tinted:
 			var shared := family.material.duplicate() as BaseMaterial3D
 			shared.resource_name = "batched_" + family.material.resource_name
-			shared.albedo_color = Color.WHITE
+			shared.albedo_color = Color(family.brightest, family.brightest, family.brightest)
 			shared.vertex_color_use_as_albedo = true
 			shared.vertex_color_is_srgb = true
 			family.material = shared
@@ -325,20 +347,20 @@ static func _families(units: Array[Unit]) -> Dictionary[Material, Family]:
 
 
 ## What a material has in common with the rest of its family: everything but
-## its colour. A material that cannot share (a shader, anything see-through,
-## one that already reads vertex colours, an unlit one) gets a signature of
-## its own.
+## its colour (and its roughness, if its finish can read that from the vertices
+## too). A material that cannot share (a shader, anything see-through, one that
+## already reads vertex colours) gets a signature of its own.
 static func _signature(material: Material) -> String:
 	var base := material as BaseMaterial3D
-	# (Nor an unlit one: its colour may be brighter than white, which a
-	# vertex cannot carry.)
 	if (
 		base == null
 		or base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
 		or base.vertex_color_use_as_albedo
-		or base.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED
 	):
 		return "only:%d" % material.get_instance_id()
+	if base.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
+		return "glow:" + _glow_key(base, false)
+	var rough := _rough_on_vertices(base)
 	var parts := PackedStringArray([base.get_class()])
 	for property: Dictionary in base.get_property_list():
 		var name := str(property.name)
@@ -346,6 +368,7 @@ static func _signature(material: Material) -> String:
 			((property.usage as int) & PROPERTY_USAGE_STORAGE) == 0
 			or name in FAMILY_IGNORES
 			or name.begins_with("metadata/")
+			or (rough and name == "roughness")
 		):
 			continue
 		var value: Variant = base.get(name)
@@ -353,6 +376,12 @@ static func _signature(material: Material) -> String:
 			"%s=%s" % [name, (value as Object).get_instance_id() if value is Object else value]
 		)
 	return "|".join(parts)
+
+
+## Whether a material gets a finish that takes the roughness from the vertices.
+static func _rough_on_vertices(material: BaseMaterial3D) -> bool:
+	var texture := material.albedo_texture
+	return texture != null and texture.resource_path == MallFinish.GRAIN
 
 
 ## Whether a material looks the same once its model's position and rotation
@@ -385,8 +414,10 @@ static func _rigid(basis: Basis) -> bool:
 
 static func _batch_unit(
 	unit: Unit,
+	units: Array[Unit],
 	families: Dictionary[Material, Family],
 	merged: Dictionary[String, ArrayMesh],
+	casters: Dictionary[String, ArrayMesh],
 	arrays: Dictionary[String, Array]
 ) -> int:
 	var alone := unit.meshes.size() == 1 and unit.root == unit.meshes[0]
@@ -402,6 +433,7 @@ static func _batch_unit(
 		for surface in mesh.get_surface_count():
 			fits = fits and (still or _movable(mesh.surface_get_material(surface)))
 		if not fits:
+			units.append(_alone(instance))
 			continue
 		used.append(instance)
 		key.append(
@@ -422,7 +454,7 @@ static func _batch_unit(
 			part.family = families[material]
 			part.xform = xform
 			if part.family.tinted:
-				part.tint = (material as BaseMaterial3D).albedo_color
+				part.tint = _vertex_color(material as BaseMaterial3D, part.family)
 			parts.append(part)
 	var groups := _groups(parts)
 	if groups.size() >= parts.size():
@@ -431,6 +463,8 @@ static func _batch_unit(
 	var signature := "/".join(key)
 	if not merged.has(signature):
 		merged[signature] = _merge(groups, arrays)
+		if not alone:
+			casters[signature] = _merge_casters(parts, arrays)
 	if alone:
 		unit.meshes[0].mesh = merged[signature]
 	else:
@@ -438,7 +472,13 @@ static func _batch_unit(
 		batch_instance.name = "StaticBatch"
 		batch_instance.mesh = merged[signature]
 		# (A region split in stretches has StaticBatch2 and so on as well.)
+		batch_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		unit.root.add_child(batch_instance, true)
+		var caster := MeshInstance3D.new()
+		caster.name = "StaticShadow"
+		caster.mesh = casters[signature]
+		caster.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+		unit.root.add_child(caster, true)
 		for instance in used:
 			instance.visible = false
 	return parts.size() - groups.size()
@@ -491,7 +531,7 @@ static func _merge(groups: Array[Array], cache: Dictionary[String, Array]) -> Ar
 			if part.family.tinted:
 				var tint := PackedColorArray()
 				tint.resize(points.size())
-				tint.fill(_vertex_color(part.tint))
+				tint.fill(part.tint)
 				colors.append_array(tint)
 			elif format & Mesh.ARRAY_FORMAT_COLOR:
 				colors.append_array(source[Mesh.ARRAY_COLOR] as PackedColorArray)
@@ -526,6 +566,40 @@ static func _merge(groups: Array[Array], cache: Dictionary[String, Array]) -> Ar
 	return result
 
 
+## The shape of all `parts` for the lights to draw: one surface, or two if some
+## of it (the palms' leaves) has no back.
+static func _merge_casters(parts: Array[Part], cache: Dictionary[String, Array]) -> ArrayMesh:
+	var result := ArrayMesh.new()
+	for cull: int in [BaseMaterial3D.CULL_BACK, BaseMaterial3D.CULL_DISABLED]:
+		var vertices := PackedVector3Array()
+		var indices := PackedInt32Array()
+		for part in parts:
+			if (part.family.material as BaseMaterial3D).cull_mode != cull:
+				continue
+			var source := _arrays(part.mesh, part.surface, cache)
+			var offset := vertices.size()
+			vertices.append_array(part.xform * (source[Mesh.ARRAY_VERTEX] as PackedVector3Array))
+			if source[Mesh.ARRAY_INDEX] == null:
+				for vertex in range(offset, vertices.size()):
+					indices.append(vertex)
+			else:
+				for vertex: int in source[Mesh.ARRAY_INDEX] as PackedInt32Array:
+					indices.append(offset + vertex)
+		if vertices.is_empty():
+			continue
+		var surface: Array = []
+		surface.resize(Mesh.ARRAY_MAX)
+		surface[Mesh.ARRAY_VERTEX] = vertices
+		surface[Mesh.ARRAY_INDEX] = indices
+		result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface)
+		var material := StandardMaterial3D.new()
+		material.resource_name = "shadow"
+		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		material.cull_mode = cull as BaseMaterial3D.CullMode
+		result.surface_set_material(result.get_surface_count() - 1, material)
+	return result
+
+
 ## A surface's vertex data. Reading it back from the renderer is slow, and the
 ## same model turns up in many places, so each surface is read once.
 static func _arrays(mesh: ArrayMesh, surface: int, cache: Dictionary[String, Array]) -> Array:
@@ -546,13 +620,14 @@ static func _turn_tangents(tangents: PackedFloat32Array, basis: Basis) -> Packed
 	return turned
 
 
-## A material colour as a vertex colour. Vertex colours hold eight bits a
-## channel and are cut down to that, not rounded, so land each channel safely
-## inside its step. The five palette colours are exact in eight bits.
-static func _vertex_color(color: Color) -> Color:
-	return Color(
-		(roundf(color.r * 255.0) + 0.25) / 255.0,
-		(roundf(color.g * 255.0) + 0.25) / 255.0,
-		(roundf(color.b * 255.0) + 0.25) / 255.0,
-		1.0
-	)
+## A material's colour as a vertex colour, with its roughness for an alpha if
+## its finish reads that. Vertex colours hold eight bits a channel and are cut
+## down to that, not rounded, so land each channel safely inside its step. The
+## five palette colours are exact in eight bits.
+static func _vertex_color(material: BaseMaterial3D, family: Family) -> Color:
+	var color := material.albedo_color / family.brightest
+	color.a = material.roughness if _rough_on_vertices(material) else 1.0
+	for channel in 4:
+		var value: float = color[channel]
+		color[channel] = minf((roundf(value * 255.0) + 0.25) / 255.0, 1.0)
+	return color

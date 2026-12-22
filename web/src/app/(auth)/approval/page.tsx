@@ -14,7 +14,7 @@ export const metadata: Metadata = { title: "Invite code" };
 
 /**
  * New accounts start unapproved; the proxy sends them here until they
- * redeem a six-digit code an admin issued (lib/approval.ts, redeemCode).
+ * redeem a code an admin issued (lib/approval.ts, redeemCode).
  */
 export default async function ApprovalPage({
     searchParams,
@@ -42,8 +42,8 @@ export default async function ApprovalPage({
                 <>
                     <p>
                         ThriftWalk is members-only. To finish setting up your
-                        account, enter the six-digit invite code a ThriftWalk
-                        admin gave you. Each code works for one account.
+                        account, enter the invite code a ThriftWalk admin gave
+                        you. Each code works for one account.
                     </p>
                     <p>
                         {contact.discordUrl

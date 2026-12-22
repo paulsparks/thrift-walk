@@ -33,6 +33,12 @@ RUN mkdir -p /out/web /out/server \
     && godot --headless --path . --export-release Web /out/web/index.html \
     && godot --headless --path . --export-release Server /out/server/ThriftWalk.x86_64
 
+# Hashed names and strong compression for the game's files; about a minute.
+FROM node:24-bookworm-slim AS game-files
+COPY web/scripts/pack-game.ts /pack-game.ts
+COPY --from=godot-export /out/web/ /game/
+RUN node /pack-game.ts /game
+
 FROM node:24-bookworm-slim AS web-deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates openssl python3 make g++ \
@@ -55,7 +61,7 @@ CMD ["pnpm", "exec", "zen", "migrate", "deploy"]
 
 FROM web-deps AS web-build
 COPY web/ ./
-COPY --from=godot-export /out/web/ ./public/game/
+COPY --from=game-files /game/ ./public/game/
 ENV NEXT_TELEMETRY_DISABLED=1
 # Build-time placeholders are not deployment credentials. Runtime values come
 # exclusively from Compose; none are NEXT_PUBLIC or passed as build arguments.

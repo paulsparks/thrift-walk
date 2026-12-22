@@ -1,4 +1,5 @@
-import { access, readFile, rm } from "node:fs/promises";
+import { fileResponse } from "./file-response";
+import { access, rm } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -41,24 +42,31 @@ export async function removeScanFiles(jobId: string): Promise<void> {
 }
 
 /**
- * Reads a finished scan's model, or its preview image when `preview` is set.
- * Returns null if the file is missing or unreadable.
+ * Answers with a finished scan's model, or its preview image when `preview` is
+ * set (see fileResponse: check that the caller may see the scan first).
+ * Returns null if the file is missing. If it cannot be read, the answer is a
+ * 503: the game tries again after that, but never after a 404.
  */
-export async function readScanAsset(
+export async function scanAssetResponse(
+    req: Request,
     jobId: string,
     glbPath: string,
     preview: boolean,
-): Promise<{ data: Buffer<ArrayBuffer>; contentType: string } | null> {
+    headers: Record<string, string>,
+): Promise<Response | null> {
     try {
-        const data = await readFile(
+        return await fileResponse(
+            req,
             resolveScanPath(preview ? `${jobId}/preview.png` : glbPath),
+            {
+                ...headers,
+                "Content-Type": preview ? "image/png" : "model/gltf-binary",
+            },
         );
-        return {
-            data,
-            contentType: preview ? "image/png" : "model/gltf-binary",
-        };
-    } catch {
-        return null;
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        console.error("Could not send a scan's file", err);
+        return new Response("Model unavailable", { status: 503 });
     }
 }
 

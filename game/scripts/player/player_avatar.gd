@@ -133,6 +133,15 @@ func is_animating() -> bool:
 
 ## `local_velocity` is in the player's own frame: -Z ahead, +X to the right.
 func update_motion(delta: float, local_velocity: Vector3, crouched: bool) -> void:
+	if (
+		speed == 0.0
+		and local_velocity.x == 0.0
+		and local_velocity.z == 0.0
+		and crouch_weight == (1.0 if crouched else 0.0)
+	):
+		# Standing still already.
+		_rest()
+		return
 	var weight := 1.0 - exp(-BLEND_RATE * delta)
 	speed = lerpf(speed, Vector2(local_velocity.x, local_velocity.z).length(), weight)
 	crouch_weight = lerpf(crouch_weight, 1.0 if crouched else 0.0, weight)

@@ -22,6 +22,23 @@ const WEB_MOUSE_MOTION_FILTER := """
     }, true);
 })();
 """
+## Godot's web backend never sends the application focus notifications, so the
+## page reports them itself. A tab switch can fire both blur and
+## visibilitychange, and a phone may fire only the second.
+const WEB_FOCUS_WATCH := """
+(() => {
+    window.thriftFocus = {watch: (callback) => {
+        let blurred = false;
+        const report = () => callback(!blurred && !document.hidden);
+        window.addEventListener('blur', () => { blurred = true; report(); });
+        window.addEventListener('focus', () => { blurred = false; report(); });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && document.hasFocus()) blurred = false;
+            report();
+        });
+    }};
+})();
+"""
 var mode: Mode = Mode.LOGIN
 var form_open := false
 ## Whether the game is being played by touch. A touchscreen has no pointer to
@@ -40,11 +57,18 @@ var _recapture_click := false
 var _discard_menu_motion := false
 var _routing_pointer := false
 var _focused_unlock_frame := -1
+## Whether the browser page is in the background. Always false on the desktop.
+var _page_away := false
+## Kept so that the browser can go on calling it.
+var _page_focus_callback: JavaScriptObject
 
 
 func _ready() -> void:
 	if OS.has_feature("web"):
 		JavaScriptBridge.eval(WEB_MOUSE_MOTION_FILTER, true)
+		JavaScriptBridge.eval(WEB_FOCUS_WATCH, true)
+		_page_focus_callback = JavaScriptBridge.create_callback(_page_focus_reported)
+		JavaScriptBridge.get_interface("thriftFocus").call("watch", _page_focus_callback)
 	var layer := CanvasLayer.new()
 	layer.layer = 100
 	add_child(layer)
@@ -172,7 +196,7 @@ func engaged() -> bool:
 
 
 func controls_active() -> bool:
-	return mode in [Mode.PLAYING, Mode.PLACING] and engaged() and get_window().has_focus()
+	return mode in [Mode.PLAYING, Mode.PLACING] and engaged() and _has_focus()
 
 
 func gameplay() -> bool:
@@ -273,6 +297,25 @@ func pause() -> void:
 	set_mode(Mode.PAUSE)
 
 
+## Godot's own answer is always yes in a browser.
+func _has_focus() -> bool:
+	return not _page_away and get_window().has_focus()
+
+
+## Called by the browser page (see WEB_FOCUS_WATCH) with whether it has the
+## focus. Repeats are dropped, so one tab switch counts once and a focus only
+## counts after a blur. The scene tree releases the held keys and passes the
+## notification on to every node, as it does on the desktop.
+func _page_focus_reported(args: Array) -> void:
+	var away := not (args[0] as bool)
+	if away == _page_away:
+		return
+	_page_away = away
+	get_tree().notification(
+		NOTIFICATION_APPLICATION_FOCUS_OUT if away else NOTIFICATION_APPLICATION_FOCUS_IN
+	)
+
+
 func _notification(what: int) -> void:
 	if what != NOTIFICATION_APPLICATION_FOCUS_OUT:
 		return
@@ -312,7 +355,7 @@ func _process(_delta: float) -> void:
 		_captured_once = false
 		if _focused_unlock_frame >= 0 and Engine.get_process_frames() > _focused_unlock_frame:
 			_focused_unlock_frame = -1
-			if get_window().has_focus():
+			if _has_focus():
 				if mode == Mode.PLACING:
 					cancel_placement.emit()
 				set_mode(Mode.PAUSE)

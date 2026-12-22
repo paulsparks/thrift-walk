@@ -725,23 +725,21 @@ def build_stall() -> list[Part]:
 
 def build_fountain() -> list[Part]:
     part = Part("Fountain")
-    part.ring((0, 0, 0), 2.25, 2.6, 0.55, "cream", 24)
-    part.ring((0, 0.55, 0), 2.18, 2.67, 0.08, "charcoal", 24)
-    part.ring((0, 0.2, 0), 2.6, 2.625, 0.12, "coral", 24)
-    part.disc((0, 0.42, 0), 2.25, "water", 24)
-    part.cylinder((0, 0, 0), 0.55, 1.25, "charcoal", 16)
-    part.cylinder((0, 1.25, 0), 0.55, 0.35, "cream", 20, top_radius=1.35, caps="")
-    part.ring((0, 1.6, 0), 1.2, 1.4, 0.07, "charcoal", 20)
-    part.disc((0, 1.62, 0), 1.2, "water", 20)
-    part.cylinder((0, 1.6, 0), 0.16, 0.75, "charcoal", 10)
-    part.cylinder((0, 2.35, 0), 0.16, 0.2, "teal", 12, top_radius=0.42, caps="")
-    part.disc((0, 2.55, 0), 0.42, "water", 12)
-    part.sphere((0, 2.85, 0), 0.26, "neon_coral", 12, 8)
-    # Eight low spouts around the rim.
-    for i in range(8):
-        angle = math.tau * (i + 0.5) / 8
-        x, z = 2.0 * math.cos(angle), 2.0 * math.sin(angle)
-        part.cylinder((x, 0.42, z), 0.07, 0.22, "neon_teal", 8)
+    around = L.FOUNTAIN_SEGMENTS
+    part.ring((0, 0, 0), 2.25, 2.6, 0.55, "cream", around)
+    part.ring((0, 0.55, 0), 2.18, 2.67, 0.08, "charcoal", around)
+    part.ring((0, 0.2, 0), 2.6, 2.625, 0.12, "coral", around)
+    # A lit strip under the lip, just above the water.
+    part.ring((0, 0.5, 0), 2.2, 2.25, 0.04, "neon_teal", around, cap="bottom")
+    part.disc((0, 0.42, 0), 2.25, "water", around)
+    part.cylinder((0, 0, 0), 0.55, 1.25, "charcoal", 32)
+    part.cylinder((0, 1.25, 0), 0.55, 0.35, "cream", 40, top_radius=1.35, caps="")
+    part.ring((0, 1.6, 0), 1.2, 1.4, 0.07, "charcoal", 40)
+    part.disc((0, 1.62, 0), 1.2, "water", 40)
+    part.cylinder((0, 1.6, 0), 0.16, 0.75, "charcoal", 16)
+    part.cylinder((0, 2.35, 0), 0.16, 0.2, "teal", 24, top_radius=0.42, caps="")
+    part.disc((0, 2.55, 0), 0.42, "water", 24)
+    part.sphere((0, 2.85, 0), 0.26, "neon_coral", 24, 14)
     col_cylinder("fountain", (0, 0, 0), 2.67, 0.63)
     col_cylinder("fountain", (0, 0, 0), 1.4, 3.1)
     return [part]
@@ -835,7 +833,16 @@ def build_arcade() -> list[Part]:
     part.box((-0.4, 0.0, -0.45), (0.4, 0.95, 0.3), "charcoal")
     part.box((-0.4, 0.95, -0.45), (0.4, 1.03, 0.46), "cream")
     part.box((-0.4, 1.03, -0.45), (0.4, 1.72, 0.12), "charcoal")
-    part.box((-0.31, 1.1, 0.12), (0.31, 1.64, 0.135), "screen", "-z")
+    # The screen itself is in the scene (see arcade_cabinet in build_scenes.py):
+    # a shader draws it. This is the frame round it.
+    (x, y, z), (w, h) = L.ARCADE_SCREEN, L.ARCADE_SCREEN_SIZE
+    for x0, y0, x1, y1 in (
+        (x - w / 2 - 0.03, y - h / 2 - 0.03, x + w / 2 + 0.03, y - h / 2),
+        (x - w / 2 - 0.03, y + h / 2, x + w / 2 + 0.03, y + h / 2 + 0.03),
+        (x - w / 2 - 0.03, y - h / 2, x - w / 2, y + h / 2),
+        (x + w / 2, y - h / 2, x + w / 2 + 0.03, y + h / 2),
+    ):
+        part.box((x0, y0, 0.12), (x1, y1, z + 0.015), "charcoal_soft", "-z")
     part.box((-0.4, 1.72, -0.45), (0.4, 1.98, 0.22), "charcoal")
     part.box((-0.36, 1.76, 0.22), (0.36, 1.94, 0.235), "neon_coral", "-z")
     part.box((-0.3, 0.12, 0.3), (0.3, 0.3, 0.31), "teal", "-z")
@@ -1043,12 +1050,12 @@ def build_shell() -> list[Part]:
     )
     # A round skylight over the fountain, and a grid of light panels.
     fx, _, fz = L.FOUNTAIN
-    ceiling_part.disc((fx, ceiling - 0.02, fz), 3.2, "light_panel", 28, up=False)
+    ceiling_part.disc((fx, ceiling - 0.02, fz), 3.2, "light_panel", 48, up=False)
     ceiling_part.ring(
-        (fx, ceiling - 0.14, fz), 3.2, 3.45, 0.14, "charcoal_soft", 28, cap="bottom"
+        (fx, ceiling - 0.14, fz), 3.2, 3.45, 0.14, "charcoal_soft", 48, cap="bottom"
     )
     ceiling_part.ring(
-        (fx, ceiling - 0.2, fz), 3.45, 3.52, 0.2, "neon_teal", 28, cap="bottom"
+        (fx, ceiling - 0.2, fz), 3.45, 3.52, 0.2, "neon_teal", 48, cap="bottom"
     )
     for yaw in (0.0, 45.0, 90.0, 135.0):
         with ceiling_part.at(fx, ceiling, fz, yaw=yaw):
@@ -1090,10 +1097,10 @@ def build_shell() -> list[Part]:
     pillars = Part("LobbyPillars")
     for x, z in L.LOBBY_PILLARS:
         pillars.box((x - 0.55, 0.0, z - 0.55), (x + 0.55, 0.35, z + 0.55), "charcoal")
-        pillars.cylinder((x, 0.35, z), 0.38, ceiling - 0.7, "cream", 14, caps="")
-        pillars.cylinder((x, 1.3, z), 0.41, 0.12, "teal", 14)
-        pillars.cylinder((x, 4.82, z), 0.41, 0.16, "neon_teal", 14)
-        pillars.cylinder((x, 5.1, z), 0.41, 0.07, "coral", 14)
+        pillars.cylinder((x, 0.35, z), 0.38, ceiling - 0.7, "cream", 24, caps="")
+        pillars.cylinder((x, 1.3, z), 0.41, 0.12, "teal", 24)
+        pillars.cylinder((x, 4.82, z), 0.41, 0.16, "neon_teal", 24)
+        pillars.cylinder((x, 5.1, z), 0.41, 0.07, "coral", 24)
         pillars.box(
             (x - 0.55, ceiling - 0.35, z - 0.55),
             (x + 0.55, ceiling, z + 0.55),
@@ -1216,22 +1223,86 @@ CASINO_BANDS = [
 ]
 
 
-def casino_carpet(ix: int, iz: int, columns: int, rows: int) -> str:
-    """A lattice of diamonds, with a plain border along the walls."""
-    if ix in (0, columns - 1) or iz in (0, rows - 1):
-        return "carpet_charcoal"
-    a, b = (ix + iz) % 6, (ix - iz) % 6
-    if a == 0 and b == 0:
-        return "carpet_coral"
-    if a == 3 and b == 3:
-        return "carpet_teal"
-    if a == 0 or b == 0:
-        return "carpet_blue"
-    return "carpet_blue_dark"
-
-
 def diamond(size: float) -> list[tuple[float, float]]:
     return [(0.0, -size), (size * 0.62, 0.0), (0.0, size), (-size * 0.62, 0.0)]
+
+
+def _normals(points: list[UV], closed: bool) -> list[UV]:
+    """The direction to the left of a path at each of its points."""
+    count, out = len(points), []
+    for i in range(count):
+        before = points[i - 1] if closed or i > 0 else points[i]
+        after = points[(i + 1) % count] if closed or i < count - 1 else points[i]
+        dx, dy = after[0] - before[0], after[1] - before[1]
+        size = math.hypot(dx, dy)
+        out.append((-dy / size, dx / size))
+    return out
+
+
+def neon_line(
+    part: Part, points: list[UV], mat: str, closed=True, width=0.045, depth=0.05
+) -> None:
+    """A neon tube bent along `points`, in the local XY plane, facing +Z."""
+    half = width / 2
+    left = [
+        ((x + nx * half, y + ny * half), (x - nx * half, y - ny * half))
+        for (x, y), (nx, ny) in zip(points, _normals(points, closed), strict=True)
+    ]
+    for i in range(len(points) if closed else len(points) - 1):
+        (l0, r0), (l1, r1) = left[i], left[(i + 1) % len(points)]
+        part.poly([(*r0, depth), (*r1, depth), (*l1, depth), (*l0, depth)], mat)
+        part.poly([(*r0, 0.0), (*r1, 0.0), (*r1, depth), (*r0, depth)], mat)
+        part.poly([(*l1, 0.0), (*l0, 0.0), (*l0, depth), (*l1, depth)], mat)
+
+
+def bulb_strip(part: Part, points: list[UV], closed: bool = False) -> None:
+    """A strip of bulbs along `points`, in the local XY plane, facing +Z. Its
+    texture runs along the strip in meters, which is how bulbs.gdshader knows
+    where each bulb is."""
+    width = L.BULB_STRIP
+    sides = [
+        ((x + nx * width / 2, y + ny * width / 2), (x - nx * width / 2, y - ny * width / 2))
+        for (x, y), (nx, ny) in zip(points, _normals(points, closed), strict=True)
+    ]
+    along = 0.0
+    for i in range(len(points) if closed else len(points) - 1):
+        j = (i + 1) % len(points)
+        (l0, r0), (l1, r1) = sides[i], sides[j]
+        end = along + math.dist(points[i], points[j])
+        part.poly(
+            [(*r0, 0.0), (*r1, 0.0), (*l1, 0.0), (*l0, 0.0)],
+            "bulbs",
+            uvs=[(along, 0.0), (end, 0.0), (end, width), (along, width)],
+        )
+        along = end
+
+
+def card_suit(part: Part, suit: str, size: float) -> None:
+    """A playing card's suit in neon tube, `size` from its middle to its top."""
+    mat = "neon_coral" if suit in ("heart", "diamond") else "neon_teal"
+    if suit == "diamond":
+        neon_line(part, [(x * size, y * size) for x, y in ((0, -1), (0.72, 0), (0, 1), (-0.72, 0))], mat)
+        return
+    if suit == "club":
+        for x, y in ((-0.46, -0.12), (0.46, -0.12), (0.0, 0.56)):
+            neon_line(
+                part,
+                [((x + 0.4 * u) * size, (y + 0.4 * v) * size) for u, v in circle_outline(1.0, 18)],
+                mat,
+            )
+    else:
+        # A heart; a spade is one upside down.
+        outline = []
+        for i in range(32):
+            t = math.tau * (i + 0.5) / 32
+            y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+            outline.append((-16 * math.sin(t) ** 3 / 17 * size, (y + 2.5) / 15 * size))
+        if suit == "spade":
+            outline = [(-x, 0.12 * size - y) for x, y in outline]
+        neon_line(part, outline, mat)
+    if suit in ("club", "spade"):
+        stem = [(0.0, -0.45), (-0.28, -1.0), (0.28, -1.0)]
+        neon_line(part, [(x * size, y * size) for x, y in stem], mat)
 
 
 def build_casino_shell() -> list[Part]:
@@ -1243,15 +1314,11 @@ def build_casino_shell() -> list[Part]:
     model = "casino_shell"
 
     floor = Part("CasinoFloor")
-    columns, rows = round(2 * half / L.TILE), round((z1 - z0) / L.TILE)
-    for iz in range(rows):
-        for ix in range(columns):
-            ax, az = -half + ix * L.TILE, z0 + iz * L.TILE
-            bx, bz = ax + L.TILE, az + L.TILE
-            floor.poly(
-                [(ax, 0, bz), (bx, 0, bz), (bx, 0, az), (ax, 0, az)],
-                casino_carpet(ix, iz, columns, rows),
-            )
+    # The pattern is one big texture, so the floor needs no tiles. Its middle
+    # runs down the middle of the room.
+    floor.poly(
+        [(-half, 0, z1), (half, 0, z1), (half, 0, z0), (-half, 0, z0)], "carpet_casino"
+    )
     # The threshold under the doorway, between the lobby's tiles and the carpet.
     floor.box(
         (-door, -0.02, L.LOBBY_FRONT_Z), (door, 0.012, z0 + 0.1), "teal", "-y"
@@ -1333,12 +1400,12 @@ def build_casino_shell() -> list[Part]:
         for sx in (-1, 1):
             with walls.at(sx * 2.6, 0.12, 0.06):
                 walls.extrude(diamond(0.34), 0.04, "cream")
-    # Shapes on the side walls, above the slot machines.
-    for z, flip in ((14.0, False), (18.0, True)):
-        with walls.at(-half, 3.0, z, yaw=90.0):
-            memphis_cluster(walls, flip)
-        with walls.at(half, 3.0, z, yaw=-90.0):
-            memphis_cluster(walls, not flip)
+    # A card suit in neon above every slot machine.
+    suits = ("heart", "spade", "diamond", "club")
+    for index, (x, z, yaw) in enumerate(L.SLOT_MACHINES):
+        side = math.copysign(half, x)
+        with walls.at(side, L.SUIT_HEIGHT, z, yaw=yaw):
+            card_suit(walls, suits[index % 4], 0.46)
 
     top = Part("CasinoCeiling")
     top.poly(
@@ -1346,23 +1413,15 @@ def build_casino_shell() -> list[Part]:
         "ceiling",
     )
     tx, _, tz, _ = L.ROULETTE_TABLE
-    # A round lamp over the roulette table, and panels over the slot machines.
-    top.disc((tx, ceiling - 0.02, tz), 1.5, "light_panel", 24, up=False)
-    top.ring((tx, ceiling - 0.12, tz), 1.5, 1.7, 0.12, "charcoal_soft", 24, cap="bottom")
-    top.ring((tx, ceiling - 0.17, tz), 1.7, 1.76, 0.17, "neon_coral", 24, cap="bottom")
-    for px in (-5.6, 5.6):
-        for pz in (13.0, 16.0, 19.0, 22.0):
-            top.box(
-                (px - 0.6, ceiling - 0.05, pz - 0.6),
-                (px + 0.6, ceiling, pz + 0.6),
-                "light_panel",
-                "+y",
-            )
-            top.box(
-                (px - 0.67, ceiling - 0.07, pz - 0.67),
-                (px + 0.67, ceiling - 0.045, pz + 0.67),
-                "charcoal_soft",
-                "+y -y",
+    # A round lamp over the roulette table, and small downlights round it.
+    top.disc((tx, ceiling - 0.02, tz), 1.5, "light_panel", 40, up=False)
+    top.ring((tx, ceiling - 0.12, tz), 1.5, 1.7, 0.12, "charcoal_soft", 40, cap="bottom")
+    top.ring((tx, ceiling - 0.17, tz), 1.7, 1.76, 0.17, "neon_coral", 40, cap="bottom")
+    for px in (-7.1, -5.0, 5.0, 7.1):
+        for pz in (12.0, 14.0, 16.0, 18.0, 20.0, 22.0):
+            top.disc((px, ceiling - 0.012, pz), 0.14, "light_panel", 16, up=False)
+            top.ring(
+                (px, ceiling - 0.05, pz), 0.14, 0.19, 0.05, "charcoal_soft", 16, cap="bottom"
             )
     for sx in (-1, 1):
         x0, x1 = sorted((sx * 3.2, sx * 3.27))
@@ -1403,6 +1462,16 @@ def build_slot_machine() -> list[Part]:
     part.box((-0.3, 0.5, 0.3), (0.3, 0.7, 0.31), "blue", "-z")
     with part.at(0.0, 0.6, 0.31):
         part.extrude(diamond(0.08), 0.006, "coral")
+    # A lit topper with three sevens, and neon down both front edges.
+    arch = [(0.4 * math.cos(math.pi * i / 16), 0.3 * math.sin(math.pi * i / 16)) for i in range(17)]
+    with part.at(0.0, h - 0.05, back + 0.05):
+        part.extrude(arch, 0.24 - back - 0.05, "charcoal")
+        with part.at(0.0, 0.115, 0.24 - back - 0.05):
+            text(part, "777", 0.17, 0.02, "neon_teal")
+    for sx in (-1, 1):
+        x0, x1 = sorted((sx * hx, sx * (hx - 0.025)))
+        part.box((x0, 0.06, 0.3), (x1, 0.76, 0.318), "neon_teal", "-z")
+    part.box((-hx, 0.775, 0.44), (hx, 0.8, 0.452), "neon_coral", "-z")
     # Bet buttons along the deck.
     for i, mat in enumerate(("teal", "cream_shade", "blue")):
         part.cylinder((-0.26 + i * 0.12, 0.86, 0.33), 0.035, 0.02, mat, 8)
@@ -1413,6 +1482,33 @@ def build_slot_machine() -> list[Part]:
         part.box((x0, 0.45, back + 0.05), (x1, 0.52, 0.25), "coral")
         part.box((x0, 1.1, back + 0.05), (x1, 1.45, 0.08), "blue")
     col_box("slot_machine", (-hx - 0.01, 0.0, back), (hx + 0.01, h, 0.44))
+    return [part]
+
+
+def build_slot_lights() -> list[Part]:
+    """The bulbs on a slot machine: over the topper and down to the reels, and
+    beside the reels. A model of its own, because a shader draws them."""
+    part = Part("SlotLights")
+    top = L.SLOT_SIZE[1] - 0.05
+    arch = [
+        (0.375 * math.cos(math.pi * i / 16), top + 0.275 * math.sin(math.pi * i / 16))
+        for i in range(17)
+    ]
+    with part.at(0.0, 0.0, 0.246):
+        bulb_strip(part, [(0.375, 1.58), *arch, (-0.375, 1.58)])
+    with part.at(0.0, 0.0, L.SLOT_WINDOW[2] - 0.008):
+        bulb_strip(part, [(0.368, 0.88), (0.368, 1.55)])
+        bulb_strip(part, [(-0.368, 1.55), (-0.368, 0.88)])
+    return [part]
+
+
+def build_casino_lights() -> list[Part]:
+    """The bulbs round the casino's neon sign. At the map's origin."""
+    part = Part("CasinoLights")
+    x, y, w, h = L.CASINO_SIGN
+    w, h = w + 0.05, h + 0.05
+    with part.at(x, y, L.CASINO_END_Z - 0.03, yaw=180.0):
+        bulb_strip(part, [(-w, -h), (w, -h), (w, h), (-w, h)], closed=True)
     return [part]
 
 
@@ -1496,11 +1592,11 @@ def build_roulette_table() -> list[Part]:
     # Two pedestals and the apron.
     for x in (-1.5, 1.5):
         part.box((x - 0.45, 0.0, -0.5), (x + 0.45, 0.08, 0.5), "charcoal")
-        part.box((x - 0.25, 0.08, -0.3), (x + 0.25, 0.6, 0.3), "charcoal")
+        part.box((x - 0.25, 0.08, -0.3), (x + 0.25, 0.6, 0.3), "lacquer")
         part.box((x - 0.27, 0.3, -0.32), (x + 0.27, 0.36, 0.32), "coral")
     part.box((-hx + 0.1, 0.6, -hz + 0.1), (hx - 0.1, top - 0.08, hz - 0.1), "blue_dark")
     part.box((-hx + 0.08, 0.68, -hz + 0.08), (hx - 0.08, 0.72, hz - 0.08), "teal")
-    part.box((-hx, top - 0.08, -hz), (hx, top, hz), "charcoal", "+y")
+    part.box((-hx, top - 0.08, -hz), (hx, top, hz), "lacquer", "+y")
     part.poly(
         [(-hx, top, hz), (hx, top, hz), (hx, top, -hz), (-hx, top, -hz)], "felt"
     )
@@ -1541,9 +1637,9 @@ def build_roulette_table() -> list[Part]:
     # The bowl the wheel turns in. The ball runs round the flat track inside
     # its wall before dropping onto the wheel.
     wx, wz = L.ROULETTE_WHEEL
-    part.ring((wx, top, wz), 0.72, 0.78, 0.13, "charcoal", 32, top_mat="cream")
+    part.ring((wx, top, wz), 0.72, 0.78, 0.13, "lacquer", 48, top_mat="rail")
     part.ring(
-        (wx, top, wz), L.ROULETTE_WHEEL_RADIUS, 0.72, 0.03, "charcoal_soft", 32
+        (wx, top, wz), L.ROULETTE_WHEEL_RADIUS, 0.72, 0.03, "lacquer", 48
     )
 
     # The board that says how the round stands. A mesh of its own: it hangs
@@ -1554,17 +1650,46 @@ def build_roulette_table() -> list[Part]:
     return [part, board]
 
 
+def _padded_rail(
+    part: Part, outer: list[UV], inner: list[UV], y0: float, height: float, closed: bool
+) -> None:
+    """A padded rail between two (x, z) outlines that run anticlockwise seen
+    from above, rounded over from one to the other."""
+    steps = 6
+    profile = [
+        (0.5 - 0.5 * math.cos(math.pi * k / steps), y0 + height * math.sin(math.pi * k / steps) ** 0.6)
+        for k in range(1, steps)
+    ]
+    profile = [(0.0, y0), *profile, (1.0, y0)]
+    rows = [
+        [part._vert((ox + (ix - ox) * t, y, oz + (iz - oz) * t)) for t, y in profile]
+        for (ox, oz), (ix, iz) in zip(outer, inner, strict=True)
+    ]
+    count = len(rows)
+    for i in range(count if closed else count - 1):
+        a, b = rows[i], rows[(i + 1) % count]
+        for k in range(steps):
+            part._face([a[k], b[k], b[k + 1], a[k + 1]], "rail", True)
+    if not closed:
+        part._face(list(rows[0]), "rail")
+        part._face(list(reversed(rows[-1])), "rail")
+
+
 def build_roulette_rail() -> list[Part]:
     """The padded rail around the table top: the part that lights up when a
     player looks at the table. One material, one draw call."""
     hx, hz = L.ROULETTE_HALF
     top, rail = L.ROULETTE_TOP, L.ROULETTE_RAIL
     part = Part("RouletteRail")
-    y0, y1 = top, top + 0.07
-    part.box((-hx, y0, hz - rail), (hx, y1, hz), "blue", "-y")
-    part.box((-hx, y0, -hz), (hx, y1, -hz + rail), "blue", "-y")
-    part.box((-hx, y0, -hz + rail), (-hx + rail, y1, hz - rail), "blue", "-y")
-    part.box((hx - rail, y0, -hz + rail), (hx, y1, hz - rail), "blue", "-y")
+    ix, iz = hx - rail, hz - rail
+    _padded_rail(
+        part,
+        [(-hx, hz), (hx, hz), (hx, -hz), (-hx, -hz)],
+        [(-ix, iz), (ix, iz), (ix, -iz), (-ix, -iz)],
+        top,
+        0.075,
+        closed=True,
+    )
     return [part]
 
 
@@ -1627,7 +1752,7 @@ def build_roulette_wheel() -> list[Part]:
             text(part, str(number), 0.058, 0.002, "cream", flat=True)
     # A low lip round the rim: a high one hides the numbers nearest a player.
     part.ring((0, 0.035, 0), outer, radius, 0.012, "cream", 37)
-    part.cylinder((0, 0.035, 0), inner, 0.07, "blue", 24, top_radius=0.12, caps="")
+    part.cylinder((0, 0.035, 0), inner, 0.07, "rail", 32, top_radius=0.12, caps="")
     part.cylinder((0, 0.105, 0), 0.12, 0.05, "cream", 12)
     part.cylinder((0, 0.155, 0), 0.035, 0.09, "teal", 8)
     part.sphere((0, 0.27, 0), 0.045, "coral", 10, 6)
@@ -1638,7 +1763,7 @@ def build_roulette_wheel() -> list[Part]:
     return [part]
 
 
-def card_table_outline(inset: float = 0.0, segments: int = 20) -> list[UV]:
+def card_table_outline(inset: float = 0.0, segments: int = 32) -> list[UV]:
     """The edge of a card table's top as (x, z), `inset` in from it all
     round: anticlockwise seen from above, from the corner on the dealer's
     right round the players' curve, then along the dealer's straight edge."""
@@ -1674,12 +1799,12 @@ def _card_table(name: str, model: str, board: bool = True) -> Part:
     it if it has one. See layout.py for which way round a table is."""
     radius, back, top = L.CARD_TABLE_RADIUS, L.CARD_TABLE_BACK, L.CARD_TABLE_TOP
     part = Part(name)
-    part.cylinder((0, 0.0, 0.3), 0.55, 0.08, "charcoal", 16)
-    part.cylinder((0, 0.08, 0.3), 0.28, 0.52, "charcoal", 12, caps="")
+    part.cylinder((0, 0.0, 0.3), 0.55, 0.08, "lacquer", 32)
+    part.cylinder((0, 0.08, 0.3), 0.28, 0.52, "lacquer", 24, caps="")
     part.cylinder((0, 0.3, 0.3), 0.3, 0.06, "coral", 12)
     _slab(part, card_table_outline(0.12), 0.6, top - 0.08, "blue_dark", None)
     _slab(part, card_table_outline(0.1), 0.68, 0.72, "teal", "teal")
-    _slab(part, card_table_outline(), top - 0.08, top, "charcoal", "felt")
+    _slab(part, card_table_outline(), top - 0.08, top, "lacquer", "felt")
     # Boxes that follow the half-round well enough to walk up to.
     for half, z0, z1 in ((radius, -back, 0.5), (1.15, 0.5, 0.85), (0.8, 0.85, 1.2)):
         col_box(model, (-half, 0.0, z0), (half, top + 0.07, z1))
@@ -1799,20 +1924,14 @@ def build_card_table_rail() -> list[Part]:
     """The padded rail round a card table's curve: the part that lights up
     when a player looks at the table. One material, one draw call."""
     top, rail = L.CARD_TABLE_TOP, L.CARD_TABLE_RAIL
-    y0, y1 = top, top + 0.07
     part = Part("CardTableRail")
-    # The curve only: the last two points of an outline are the dealer's edge.
-    outer, inner = card_table_outline()[:-2], card_table_outline(rail)[:-2]
-    for i in range(len(outer) - 1):
-        (ax, az), (bx, bz) = outer[i], outer[i + 1]
-        (cx, cz), (dx, dz) = inner[i], inner[i + 1]
-        part.poly([(ax, y0, az), (bx, y0, bz), (bx, y1, bz), (ax, y1, az)], "blue")
-        part.poly([(dx, y0, dz), (cx, y0, cz), (cx, y1, cz), (dx, y1, dz)], "blue")
-        part.poly([(ax, y1, az), (bx, y1, bz), (dx, y1, dz), (cx, y1, cz)], "blue")
-    # Straight on to the dealer's corners.
+    # The curve, and straight on to the dealer's corners. The last two points
+    # of an outline are the dealer's edge, which has no rail.
     radius, back = L.CARD_TABLE_RADIUS, L.CARD_TABLE_BACK
-    part.box((-radius, y0, -back), (-radius + rail, y1, 0.0), "blue", "-y +z")
-    part.box((radius - rail, y0, -back), (radius, y1, 0.0), "blue", "-y +z")
+    outer, inner = card_table_outline()[:-2], card_table_outline(rail)[:-2]
+    outer = [(-radius, -back), *outer, (radius, -back)]
+    inner = [(-radius + rail, -back), *inner, (radius - rail, -back)]
+    _padded_rail(part, outer, inner, top, 0.075, closed=False)
     return [part]
 
 
@@ -1865,7 +1984,9 @@ MODELS = {
     "neon_sign": build_neon_sign,
     "mall_shell": build_shell,
     "casino_shell": build_casino_shell,
+    "casino_lights": build_casino_lights,
     "slot_machine": build_slot_machine,
+    "slot_lights": build_slot_lights,
     "slot_panel": build_slot_panel,
     "roulette_table": build_roulette_table,
     "roulette_rail": build_roulette_rail,
@@ -1914,7 +2035,7 @@ def main() -> None:
         report.append((name, len(objects), triangles))
         # Lay the kit out in a row in the .blend (the mall and casino shells stay
         # where they stand in the map).
-        if name not in ("mall_shell", "casino_shell"):
+        if name not in ("mall_shell", "casino_shell", "casino_lights"):
             kit_x += 9.0
             for obj in objects:
                 obj.location.x = kit_x

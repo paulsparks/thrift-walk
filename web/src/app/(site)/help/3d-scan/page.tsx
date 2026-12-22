@@ -358,7 +358,7 @@ const groups: { title: string; faqs: Faq[] }[] = [
                                 My Stores
                             </Link>
                             , add an item (or edit one), choose{" "}
-                            <strong>3D scan model</strong> and pick one of your
+                            <strong>A 3D model</strong> and pick one of your
                             finished scans.
                         </li>
                         <li>

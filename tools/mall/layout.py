@@ -115,10 +115,16 @@ MATERIALS: dict[str, Surface] = {
     "neon_teal": Surface(_TEAL, 0.4, 1.8),
     "neon_coral": Surface(_CORAL, 0.4, 1.8),
     "light_panel": Surface(_CREAM, 0.4, 1.2),
-    "screen": Surface(mix("muted", "neutral", 0.25), 0.2, 1.0),
     "water": Surface(mix("secondary", "neutral", 0.15), 0.08, 0.35),
     "glass_night": Surface(mix("muted", "primary", 0.55), 0.1, 0.25),
     "leaf": Surface(_TEAL, 0.6, two_sided=True),
+    # The casino's own carpet: its pattern is drawn by build_textures.py.
+    "carpet_casino": Surface(_BLUE_DARK, 1.0),
+    # The bulbs that chase round signs and slot machines (bulbs.gdshader).
+    "bulbs": Surface(_CREAM, 0.4, 1.0),
+    # Lacquer and padded leather, polished enough to catch the lamps.
+    "lacquer": Surface(_CHARCOAL, 0.18),
+    "rail": Surface(_BLUE, 0.24),
     # The roulette table's cloth.
     "felt": Surface(_TEAL_DARK, 1.0, detail="carpet"),
 }
@@ -209,6 +215,11 @@ CONCOURSE_OPENING_HEIGHT = STALL_TOP
 
 TILE = 0.6
 FOUNTAIN = (0.0, 0.0, 1.0)
+# The falls: water spilling from one basin of the fountain into the next, as
+# (radius at the lip, radius where it lands, height of the lip, height of the
+# water it lands in). The water's ripples spread from where it lands.
+FOUNTAIN_FALLS = [(1.42, 1.56, 1.67, 0.42), (0.43, 0.5, 2.55, 1.62)]
+FOUNTAIN_SEGMENTS = 48
 
 
 def stall_world(number: int) -> Placement:
@@ -234,13 +245,15 @@ SPAWN_POINTS = [(x, 1.25, z) for z in (8.3, 7.0) for x in (-3.6, -1.8, 0.0, 1.8,
 
 # (x, z, yaw) of lobby and concourse furniture.
 LOBBY_PILLARS = [(-6.6, 5.2), (6.6, 5.2), (-6.6, -3.4), (6.6, -3.4)]
+# The palms' leaves reach 1.9 m: any closer to the front and back walls and they
+# come out on the other side, in the casino and the first stalls.
 LOBBY_PALMS = [
-    (-9.6, 8.6),
-    (9.6, 8.6),
-    (-9.6, -6.6),
-    (9.6, -6.6),
-    (-5.6, 8.9),
-    (5.6, 8.9),
+    (-9.6, 7.75),
+    (9.6, 7.75),
+    (-9.6, -5.75),
+    (9.6, -5.75),
+    (-6.1, 7.75),
+    (6.1, 7.75),
 ]
 # Four benches around the fountain, each facing it.
 LOBBY_BENCHES = [
@@ -249,7 +262,16 @@ LOBBY_BENCHES = [
     (-4.7, 1.0, 90.0),
     (4.7, 1.0, -90.0),
 ]
+# The ceiling lights, kept well away from the pillars: a light right beside one
+# throws a slab of shadow across half a wall.
+LOBBY_LIGHTS = [(-3.4, 5.6), (3.4, 5.6), (0.0, -4.5)]
+# Each shows a game of its own (game/scripts/world/arcade_row.gd), in this order.
 LOBBY_ARCADES = [(-10.55, 0.4, 90.0), (-10.55, 1.5, 90.0), (-10.55, 2.6, 90.0)]
+
+# An arcade cabinet's screen, in the cabinet's own space: its center, and the
+# width and height of the glass.
+ARCADE_SCREEN = (0.0, 1.37, 0.125)
+ARCADE_SCREEN_SIZE = (0.62, 0.54)
 
 # --- The casino ----------------------------------------------------------------
 # A room beyond the lobby's front wall, reached through the entrance doors
@@ -262,6 +284,12 @@ CASINO_DEPTH = 13.2
 CASINO_START_Z = LOBBY_FRONT_Z + WALL  # 10.2
 CASINO_END_Z = CASINO_START_Z + CASINO_DEPTH  # 23.4
 CASINO_CEILING = 5.0
+CASINO_CARPET_EXTENT = 3.6  # meters one repeat of the carpet's pattern covers
+CASINO_NEON = (4.03, 4.22)  # heights of the teal and the coral tube on its walls
+# The neon sign on the back wall: its middle (x, y), and half its size.
+CASINO_SIGN = (0.0, 2.85, 3.1, 0.8)
+SUIT_HEIGHT = 3.0  # middle of the neon card suits, one above each slot machine
+BULB_STRIP = 0.04  # width of a strip of chasing bulbs
 CASINO_LINING = 0.06  # the casino's own face on the lobby's front wall
 
 # Slot machines stand against the side walls, facing the room: 1-4 on the

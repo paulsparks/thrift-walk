@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import sharp from "sharp";
 
 import {
@@ -12,6 +12,7 @@ import {
 } from "@/lib/market/validation";
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
     mkdir,
@@ -19,6 +20,8 @@ import {
     readdir,
     readFile,
     rm,
+    symlink,
+    utimes,
     writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -192,7 +195,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 issueCode(h(winner.cookie)),
                 issueCode(h(winner.cookie)),
             ]);
-            assert.ok(codes.every((c) => /^\d{6}$/.test(c)));
+            assert.ok(codes.every((c) => /^[2-9A-HJKMNP-Z]{10}$/.test(c)));
             assert.notEqual(codes[0], codes[1]);
             await Promise.all(
                 codes.map((code) => redeemCode(h(loser.cookie), code)),
@@ -1392,6 +1395,318 @@ test("marketplace authorization, persistence and races", async (t) => {
         },
     );
     await t.test(
+        "a world the caller already has is answered with its revision alone",
+        async () => {
+            type World = {
+                revision: string;
+                accountId?: string;
+                stalls?: { stallId: string; mine?: boolean }[];
+            };
+            const serverWorld = (body: Record<string, unknown>) =>
+                serverOperation(
+                    serverRequest(),
+                    "world",
+                    body,
+                ) as Promise<World>;
+            const view = (who: typeof a, body: Record<string, unknown>) =>
+                clientOperation(
+                    request(who.cookie, "GET"),
+                    "world",
+                    body,
+                ) as Promise<World>;
+            // The SQL run by `fn`, on any connection.
+            const queries = async (fn: () => Promise<unknown>) => {
+                const seen: string[] = [];
+                const original = Client.prototype.query;
+                Client.prototype.query = function (
+                    this: Client,
+                    ...args: unknown[]
+                ) {
+                    const [first] = args as [string | { text: string }];
+                    seen.push(typeof first === "string" ? first : first.text);
+                    return Reflect.apply(original, this, args);
+                } as typeof original;
+                try {
+                    await fn();
+                } finally {
+                    Client.prototype.query = original;
+                }
+                return seen;
+            };
+            const store = await db.store.create({
+                data: { ownerId: a.id, name: "Unchanged" },
+            });
+            // The tests before this one used up Alice's claims for the minute.
+            await db.marketRate.deleteMany({ where: { key: `${a.id}:stall` } });
+            const make = async (name: string) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    storeId: store.id,
+                    name,
+                    details: "World revision",
+                    externalUrl: "https://example.com/item",
+                    imageAssetId: image,
+                    requestId: randomUUID(),
+                })) as { id: string };
+            const item = await make("Shown");
+            await claim(a, "stall-1", store.id);
+            await serverOperation(serverRequest(), "place", {
+                ...p,
+                itemId: item.id,
+                surfaceId: "stall-1-wall-back",
+                sessionId: a.sessionId,
+                requestId: randomUUID(),
+            });
+
+            // The game server.
+            const { revision } = await serverWorld({});
+            assert.deepEqual(await serverWorld({ revision }), { revision });
+            const asked = await queries(() => serverWorld({ revision }));
+            assert.equal(asked.length, 1, asked.join("\n"));
+            for (const old of [
+                String(BigInt(revision) - BigInt(1)),
+                String(BigInt(revision) + BigInt(1)),
+                "",
+                "-1",
+                {},
+                [revision, revision],
+            ])
+                assert.equal(
+                    (await serverWorld({ revision: old })).stalls?.length,
+                    1,
+                    JSON.stringify(old),
+                );
+
+            // A player: only for the view made for their own account.
+            const mine = { revision, viewer: a.id };
+            assert.deepEqual(await view(a, mine), {
+                revision,
+                accountId: a.id,
+            });
+            const read = await queries(() => view(a, mine));
+            assert.ok(
+                read.every((sql) => !/item_placement|stall_claim/.test(sql)),
+            );
+            const others = await view(b, mine);
+            assert.equal(others.accountId, b.id);
+            assert.equal(others.stalls?.[0].mine, false);
+            assert.equal((await view(a, { revision })).stalls?.[0].mine, true);
+            await rejects(
+                () => clientOperation(request("", "GET"), "world", mine),
+                401,
+            );
+            await db.user.update({
+                where: { id: a.id },
+                data: { approved: false },
+            });
+            await rejects(() => view(a, mine), 403);
+            await db.user.update({
+                where: { id: a.id },
+                data: { approved: true },
+            });
+
+            // Everything that changes a snapshot raises the revision, so the
+            // copy from before it is never called current.
+            let before = await view(a, {});
+            const changes = async (
+                what: string,
+                fn: () => Promise<unknown>,
+            ) => {
+                await fn();
+                const after = await view(a, {
+                    revision: before.revision,
+                    viewer: a.id,
+                });
+                assert.ok(after.stalls, what);
+                assert.notEqual(after.revision, before.revision, what);
+                before = after;
+            };
+            await changes("editing an item", () =>
+                db.item.update({
+                    where: { id: item.id },
+                    data: { name: "Renamed" },
+                }),
+            );
+            await changes("renaming a store", () =>
+                db.store.update({
+                    where: { id: store.id },
+                    data: { name: "Renamed" },
+                }),
+            );
+            await changes("deleting an item", () =>
+                db.item.delete({ where: { id: item.id } }),
+            );
+            await changes("giving up a stall", () => release(a));
+            assert.deepEqual(before.stalls, []);
+            await changes("claiming one", () => claim(a, "stall-1", store.id));
+            await changes("deleting its store", () =>
+                db.store.delete({ where: { id: store.id } }),
+            );
+            assert.deepEqual(before.stalls, []);
+            // The holder's account goes, and the claim with it.
+            const leaver = await db.user.create({
+                data: {
+                    id: randomUUID(),
+                    name: "Leaver",
+                    email: "leaver@example.test",
+                },
+            });
+            const theirs = await db.store.create({
+                data: { ownerId: leaver.id, name: "Closing" },
+            });
+            await changes("another player's claim", () =>
+                db.stallClaim.create({
+                    data: {
+                        stallId: "stall-2",
+                        userId: leaver.id,
+                        storeId: theirs.id,
+                    },
+                }),
+            );
+            await changes("deleting an account", () =>
+                db.user.delete({ where: { id: leaver.id } }),
+            );
+            assert.deepEqual(before.stalls, []);
+        },
+    );
+    await t.test(
+        "pictures come at the game's size and are kept until they change",
+        async () => {
+            const { cleanupMedia, upload } = await import("@/lib/market/media");
+            const images = await import("@/app/api/media/[id]/route");
+            const previousRoot = process.env.MEDIA_ROOT;
+            const mediaRoot = await mkdtemp(join(tmpdir(), "thrift-copies-"));
+            process.env.MEDIA_ROOT = mediaRoot;
+            const send = async (
+                width: number,
+                height: number,
+                owner = b.id,
+            ) => {
+                const form = new FormData();
+                const picture = await sharp({
+                    create: { width, height, channels: 3, background: "teal" },
+                })
+                    .png()
+                    .toBuffer();
+                form.set("image", new File([new Uint8Array(picture)], "p.png"));
+                return (
+                    await upload(
+                        new Request(`${origin}/api/market/upload`, {
+                            method: "POST",
+                            body: form,
+                        }),
+                        owner,
+                    )
+                ).id;
+            };
+            const attach = (imageAssetId: string) =>
+                db.item.create({
+                    data: { name: "Picture", details: "Copies", imageAssetId },
+                });
+            const get = (id: string, query = "", known?: string) =>
+                images.GET(
+                    new Request(`${origin}/api/media/${id}${query}`, {
+                        headers: known ? { "if-none-match": known } : {},
+                    }),
+                    { params: Promise.resolve({ id }) },
+                );
+            const size = async (response: Response) => {
+                assert.equal(response.status, 200);
+                const { width, height } = await sharp(
+                    Buffer.from(await response.arrayBuffer()),
+                ).metadata();
+                return [width, height];
+            };
+            const made: string[] = [];
+            try {
+                const big = await send(2000, 1500);
+                const small = await send(1024, 300);
+                made.push(big, small);
+                assert.deepEqual(
+                    (await readdir(mediaRoot)).sort(),
+                    [
+                        `${big}.webp`,
+                        `${big}.frame.webp`,
+                        `${big}.thumb.webp`,
+                        `${small}.webp`,
+                        `${small}.thumb.webp`,
+                    ].sort(),
+                );
+                // Not on an item yet, so not for anyone to see.
+                for (const query of ["", "?frame=1", "?thumb=1"])
+                    assert.equal((await get(big, query)).status, 404);
+                await attach(big);
+                await attach(small);
+                assert.deepEqual(await size(await get(big)), [2000, 1500]);
+                assert.deepEqual(
+                    await size(await get(big, "?frame=1")),
+                    [1024, 768],
+                );
+                assert.deepEqual(
+                    await size(await get(big, "?thumb=1")),
+                    [256, 192],
+                );
+                assert.deepEqual(
+                    await size(await get(small, "?frame=1")),
+                    [1024, 300],
+                );
+
+                // The browser keeps a picture, but asks before each use.
+                const first = await get(big, "?frame=1");
+                const tag = first.headers.get("etag") ?? "";
+                assert.match(tag, /^"[^"]+"$/);
+                assert.equal(
+                    first.headers.get("cache-control"),
+                    "private, no-cache",
+                );
+                for (const known of [tag, `W/${tag}`, `"other", ${tag}`]) {
+                    const again = await get(big, "?frame=1", known);
+                    assert.equal(again.status, 304, known);
+                    assert.equal(again.headers.get("etag"), tag);
+                    assert.equal((await again.arrayBuffer()).byteLength, 0);
+                }
+                assert.equal((await get(big, "?frame=1", '"x"')).status, 200);
+                assert.equal((await get(big, "", tag)).status, 200);
+                // Taken off its item, it is refused whatever the browser has.
+                await db.item.deleteMany({ where: { imageAssetId: big } });
+                assert.equal((await get(big, "?frame=1", tag)).status, 404);
+                await attach(big);
+
+                // An upload from before there were copies for the game.
+                await rm(join(mediaRoot, `${big}.frame.webp`));
+                assert.deepEqual(
+                    await size(await get(big, "?frame=1")),
+                    [2000, 1500],
+                );
+
+                // An upload that cannot be recorded leaves no files behind,
+                // and the cleanup job takes every copy of an old one.
+                const files = await readdir(mediaRoot);
+                await assert.rejects(() => send(2000, 1500, "nobody"));
+                assert.deepEqual(await readdir(mediaRoot), files);
+                const orphan = randomUUID();
+                const old = new Date(Date.now() - 25 * 3600000);
+                for (const copy of ["", ".frame", ".thumb", ".other"]) {
+                    const file = join(mediaRoot, `${orphan}${copy}.webp`);
+                    await writeFile(file, "old");
+                    await utimes(file, old, old);
+                }
+                await cleanupMedia();
+                assert.deepEqual(
+                    (await readdir(mediaRoot)).sort(),
+                    [...files, `${orphan}.other.webp`].sort(),
+                );
+            } finally {
+                await db.item.deleteMany({
+                    where: { imageAssetId: { in: made } },
+                });
+                await db.imageAsset.deleteMany({ where: { id: { in: made } } });
+                if (previousRoot === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = previousRoot;
+                await rm(mediaRoot, { recursive: true, force: true });
+            }
+        },
+    );
+    await t.test(
         "HTTP adapters preserve JSON, errors and image delivery",
         async () => {
             const market = await import("@/app/api/market/[...path]/route");
@@ -2270,6 +2585,40 @@ test("marketplace authorization, persistence and races", async (t) => {
                     Buffer.from(await served.arrayBuffer()),
                     bytes,
                 );
+                // The browser may keep a model, but asks before each use, here
+                // and at the owner's own address. A new model is sent.
+                const own = await import("@/app/api/scan/[id]/model/route");
+                const known = served.headers.get("etag") ?? "";
+                assert.equal(
+                    served.headers.get("cache-control"),
+                    "private, no-cache",
+                );
+                const again = (cookie = "") =>
+                    new NextRequest(modelRequest.url, {
+                        headers: { cookie, "if-none-match": known },
+                    });
+                assert.equal((await models.GET(again(), context)).status, 304);
+                assert.equal(
+                    (await own.GET(again(b.cookie), context)).status,
+                    304,
+                );
+                assert.equal(
+                    (await own.GET(again(a.cookie), context)).status,
+                    404,
+                );
+                assert.equal((await own.GET(again(), context)).status, 401);
+                const rebuilt = Buffer.from("a rebuilt model");
+                await writeFile(join(storage, "chair.glb"), rebuilt);
+                for (const response of [
+                    await models.GET(again(), context),
+                    await own.GET(again(b.cookie), context),
+                ]) {
+                    assert.equal(response.status, 200);
+                    assert.deepEqual(
+                        Buffer.from(await response.arrayBuffer()),
+                        rebuilt,
+                    );
+                }
                 assert.equal(
                     (await scans.DELETE(deleteRequest, context)).status,
                     409,
@@ -2339,6 +2688,8 @@ test("marketplace authorization, persistence and races", async (t) => {
                     (await models.GET(modelRequest, context)).status,
                     404,
                 );
+                // Not even "you have it already" once it is off the market.
+                assert.equal((await models.GET(again(), context)).status, 404);
                 // Images cannot be placed on tables; changing media clears placement.
                 await rejects(
                     () =>
@@ -2526,6 +2877,144 @@ test("marketplace authorization, persistence and races", async (t) => {
             await rm(mediaRoot, { recursive: true, force: true });
         }
     });
+    await t.test(
+        "only a missing picture or model is a 404, and cleanup survives a bad file",
+        async () => {
+            const { cleanupMedia } = await import("@/lib/market/media");
+            const images = await import("@/app/api/media/[id]/route");
+            const models = await import("@/app/api/media/models/[id]/route");
+            const oldMedia = process.env.MEDIA_ROOT;
+            const oldScans = process.env.SCAN_STORAGE_DIR;
+            const folder = await mkdtemp(join(tmpdir(), "thrift-errors-"));
+            process.env.MEDIA_ROOT = folder;
+            process.env.SCAN_STORAGE_DIR = folder;
+            const imageId = randomUUID();
+            const logged = t.mock.method(console, "error", () => {});
+            const status = async (route: typeof images, id: string) =>
+                (
+                    await route.GET(new Request(`${origin}/api/media/${id}`), {
+                        params: Promise.resolve({ id }),
+                    })
+                ).status;
+            const store = await db.store.create({
+                data: { name: "Errors", ownerId: a.id },
+            });
+            const scan = await db.scanJob.create({
+                data: {
+                    name: "Errors",
+                    status: "Completed",
+                    imagePaths: [],
+                    glbPath: "errors.glb",
+                    ownerId: a.id,
+                },
+            });
+            try {
+                await pool.query(
+                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,timezone('utc',now()))`,
+                    [imageId, a.id],
+                );
+                for (const media of [
+                    { imageAssetId: imageId },
+                    { scanJobId: scan.id },
+                ])
+                    await db.item.create({
+                        data: {
+                            name: "Errors",
+                            details: "Errors",
+                            storeId: store.id,
+                            ...media,
+                        },
+                    });
+                assert.equal(await status(images, imageId), 404);
+                assert.equal(await status(models, scan.id), 404);
+                assert.equal(logged.mock.callCount(), 0);
+                // A folder opens, but cannot be read as a file.
+                await mkdir(join(folder, `${imageId}.webp`));
+                await mkdir(join(folder, "errors.glb"));
+                assert.equal(await status(images, imageId), 503);
+                assert.equal(await status(models, scan.id), 503);
+                assert.equal(logged.mock.callCount(), 2);
+                await pool.query("ALTER TABLE item RENAME TO item_away");
+                try {
+                    assert.equal(await status(images, imageId), 503);
+                } finally {
+                    await pool.query("ALTER TABLE item_away RENAME TO item");
+                }
+
+                // The cleanup job cannot delete a folder, and a link to
+                // nothing is a file that has gone since the folder was listed.
+                const old = new Date(Date.now() - 25 * 3600000);
+                const stuck = join(folder, `${randomUUID()}.webp`);
+                await mkdir(stuck);
+                await utimes(stuck, old, old);
+                await symlink(
+                    join(folder, "nothing"),
+                    join(folder, `${randomUUID()}.webp`),
+                );
+                const receipt = randomUUID();
+                const fill = async () => {
+                    await pool.query(
+                        `INSERT INTO market_request("userId",key,fingerprint,result,"createdAt")
+                         VALUES($1,$2,'f','{}',timezone('utc',now())-interval '25 hours')`,
+                        [a.id, receipt],
+                    );
+                    for (const [id, age] of [
+                        ["expired", "-1 minute"],
+                        ["current", "1 minute"],
+                    ])
+                        await pool.query(
+                            `INSERT INTO session(id,token,"userId","updatedAt","expiresAt")
+                             VALUES($1,$1,$2,now(),timezone('utc',now())+$3::interval)
+                             ON CONFLICT DO NOTHING`,
+                            [id, a.id, age],
+                        );
+                };
+                const pruned = async () => {
+                    assert.equal(
+                        await db.marketRequest.count({
+                            where: { key: receipt },
+                        }),
+                        0,
+                    );
+                    assert.deepEqual(
+                        await db.session.findMany({
+                            where: { id: { in: ["expired", "current"] } },
+                            select: { id: true },
+                        }),
+                        [{ id: "current" }],
+                    );
+                };
+                await fill();
+                await assert.rejects(
+                    cleanupMedia,
+                    (e: unknown) =>
+                        e instanceof AggregateError && e.errors.length === 1,
+                );
+                await pruned();
+                await fill();
+                const run = spawnSync(
+                    "node_modules/.bin/tsx",
+                    ["scripts/cleanup-media.ts"],
+                    { encoding: "utf8", env: process.env },
+                );
+                assert.equal(run.status, 1);
+                assert.ok(run.stderr.includes(stuck), run.stderr);
+                await pruned();
+            } finally {
+                logged.mock.restore();
+                await db.item.deleteMany({ where: { storeId: store.id } });
+                await db.store.delete({ where: { id: store.id } });
+                await db.scanJob.delete({ where: { id: scan.id } });
+                await db.imageAsset.deleteMany({ where: { id: imageId } });
+                await db.session.deleteMany({ where: { id: "current" } });
+                if (oldMedia === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = oldMedia;
+                if (oldScans === undefined) delete process.env.SCAN_STORAGE_DIR;
+                else process.env.SCAN_STORAGE_DIR = oldScans;
+                await rm(folder, { recursive: true, force: true });
+            }
+        },
+    );
     await pool.query("DELETE FROM session WHERE id=$1", [a.sessionId]);
     await rejects(
         () =>

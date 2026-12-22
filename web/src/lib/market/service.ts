@@ -3,11 +3,12 @@ import { authContext, db } from "@/lib/db";
 
 import {
     betKey,
+    casinoHand,
     casinoRound,
     tokenAmount,
     tokenEarned,
 } from "../tokens/procedures";
-import { digest, rate as enforceRate } from "./procedures";
+import { digest, rate as enforceRate, worldRevision } from "./procedures";
 import {
     fail,
     placement,
@@ -41,6 +42,13 @@ export function trusted(req: Request) {
 export const rate = (key: string, limit = 60) => enforceRate(db, key, limit);
 // The world as the game server sees it (including who holds each stall).
 export const snapshot = () => db.$procs.marketServerWorld();
+// The answer to a caller that says it has the world at `revision` already: only
+// the revision, if that is still the newest, or null if it needs a snapshot.
+async function unchanged(revision: unknown) {
+    if (revision == null) return null;
+    const current = await worldRevision(db);
+    return String(revision) === current ? { revision: current } : null;
+}
 function receipt(key: unknown, body: unknown) {
     return {
         key: text(key, "Request ID", 100),
@@ -140,7 +148,12 @@ export async function clientOperation(
         case "ticket":
             return procs.marketIssueTicket();
         case "world":
-            return mine(procs.marketWorld());
+            // A player's snapshot marks their own stall, so a copy made for
+            // another account (or for an unnamed one) is never good enough.
+            return mine(
+                (b.viewer === s.user.id && (await unchanged(b.revision))) ||
+                    procs.marketWorld(),
+            );
         default:
             return fail(404, "NOT_FOUND", "Operation not found.");
     }
@@ -158,7 +171,7 @@ export async function serverOperation(
     const procs = db.$procs;
     switch (op) {
         case "world":
-            return procs.marketServerWorld();
+            return (await unchanged(b.revision)) ?? procs.marketServerWorld();
         case "redeem":
             return procs.marketRedeemTicket({
                 args: {
@@ -298,6 +311,9 @@ export async function serverOperation(
             return procs.casinoRefund({
                 args: b.round == null ? {} : { round: casinoRound(b.round) },
             });
+        // A whole poker hand, every seat or none.
+        case "casino-hand":
+            return casinoHand(db, { requestId: b.requestId, seats: b.seats });
         default:
             return fail(404, "NOT_FOUND", "Operation not found.");
     }

@@ -1,6 +1,8 @@
 import { boundedBody, MarketError } from "@/lib/market/validation";
 import {
     clientIp,
+    confirmRejoin,
+    isRejoinToken,
     isUnsubscribeToken,
     limitUnsubscribe,
     unsubscribe,
@@ -23,6 +25,11 @@ export const runtime = "nodejs";
 // and the client POSTs that body to this URL. The token is the only
 // credential: it is random, one per address, and only ever in that address's
 // emails, so there is no session or origin check.
+//
+// The link that confirms rejoining after unsubscribing works the same way:
+//   /api/newsletter/unsubscribe?rejoin=...
+// Its token is signed and expires (sendRejoin in lib/newsletter.ts). It lives
+// here because it needs the same signed-out access, page and rate limit.
 //
 // The page is plain HTML with its own small stylesheet in the site's two
 // themes, as it is not part of the app's layout.
@@ -94,11 +101,11 @@ type Page = {
     title: string;
     /** Paragraphs of plain text. */
     body: string[];
-    /** Shows the Unsubscribe button, posting this token. */
-    token?: string;
+    /** Shows a button that posts this token back here. */
+    action?: { name: "token" | "rejoin"; token: string; button: string };
 };
 
-function page({ title, body, token }: Page, status = 200) {
+function page({ title, body, action }: Page, status = 200) {
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -119,10 +126,10 @@ function page({ title, body, token }: Page, status = 200) {
 <h1>${escapeHtml(title)}</h1>
 ${body.map((p) => `<p>${escapeHtml(p)}</p>`).join("\n")}
 ${
-    token
+    action
         ? `<form method="post" action="/api/newsletter/unsubscribe">
-<input type="hidden" name="token" value="${escapeHtml(token)}">
-<button type="submit">Unsubscribe</button>
+<input type="hidden" name="${action.name}" value="${escapeHtml(action.token)}">
+<button type="submit">${escapeHtml(action.button)}</button>
 </form>`
         : `<p><a class="button" href="/">Go to ThriftWalk</a></p>`
 }
@@ -141,17 +148,40 @@ const INVALID: Page = {
     ],
 };
 
+const INVALID_REJOIN: Page = {
+    title: "This link doesn’t work",
+    body: [
+        "This link is incomplete, has expired or was already used. If you’re not on the mailing list and want to be, sign in and join again from the bottom of any page on the site.",
+    ],
+};
+
+const COMING_BACK =
+    "If you change your mind and this is the email address of your ThriftWalk account, sign in and join again from the bottom of any page on the site. We’ll email you a link to confirm. Any other address stays off the list once it has left, so nobody can sign it up again for you.";
+
 /** Shows the confirmation page. Changes nothing. */
 export function GET(req: Request) {
-    const token = new URL(req.url).searchParams.get("token");
+    const params = new URL(req.url).searchParams;
+    const rejoin = params.get("rejoin");
+    if (rejoin !== null) {
+        if (!isRejoinToken(rejoin)) return page(INVALID_REJOIN, 400);
+        return page({
+            title: "Back on the mailing list?",
+            body: [
+                "Press the button to get ThriftWalk product update emails at this address again.",
+                "If you didn’t ask for this, close this page. The address stays off the list.",
+            ],
+            action: { name: "rejoin", token: rejoin, button: "Rejoin" },
+        });
+    }
+    const token = params.get("token");
     if (!isUnsubscribeToken(token)) return page(INVALID, 400);
     return page({
         title: "Leave the mailing list?",
         body: [
             "Press the button to stop getting ThriftWalk product update emails at this address.",
-            "If you change your mind and this is the email address of your ThriftWalk account, sign in and join again from the bottom of any page on the site. Any other address stays off the list once it has left, so nobody can sign it up again for you.",
+            COMING_BACK,
         ],
-        token,
+        action: { name: "token", token, button: "Unsubscribe" },
     });
 }
 
@@ -165,7 +195,7 @@ async function readForm(req: Request): Promise<URLSearchParams | FormData> {
     return new URLSearchParams(new TextDecoder().decode(bytes));
 }
 
-/** The page's button, or a mail client's one-click unsubscribe. */
+/** Either page's button, or a mail client's one-click unsubscribe. */
 export async function POST(req: Request) {
     let oneClick = false;
     try {
@@ -174,6 +204,19 @@ export async function POST(req: Request) {
             return new URLSearchParams();
         });
         oneClick = form.get("List-Unsubscribe") === "One-Click";
+        const rejoin = form.get("rejoin");
+        if (rejoin !== null && !oneClick) {
+            if (!isRejoinToken(rejoin)) return page(INVALID_REJOIN, 400);
+            await limitUnsubscribe(clientIp(req.headers));
+            if (!(await confirmRejoin(rejoin)))
+                return page(INVALID_REJOIN, 404);
+            return page({
+                title: "You’re back on the list",
+                body: [
+                    "This address will get ThriftWalk product update emails again. Every email has a link to unsubscribe.",
+                ],
+            });
+        }
         const fromForm = form.get("token");
         const token =
             typeof fromForm === "string" && fromForm
@@ -195,7 +238,7 @@ export async function POST(req: Request) {
             title: "You’re unsubscribed",
             body: [
                 "This address won’t get ThriftWalk product update emails any more.",
-                "If you change your mind and this is the email address of your ThriftWalk account, sign in and join again from the bottom of any page on the site. Any other address stays off the list once it has left, so nobody can sign it up again for you.",
+                COMING_BACK,
             ],
         });
     } catch (e) {

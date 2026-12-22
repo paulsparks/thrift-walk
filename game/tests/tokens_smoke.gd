@@ -1,7 +1,24 @@
 extends Node
 ## No backend needed: checks the token counter on screen, the notice for the
 ## daily grant, and how the game server's token calls behave when the backend
-## cannot be reached. Run with THRIFT_API_URL=http://127.0.0.1:1.
+## cannot be reached, or takes a bet and its answer is lost. Run with THRIFT_API_URL=http://127.0.0.1:1.
+const SLOT_MACHINE := preload("res://scenes/objects/casino/slot_machine.tscn")
+
+
+## The real token calls, for a player who is not really in the mall.
+class Bank:
+	extends RefCounted
+
+	func debit(
+		_id: int, amount: int, reason: String, request_id: String, round_id: String = ""
+	) -> Dictionary:
+		var body := {"amount": amount, "reason": reason, "requestId": request_id, "round": round_id}
+		return await Tokens.call("_change", "user-7", "token-debit", body)
+
+	func void_bet(user_id: String, request_id: String) -> Dictionary:
+		return await Tokens.void_bet(user_id, request_id)
+
+
 var _failed := false
 var _changes := 0
 var _grants: Array[int] = []
@@ -10,6 +27,13 @@ var _grants: Array[int] = []
 var _backend: TCPServer
 var _joins := 0
 var _down_for := 0
+# The same for bets: how many debits it takes without an answer, what it says
+# to the next ones, the request IDs it took, and those it was asked to call off.
+var _lost_debits := 0
+var _debit_status := "200 OK"
+var _debit_body := ""
+var _taken: Array[String] = []
+var _voided: Array[String] = []
 
 
 func _ready() -> void:
@@ -23,6 +47,7 @@ func _ready() -> void:
 	_check_touch_layout()
 	await _check_server_calls()
 	await _check_join_retry()
+	await _check_lost_answers()
 	print("TOKENS_SMOKE_PASS" if not _failed else "TOKENS_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
 
@@ -193,13 +218,7 @@ func _check_server_calls() -> void:
 func _check_join_retry() -> void:
 	var base_url := Api.base_url
 	Tokens.retry_seconds = 0.05
-	_backend = TCPServer.new()
-	var port := int(OS.get_environment("TOKENS_TEST_BACKEND_PORT"))
-	if port == 0:
-		port = 18299
-	check(_backend.listen(port, "127.0.0.1") == OK, "the stand-in backend starts")
-	Api.base_url = "http://127.0.0.1:%d" % port
-	_serve()
+	_start_backend()
 	# Down for longer than one call's attempts, then back.
 	_down_for = Tokens.ATTEMPTS + 1
 	Server._identities[7] = {"sessionId": "s7", "userId": "user-7", "ready": true}
@@ -228,6 +247,92 @@ func _check_join_retry() -> void:
 	Api.base_url = base_url
 
 
+## A bet the backend took, whose answer was lost, and whose retry is then
+## refused (the player's session ended meanwhile): every game calls it off, so
+## that it is not swept up as lost with the round.
+func _check_lost_answers() -> void:
+	var base_url := Api.base_url
+	Tokens.retry_seconds = 0.05
+	_start_backend()
+	var bank := Bank.new()
+	Casino.bank = bank
+	# What Tokens says of it.
+	_debit_says("401 Unauthorized", '{"code":"SESSION_ENDED","message":"No."}')
+	_lost_debits = 1
+	var result := await bank.debit(7, 5, "casino_bet", "b1", "round")
+	check((result.status as int) == 401 and result.uncertain as bool, "a refusal after an outage")
+	result = await bank.debit(7, 5, "casino_bet", "b2", "round")
+	check((result.status as int) == 401 and not (result.uncertain as bool), "a plain refusal")
+	_debit_says("409 Conflict", '{"code":"INSUFFICIENT_TOKENS","message":"No."}')
+	_lost_debits = 1
+	result = await bank.debit(7, 5, "casino_bet", "b3", "round")
+	check(not (result.uncertain as bool), "too few tokens: none were taken")
+	_debit_says("200 OK", '{"balance":5,"lifetimeEarned":10}')
+	_lost_debits = 1
+	result = await bank.debit(7, 5, "casino_bet", "b4", "round")
+	check(result.ok as bool and not (result.uncertain as bool), "taken at the second attempt")
+	# What the games do about it.
+	var machine := SLOT_MACHINE.instantiate() as SlotMachine
+	add_child(machine)
+	Casino.void_ms = 20
+	Casino.set("_open", true)
+	for status: String in ["401 Unauthorized", "403 Forbidden", "426 Upgrade Required"]:
+		_debit_says(status, '{"code":"REFUSED","message":"No."}')
+		await _check_called_off(
+			"roulette " + status, Casino.place_bet.bind(7, "user-7", Roulette.Spot.RED, 5)
+		)
+	await _check_called_off(
+		"a slot machine", Casino.play_slot.bind(7, "user-7", machine.number, Slots.BETS[0])
+	)
+	await _check_called_off(
+		"baccarat", BaccaratGame.place_bet.bind(7, "user-7", Baccarat.Spot.PLAYER, 5)
+	)
+	await _check_called_off("blackjack", BlackjackGame.start.bind(7, "user-7", Blackjack.BETS[0]))
+	var deal := BlackjackGame.Deal.new()
+	deal.user_id = "user-7"
+	deal.stake = 2
+	deal.round_id = "blackjack-test"
+	await _check_called_off(
+		"a double",
+		func() -> Dictionary: return await BlackjackGame.call("_raise", 7, deal, "double")
+	)
+	await _check_called_off(
+		"poker chips", PokerGame.take_seat.bind(7, "user-7", "Seven", Poker.BUY_INS[0])
+	)
+	machine.queue_free()
+	Casino.set("_open", false)
+	Casino.bank = Tokens
+	_backend.stop()
+	_backend = null
+	Api.base_url = base_url
+
+
+func _check_called_off(what: String, bet: Callable) -> void:
+	_taken.clear()
+	_voided.clear()
+	_lost_debits = 1
+	var reply: Dictionary = await bet.call()
+	check(str(reply.get("message", "")) == Casino.UNCONFIRMED, what + ": the bet does not count")
+	check(_taken.size() == 1, what + ": though the backend took it")
+	await _until(func() -> bool: return not _voided.is_empty(), 3000)
+	check(_voided == _taken, what + ": and it is called off")
+
+
+func _debit_says(status: String, body: String) -> void:
+	_debit_status = status
+	_debit_body = body
+
+
+func _start_backend() -> void:
+	_backend = TCPServer.new()
+	var port := int(OS.get_environment("TOKENS_TEST_BACKEND_PORT"))
+	if port == 0:
+		port = 18299
+	check(_backend.listen(port, "127.0.0.1") == OK, "the stand-in backend starts")
+	Api.base_url = "http://127.0.0.1:%d" % port
+	_serve()
+
+
 func _serve() -> void:
 	while _backend != null:
 		if _backend.is_connection_available():
@@ -253,12 +358,28 @@ func _answer(connection: StreamPeerTCP) -> void:
 		if _joins > _down_for:
 			status = "200 OK"
 			body = '{"balance":10,"lifetimeEarned":10,"granted":10}'
+	elif received.begins_with("POST /api/market/server/token-debit "):
+		status = _debit_status
+		body = _debit_body
+		if _lost_debits > 0:
+			_lost_debits -= 1
+			_taken.append(_request_id(received))
+			status = "503 Service Unavailable"
+	elif received.begins_with("POST /api/market/server/casino-void "):
+		_voided.append(_request_id(received))
+		status = "200 OK"
+		body = '{"balance":10,"lifetimeEarned":10,"refunded":5}'
 	var response := "HTTP/1.1 %s\r\nContent-Type: application/json\r\n" % status
 	response += "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % [body.length(), body]
 	connection.put_data(response.to_utf8_buffer())
 	for frame in 30:
 		await get_tree().process_frame
 	connection.disconnect_from_host()
+
+
+func _request_id(received: String) -> String:
+	var sent: Variant = JSON.parse_string(received.substr(received.find("\r\n\r\n") + 4))
+	return str((sent as Dictionary).get("requestId", "")) if sent is Dictionary else ""
 
 
 func _content_length(head: String) -> int:

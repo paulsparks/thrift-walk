@@ -20,23 +20,43 @@ async function requireAdmin(headers: Headers) {
 
 export { guessNetwork };
 
+// New codes are ten of these characters: no 0, O, 1, I or L, which are easy to
+// mix up. Codes handed out before that are six digits and still work. The
+// database checks the same two forms (approval_code_code_check).
+const CODE_CHARACTERS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+const CODE_LENGTH = 10;
+const CODE_FORM = /^(\d{6}|[2-9A-HJKMNP-Z]{10})$/;
+
+/**
+ * A typed code as it is stored: upper case, without spaces and dashes.
+ * Null when it cannot be a code.
+ */
+export function normalizeCode(value: unknown) {
+    if (typeof value !== "string" || value.length > 100) return null;
+    const code = value.replace(/[\s\p{Pd}]/gu, "").toUpperCase();
+    return CODE_FORM.test(code) ? code : null;
+}
+
 export async function listCodes(headers: Headers) {
     await requireAdmin(headers);
     const rows = await db.approvalCode.findMany({ orderBy: { code: "asc" } });
     return rows.map((row) => row.code);
 }
 
-export async function deleteCode(headers: Headers, code: string) {
+export async function deleteCode(headers: Headers, value: string) {
     await requireAdmin(headers);
-    if (typeof code !== "string" || !/^\d{6}$/.test(code))
-        fail(422, "INVALID_CODE", "Invalid approval code.");
+    const code = normalizeCode(value);
+    if (!code) fail(422, "INVALID_CODE", "Invalid approval code.");
     await db.approvalCode.deleteMany({ where: { code } });
 }
 
 export async function issueCode(headers: Headers) {
     await requireAdmin(headers);
     for (let attempt = 0; attempt < 100; attempt++) {
-        const code = randomInt(1000000).toString().padStart(6, "0");
+        const code = Array.from(
+            { length: CODE_LENGTH },
+            () => CODE_CHARACTERS[randomInt(CODE_CHARACTERS.length)],
+        ).join("");
         const created = await db.$qb
             .insertInto("ApprovalCode")
             .values({ code })
@@ -48,8 +68,8 @@ export async function issueCode(headers: Headers) {
     return fail(503, "UNAVAILABLE", "Could not generate a code. Try again.");
 }
 
-// Invite codes are six digits, so wrong guesses are limited, both for each
-// account and for each network address (one IPv4 address, or one IPv6 /64,
+// Old invite codes are only six digits, so wrong guesses are limited, both for
+// each account and for each network address (one IPv4 address, or one IPv6 /64,
 // which a single home or server usually holds whole). Each gets a few free
 // wrong codes; after that every wrong code means a wait that doubles, from
 // one minute up to a day. The count is forgotten after a week without a wrong
@@ -93,14 +113,19 @@ function minutes(ms: number) {
 
 type Attempt = { approved: true } | { wrong: true } | { waitMs: number };
 
-export async function redeemCode(headers: Headers, code: unknown) {
+export async function redeemCode(headers: Headers, value: unknown) {
     const session = await currentSession(headers);
     if (!session) fail(401, "UNAUTHORIZED", "Sign in to enter a code.");
     if (session.user.approved) return;
     // A flood guard only: wrong codes are limited below.
     await rate(db, `approval:${session.user.id}`, 20);
-    if (typeof code !== "string" || !/^\d{6}$/.test(code))
-        fail(422, "INVALID_CODE", "Enter a six-digit code.");
+    const code = normalizeCode(value);
+    if (!code)
+        fail(
+            422,
+            "INVALID_CODE",
+            "Enter a code of 10 letters and digits. Older codes are six digits.",
+        );
     const accountKey = `invite-guess:user:${session.user.id}`;
     const networkKey = `invite-guess:ip:${guessNetwork(clientIp(headers))}`;
     const scopes = [accountKey, networkKey].sort();

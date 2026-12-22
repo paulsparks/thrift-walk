@@ -48,9 +48,13 @@ test("sign-in and account security", async (t) => {
         FREE_WRONG_CODES,
         FREE_WRONG_CODES_PER_NETWORK,
         guessNetwork,
+        issueCode,
+        listCodes,
+        normalizeCode,
         redeemCode,
         waitAfterWrongCode,
     } = await import("@/lib/approval");
+    const { getSafeRedirect } = await import("@/lib/auth-redirect");
     const proxy = (await import("@/proxy")).default;
     t.after(async () => {
         await db.$disconnect();
@@ -60,10 +64,19 @@ test("sign-in and account security", async (t) => {
     });
     for (const name of (await readdir("zenstack/migrations"))
         .filter((n) => /^\d/.test(n))
-        .sort())
+        .sort()) {
+        // Six-digit codes from before the longer ones: one still unused, one
+        // used (using a code deletes it).
+        if (name.endsWith("_longer_approval_codes")) {
+            await pool.query(
+                "INSERT INTO approval_code VALUES ('012345'), ('543210')",
+            );
+            await pool.query("DELETE FROM approval_code WHERE code = '543210'");
+        }
         await pool.query(
             await readFile(`zenstack/migrations/${name}/migration.sql`, "utf8"),
         );
+    }
 
     const cookieOf = (r: Response) =>
         r.headers
@@ -114,6 +127,29 @@ test("sign-in and account security", async (t) => {
         assert.ok(free > FREE_WRONG_CODES);
         assert.equal(waitAfterWrongCode(free, free), 0);
         assert.equal(waitAfterWrongCode(free + 1, free), 60_000);
+    });
+
+    await t.test("redirects work however the site address is written", () => {
+        try {
+            for (const base of [
+                "https://app.example.com",
+                "https://app.example.com/",
+                "https://App.Example.COM",
+            ]) {
+                process.env.BETTER_AUTH_URL = base;
+                assert.equal(getSafeRedirect("/play?x=1#a"), "/play?x=1#a");
+                for (const bad of [
+                    "https://evil.example/play",
+                    "//evil.example",
+                    "/\\evil.example",
+                    "/.//evil.example",
+                    "javascript:alert(1)",
+                ])
+                    assert.equal(getSafeRedirect(bad), "/", bad);
+            }
+        } finally {
+            process.env.BETTER_AUTH_URL = origin;
+        }
     });
 
     await t.test("sign-up refuses a bad display name or photo", async () => {
@@ -225,6 +261,71 @@ test("sign-in and account security", async (t) => {
             assert.equal(await db.session.count({ where: { userId: id } }), 0);
         },
     );
+
+    await t.test("old and new invite codes each work once", async () => {
+        const from = (cookie: string) =>
+            new Headers({ cookie, "x-forwarded-for": "198.51.100.30" });
+        const boss = await member("boss@example.test");
+        await db.user.update({
+            where: { id: boss.id },
+            data: { approved: true, role: "Admin" },
+        });
+        // The migration kept the unused six-digit code.
+        assert.deepEqual(await listCodes(from(boss.cookie)), ["012345"]);
+        const issued = await issueCode(from(boss.cookie));
+        assert.match(issued, /^[2-9A-HJKMNP-Z]{10}$/);
+
+        assert.equal(normalizeCode(" abcde\u2013fghjk "), "ABCDEFGHJK");
+        for (const bad of [
+            "",
+            "12345",
+            "1234567",
+            "ABCDEFGHJ0",
+            "ABCDEFGHJ",
+            7,
+        ])
+            assert.equal(normalizeCode(bad), null, String(bad));
+
+        const typed = ` ${issued.slice(0, 5)}-${issued.slice(5)} `;
+        const later = await member("later@example.test");
+        for (const [n, code, stored] of [
+            [0, "012 345", "012345"],
+            [1, typed.toLowerCase(), issued],
+        ] as const) {
+            const user = await member(`invited${n}@example.test`);
+            await redeemCode(from(user.cookie), code);
+            const row = await db.user.findUniqueOrThrow({
+                where: { id: user.id },
+            });
+            assert.equal(row.approved, true);
+            await rejects(
+                () => redeemCode(from(later.cookie), stored),
+                422,
+                "INVALID_CODE",
+            );
+        }
+        // The used-up code from before the migration did not come back.
+        await rejects(
+            () => redeemCode(from(later.cookie), "543210"),
+            422,
+            "INVALID_CODE",
+        );
+        assert.deepEqual(await listCodes(from(boss.cookie)), []);
+        // A code that is not well-formed is not counted as a guess.
+        const key = `invite-guess:user:${later.id}`;
+        const guesses = () =>
+            db.marketRate.findUniqueOrThrow({ where: { key } });
+        assert.equal((await guesses()).count, 3);
+        await rejects(() => redeemCode(from(later.cookie), "ABC"), 422);
+        assert.equal((await guesses()).count, 3);
+        // The database refuses any other form.
+        for (const code of ["ABCDEFGHJ0", "abcdefghjk", "ABCDEFGHJ", "1234567"])
+            await assert.rejects(
+                () =>
+                    pool.query("INSERT INTO approval_code VALUES ($1)", [code]),
+                /approval_code_code_check/,
+            );
+    });
 
     await t.test("wrong invite codes lead to growing waits", async () => {
         await db.approvalCode.create({ data: { code: "123456" } });

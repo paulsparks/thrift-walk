@@ -10,6 +10,9 @@ const RETRY_MAX_S := 120.0
 static var _model_shape := _box_shape(ScanModel.DISPLAY_SIZE)
 static var _frame_shape := _box_shape(FRAME_SIZE)
 var data: Dictionary = {}
+## Off while walls hide this item from the camera (see Sightlines).
+var seen := true
+var _stall := &""
 var _image_id := ""
 var _scan_id := ""
 var _model: Node3D
@@ -37,6 +40,12 @@ func update_data(next: Dictionary) -> void:
 		global_transform = Market.surface_transform(surface) * local
 	else:
 		transform = local
+	var stall := StringName(str(data.get("surfaceId", "")).get_slice("-", 1))
+	if stall != _stall:
+		if not _stall.is_empty():
+			remove_from_group(Sightlines.ITEMS + _stall)
+		_stall = stall
+		add_to_group(Sightlines.ITEMS + _stall)
 	# Hide items whose surface is no longer in the scene instead of floating them.
 	visible = surface != null
 	collider.disabled = surface == null
@@ -61,6 +70,20 @@ func update_data(next: Dictionary) -> void:
 			_model.queue_free()
 		_model = null
 		_load(_load_version)
+
+
+## Draws this item or not. It stays where it is and can still be used.
+func set_seen(value: bool) -> void:
+	if seen == value:
+		return
+	seen = value
+	_apply_seen()
+
+
+## (On layer 0 nothing is drawn. `visible` is taken: see update_data.)
+func _apply_seen() -> void:
+	for part: Node in find_children("*", "GeometryInstance3D", true, false):
+		(part as GeometryInstance3D).layers = 1 if seen else 0
 
 
 static func _box_shape(size: Vector3) -> BoxShape3D:
@@ -95,12 +118,14 @@ func _load_model(id: String, version: int) -> void:
 		message.position.z = 0.1
 		_model = message
 		add_child(_model)
+		_apply_seen()
 		if not Market.gave_up(id, true):
 			_retry(version)
 		return
 	_failures = 0
 	_model = packed.instantiate() as Node3D
 	add_child(_model)
+	_apply_seen()
 
 
 ## Tries the download again later, unless the item changes first.

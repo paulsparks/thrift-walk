@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 
 import outline
-from diagnostics import log_resources, stage, timed
+from diagnostics import ScanError, log_resources, stage, timed
 
 log = logging.getLogger("pipeline")
 
@@ -292,6 +292,8 @@ def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
     """Convert uploads to upright RGB JPEGs MASt3R can read (handles HEIC)."""
     from PIL import Image, ImageOps
 
+    from photo_texture import open_upload
+
     try:
         from pillow_heif import register_heif_opener
 
@@ -303,13 +305,20 @@ def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
     prepared: list[str] = []
     for index, path in enumerate(image_paths, start=1):
         try:
-            with Image.open(path) as source:
+            with open_upload(path) as source:
                 # Phones store rotation in EXIF; bake it in so all views agree.
                 upright = ImageOps.exif_transpose(source).convert("RGB")
-        except (OSError, Image.DecompressionBombError) as exc:
+        except (
+            OSError,
+            # Damaged PNG and HEIC files raise these.
+            SyntaxError,
+            ValueError,
+            EOFError,
+            Image.DecompressionBombError,
+        ) as exc:
             # Pillow's own message names the file's path on the server.
             log.warning("Could not read photo %d: %s", index, exc)
-            raise ValueError(
+            raise ScanError(
                 f"Photo {index} could not be read. Please retake it and try again."
             ) from None
         upright.thumbnail((1600, 1600))  # plenty for a 512px model
@@ -497,7 +506,7 @@ def check_camera_spread(camera_to_world: Sequence[np.ndarray] | np.ndarray) -> N
     spread = float(np.degrees(np.arccos(np.clip((axes @ axes.T).min(), -1.0, 1.0))))
     log.info("The photos' viewing directions span %.1f degrees", spread)
     if spread < MIN_VIEW_SPREAD_DEGREES:
-        raise RuntimeError(
+        raise ScanError(
             "The photos could not be placed around the item: they all seem to "
             "look at it from the same side. Take them again all the way around "
             "it, with the whole item in every photo at about the same distance, "
@@ -540,7 +549,7 @@ def fuse_views(
     if all_colours.size and all_colours.max() > 1.0:  # tolerate 0..255 input
         all_colours /= 255.0
     if len(all_points) < 1000:
-        raise RuntimeError(
+        raise ScanError(
             "Too few 3D points were reconstructed. Try more photos with more "
             "overlap, even lighting and a non-shiny item."
         )
@@ -1084,6 +1093,17 @@ def _item_cluster(pcd, voxel: float, photo_views=None):
     return pcd
 
 
+# For the player, as ScanErrors.
+NOTHING_ABOVE_SUPPORT = (
+    "The item could not be told apart from the surface it is on. Take the "
+    "photos again from a lower angle, with the item standing up if it can."
+)
+TOO_LITTLE_OF_ITEM = (
+    "Too little of the item could be reconstructed. Take the photos again from "
+    "closer by, with more overlap between them and even lighting."
+)
+
+
 def _locate_item(pcd, photo_views=None):
     """Find the item in a scan.
 
@@ -1121,10 +1141,10 @@ def _locate_item(pcd, photo_views=None):
         height = points @ support[:3] + support[3]
         pcd = pcd.select_by_index(np.where(height > level)[0])
         if len(pcd.points) < 500:
-            raise RuntimeError("Nothing was left after removing the support surface")
+            raise ScanError(NOTHING_ABOVE_SUPPORT)
         voxel = _extent(np.asarray(pcd.points)) / 300
         if voxel <= 0:
-            raise RuntimeError("Nothing was left after removing the support surface")
+            raise ScanError(NOTHING_ABOVE_SUPPORT)
 
     # Find the item at scene scale first. What is left of the scene around it
     # (far floor, background) would otherwise decide how finely it is sampled.
@@ -1180,11 +1200,17 @@ def build_mesh(
             100 * len(near) / len(points),
         )
         if len(near) >= 500:
-            again = _locate_item(scan.select_by_index(near), photo_views)
-            if len(again[1].points) > len(corners):
+            # So close up, a flat item's own face can pass for the table and be
+            # cut away. The item has been found already, so that is no failure.
+            try:
+                again = _locate_item(scan.select_by_index(near), photo_views)
+            except RuntimeError as exc:
+                log.warning("Looking again failed (%s); keeping the first look", exc)
+                again = None
+            if again is not None and len(again[1].points) > len(corners):
                 pcd, item, support, level, voxel = again
     if len(item.points) < 500:
-        raise RuntimeError("Not enough points left after cleaning the scan")
+        raise ScanError(TOO_LITTLE_OF_ITEM)
     report(61)
     corners = np.asarray(item.points)
     low, high = corners.min(axis=0) - voxel * 2, corners.max(axis=0) + voxel * 2
@@ -1296,7 +1322,7 @@ def _poisson_mesh(pcd, corners, support, level, report):
     pcd = _item_cluster(sampled, voxel)
     log.info("Item has %d points (voxel %.5f)", len(pcd.points), voxel)
     if len(pcd.points) < 500:
-        raise RuntimeError("Not enough points left after cleaning the scan")
+        raise ScanError(TOO_LITTLE_OF_ITEM)
     if support is not None:
         pcd = _close_bottom(pcd, support, level, voxel)
     report(65)
@@ -1686,9 +1712,9 @@ def run_pipeline(
     output_glb: Path,
     report: ProgressFn = _ignore_progress,
 ) -> None:
-    """Photos in, .glb out. Raises on failure with a message fit for users."""
+    """Photos in, .glb out. Raises ScanError when its message is fit for users."""
     if not 3 <= len(image_paths) <= 20:
-        raise ValueError("A scan requires 3 to 20 photos")
+        raise ScanError("A scan requires 3 to 20 photos")
     log_resources()
     log.info(
         "Scan settings: subsample=%d triangles=%d smoothing=%d final_smoothing=%d poisson_depth=%d poisson_threads=%d",

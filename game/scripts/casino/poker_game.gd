@@ -20,11 +20,12 @@ extends Node
 ##
 ## On the backend a player's chips are an open bet, like any other bet in
 ## the casino. After every hand each player whose chips changed is paid for
-## the chips they now have and buys the same chips again, so the backend
-## always knows what each player at the table holds as of the last finished
-## hand. If the game server stops, the bets left open are refunded when it
-## next starts: everyone gets back the chips they had after the last
-## finished hand, and the hand that was being played does not count.
+## the chips they now have and buys the same chips again, all of them in one
+## request that is done as a whole or not at all (PokerBill), so the backend
+## always knows what each player held as of the last finished hand. If the
+## game server stops, the bets left open are refunded when it next starts:
+## everyone gets back the chips they had after that hand, and the hand that
+## was being played does not count.
 ##
 ## One player alone at the table is joined by the house's own player
 ## (PokerHouse), so there is always a game. It plays with the house's chips
@@ -47,6 +48,7 @@ signal told(message: String)
 enum SeatState { EMPTY, WAITING, PLAYING, FOLDED }
 
 const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
+const PokerBill := preload("res://scripts/casino/poker_bill.gd")
 
 # A player must stand this close to the middle of the table to sit at it.
 const REACH := 4.5
@@ -168,6 +170,8 @@ var _deadline := 0
 var _next_at := 0
 # Payments under way that the next hand waits for.
 var _banking := 0
+# What the hand just finished came to for each player.
+var _bills: Array[PokerBill] = []
 # Accounts whose first chips are being bought.
 var _sitting: Dictionary[String, bool] = {}
 # Tokens for chips that were refused, which the backend took after all and
@@ -633,7 +637,7 @@ func _buy_for(place: Seat, id: int, amount: int) -> Dictionary:
 		_tally.spent(user_id, amount, _open_chips())
 		place.banked += amount
 		return {}
-	if Api.is_outage(taken.status as int):
+	if Tokens.unconfirmed(taken):
 		var round_id := place.round_id
 		var kept_after_all := func(kept: bool) -> void:
 			if kept:
@@ -662,71 +666,58 @@ func _drop_round(round_id: String) -> void:
 
 
 ## Pays a player for the chips at their seat and takes the chips away. Their
-## bets on the backend are settled by it.
+## bets on the backend are settled by it, or by the hand they were in: what
+## they have put in the pot stays open until that is over.
 func _cash_out(place: Seat) -> void:
-	var user_id := place.user_id
-	var id := place.peer
 	var chips := place.chips
-	var round_id := place.round_id
-	if user_id == HOUSE or round_id.is_empty():
-		place.chips = 0
+	place.chips = 0
+	if place.user_id == HOUSE or place.round_id.is_empty():
 		place.round_id = ""
 		place.banked = 0
-		return
-	# Counted while the seat still holds its chips (see PokerTally.roll).
-	var earned := _tally.earned(user_id, chips, _open_chips())
-	var day := _tally.day
-	place.chips = 0
-	place.round_id = ""
-	place.banked = 0
-	_banking += 1
-	var kept := await _kept_on(round_id)
-	if chips + kept > 0:
-		# What was kept is given back, not won: it counts as staked.
-		if not await Casino.pay(user_id, chips + kept, chips + kept - earned, round_id):
-			_tally.unpay(user_id, chips, earned, day)
-			_notify(id, NOT_PAID)
+	elif chips != place.banked and _round.over:
+		_bills.append(_bill(place, chips, 0))
 	else:
-		await Casino.close(round_id)
-	_banking -= 1
+		_banking += 1
+		await _settle([_bill(place, place.banked, place.banked - chips)])
+		_banking -= 1
 
 
-## After a hand: the backend is told what a player's chips have come to.
-## They are paid for the chips they have and buy the same chips again, as a
-## bet of its own, so what is open on the backend is what they hold.
-func _rebank(place: Seat) -> void:
-	var chips := place.chips
-	var id := place.peer
-	var earned := _tally.earned(place.user_id, chips, _open_chips())
-	var day := _tally.day
-	place.busy = true
-	_banking += 1
-	var kept := await _kept_on(place.round_id)
-	var paid := await Casino.pay(place.user_id, chips + kept, chips + kept - earned, place.round_id)
-	if not paid:
-		_tally.unpay(place.user_id, chips, earned, day)
-	place.round_id = ""
-	place.banked = 0
-	var refused := Casino.refusal("Your chips could not be kept on the table.")
-	if paid:
-		refused = await _buy_for(place, id, chips)
-	_banking -= 1
-	place.busy = false
-	if refused.is_empty():
-		_left(place)
+func _bill(place: Seat, amount: int, chips: int) -> PokerBill:
+	return PokerBill.new(place, amount, chips, _tally, _open_chips())
+
+
+## Settles these bills all together. If the backend refuses, one account is in
+## the way (it was deleted, say, or can hold no more), so each is settled
+## alone, the losers first: a server that stops half way must not make tokens.
+## A player whose own bill is refused is up, and what they had before the hand
+## stays open on the backend until the next start refunds it.
+func _settle(bills: Array[PokerBill]) -> void:
+	var seats: Array[Dictionary] = []
+	for bill in bills:
+		seats.append(bill.entry(await _kept_on(bill.round_id)))
+	var paid := await PokerBill.settle(seats)
+	if not paid and bills.size() > 1:
+		bills.sort_custom(func(a: PokerBill, b: PokerBill) -> bool: return a.won < b.won)
+		for bill in bills:
+			await _settle([bill])
 		return
-	place.leaving = false
-	# The chips could not be bought back: they are out.
-	place.chips = 0
-	place.gone = true
-	if paid:
-		# Nothing else settles the round they were to be bought on: if the
-		# backend took the tokens after all and keeps them, it is refunded.
-		_drop_round(place.round_id)
-		_notify(id, "You were paid for your chips and stood up. " + str(refused.message))
-	else:
-		_notify(id, NOT_PAID)
-	_seats_changed()
+	for bill in bills:
+		# (A seat with no chips left in it may be somebody else's by now.)
+		var place := bill.place
+		var stays := bill.chips > 0 and not place.gone
+		if stays:
+			place.busy = false
+		if not paid:
+			bill.undo(_tally)
+			if bill.amount > 0:
+				_notify(bill.peer, NOT_PAID)
+		if stays and paid:
+			_left(place)
+		elif stays:
+			place.leaving = false
+			place.chips = 0
+			place.gone = true
+			_seats_changed()
 
 
 ## The tokens open on the backend for each account at the table now.
@@ -892,7 +883,7 @@ func _time_up() -> void:
 
 
 ## The hand is over: everyone has the chips it left them, the backend is
-## told, and the next hand is called for.
+## told, in one request for them all, and the next hand is called for.
 func _end_hand() -> void:
 	_next_at = Time.get_ticks_msec() + pause_ms
 	for index in _seats.size():
@@ -902,10 +893,14 @@ func _end_hand() -> void:
 	_send()
 	for index in _seats.size():
 		var place := _seats[index]
-		if not _round.dealt[index] or place.gone:
+		if not _round.dealt[index]:
 			continue
 		if place.user_id == HOUSE:
 			place.chips = HOUSE_CHIPS
+		elif place.gone:
+			# They got up during the hand: what they put in the pot is lost.
+			if not place.round_id.is_empty():
+				_bills.append(_bill(place, 0, 0))
 		elif place.chips == 0:
 			_stand(index, "You are out of chips. Buy in again to keep playing.")
 		elif place.leaving:
@@ -914,7 +909,19 @@ func _end_hand() -> void:
 		elif place.idle >= idle_limit:
 			_stand(index, "You were away from the game, so you were paid for your chips.")
 		elif place.chips != place.banked:
-			_rebank(place)
+			_bills.append(_bill(place, place.chips, place.chips))
+			place.busy = true
+	var bills := _bills
+	_bills = []
+	if bills.is_empty():
+		return
+	_banking += 1
+	# Whoever got up during the hand is paid first: their bill here is for the
+	# bet that leaves open.
+	while _banking > 1:
+		await get_tree().process_frame
+	await _settle(bills)
+	_banking -= 1
 
 
 ## Tells everyone in the mall how the table stands, and each player at it

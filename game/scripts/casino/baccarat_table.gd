@@ -103,7 +103,9 @@ func _changed() -> void:
 
 
 func _process(_delta: float) -> void:
-	_show()
+	# (No layers: out of sight behind the casino's walls, see Sightlines.)
+	if _felt.layers != 0:
+		_show()
 
 
 ## The cards that are face up, and the board over the table.

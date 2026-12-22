@@ -50,8 +50,10 @@ MIN_SHARE = 0.002
 MAX_SHARE = 0.9
 # With outlines in fewer photos than this, none are used.
 MIN_PHOTOS = 3
-# Seconds allowed for loading the model and outlining every photo.
-TIMEOUT = 600
+# Seconds allowed for loading the model and outlining every photo. It takes 9 to
+# 23 s on a GPU, and a whole scan is stopped after 300 s: a model that hangs has
+# to be given up on early enough to finish the scan without it.
+TIMEOUT = 90
 
 
 def enabled() -> bool:

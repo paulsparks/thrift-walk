@@ -203,6 +203,14 @@ func _able(seat: int) -> int:
 	return count
 
 
+## The most any seat has put in this betting round.
+func _most_in() -> int:
+	var most := 0
+	for amount in bets:
+		most = maxi(most, amount)
+	return most
+
+
 func _put(seat: int, amount: int) -> void:
 	amount = mini(amount, stacks[seat])
 	stacks[seat] -= amount
@@ -216,9 +224,13 @@ func _turn_after(seat: int) -> void:
 	for next in after(seat):
 		if not live(next) or stacks[next] == 0:
 			continue
-		# A seat that owes nothing only has a say while somebody could
-		# answer a bet from it.
-		if bets[next] < level or (not _acted[next] and _able(next) > 0):
+		var asked := bets[next] < level or not _acted[next]
+		if _able(next) == 0:
+			# Nobody could answer a bet from it, so it only has a say if
+			# somebody has put in more than it has. (The level can be more
+			# than anybody has: a big blind who is short still makes it 2.)
+			asked = bets[next] < _most_in()
+		if asked:
 			turn = next
 			return
 	_end_street()

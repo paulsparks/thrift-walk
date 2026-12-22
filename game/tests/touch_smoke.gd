@@ -37,6 +37,7 @@ func _ready() -> void:
 	_check_buttons()
 	await _check_use()
 	await _check_menus()
+	await _check_store_name()
 	_check_held()
 	await _check_placing()
 	await _check_layout()
@@ -175,6 +176,53 @@ func _check_menus() -> void:
 	check(column.anchor_top == 0.0 and column.anchor_bottom == 0.0, "chat sits at the top by touch")
 	InputMode.set_mode(InputMode.Mode.PLAYING)
 	await get_tree().process_frame
+
+
+## In a phone's browser the new store's name is typed in an HTML field, so the
+## game's own text box must not take the keyboard focus from it: neither when
+## the form opens nor when the box is tapped. Everywhere else it takes both.
+func _check_store_name() -> void:
+	InputMode.set_mode(InputMode.Mode.STORE)
+	var typed := await _new_store_field()
+	check(typed.has_focus(), "outside a browser the store name is ready to type")
+	typed.release_focus()
+	_press(typed, true)
+	check(typed.has_focus(), "and a tap on it takes the keyboard")
+	_press(typed, false)
+	WebPrompt.in_browser = true
+	var prompted := await _new_store_field()
+	check(not prompted.has_focus(), "a phone's browser leaves the store name unfocused")
+	# Only the press, which is what gives focus: lifting the finger opens the
+	# HTML field, and there is no page here to put it on.
+	_press(prompted, true)
+	check(not prompted.has_focus(), "and a tap on it does not take the keyboard")
+	# What the page does when the player presses Done.
+	WebPrompt._field = prompted
+	WebPrompt._answered(["Corner Shop"])
+	check(prompted.text == "Corner Shop", "Done puts the typed name in the form")
+	WebPrompt.in_browser = false
+	_press(prompted, false)
+	InputMode.set_mode(InputMode.Mode.PLAYING)
+	await get_tree().process_frame
+
+
+func _new_store_field() -> LineEdit:
+	AppUI._new_store()
+	# The form is laid out over the next frames; a tap needs its place.
+	for frame in 3:
+		await get_tree().process_frame
+	var box := AppUI.get("_box") as Node
+	return box.find_children("*", "LineEdit", true, false)[0] as LineEdit
+
+
+func _press(field: Control, pressed: bool) -> void:
+	var click := InputEventMouseButton.new()
+	click.device = InputEvent.DEVICE_ID_EMULATION
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = pressed
+	click.position = field.get_global_rect().get_center()
+	click.global_position = click.position
+	get_viewport().push_input(click, true)
 
 
 ## A menu opening lets go of what the touch controls hold, and nothing else:

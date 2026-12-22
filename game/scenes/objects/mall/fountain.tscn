@@ -1,6 +1,7 @@
 [gd_scene format=3]
 
 [ext_resource type="PackedScene" path="res://resources/models/mall/fountain.glb" id="1"]
+[ext_resource type="Shader" path="res://resources/shaders/falling_water.gdshader" id="2"]
 
 [sub_resource type="CylinderShape3D" id="CylinderShape3D_1"]
 height = 0.63
@@ -9,6 +10,36 @@ radius = 2.67
 [sub_resource type="CylinderShape3D" id="CylinderShape3D_2"]
 height = 3.1
 radius = 1.4
+
+[sub_resource type="CylinderMesh" id="CylinderMesh_3"]
+top_radius = 1.42
+bottom_radius = 1.56
+height = 1.25
+radial_segments = 48
+rings = 8
+cap_top = false
+cap_bottom = false
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_4"]
+shader = ExtResource("2")
+shader_parameter/lip = 1.42
+shader_parameter/landing = 1.56
+shader_parameter/streaks = 91
+
+[sub_resource type="CylinderMesh" id="CylinderMesh_5"]
+top_radius = 0.43
+bottom_radius = 0.5
+height = 0.93
+radial_segments = 48
+rings = 8
+cap_top = false
+cap_bottom = false
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_6"]
+shader = ExtResource("2")
+shader_parameter/lip = 0.43
+shader_parameter/landing = 0.5
+shader_parameter/streaks = 28
 
 [node name="Fountain" type="Node3D"]
 
@@ -23,3 +54,15 @@ shape = SubResource("CylinderShape3D_1")
 [node name="Shape2" type="CollisionShape3D" parent="Body"]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.55, 0)
 shape = SubResource("CylinderShape3D_2")
+
+[node name="Fall1" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.045, 0)
+cast_shadow = 0
+mesh = SubResource("CylinderMesh_3")
+surface_material_override/0 = SubResource("ShaderMaterial_4")
+
+[node name="Fall2" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.085, 0)
+cast_shadow = 0
+mesh = SubResource("CylinderMesh_5")
+surface_material_override/0 = SubResource("ShaderMaterial_6")

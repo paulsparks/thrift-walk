@@ -78,9 +78,9 @@ function sections(config: SiteConfig): LegalSection[] {
                         ThriftWalk is for members only. You can sign up with an
                         email address and password, or with Google where that
                         option is offered. New accounts start locked: you unlock
-                        yours by entering a six-digit approval code. Each code
-                        approves one account. Don’t sell, publish or share codes
-                        you were given for someone else.
+                        yours by entering an approval code. Each code approves
+                        one account. Don’t sell, publish or share codes you were
+                        given for someone else.
                     </p>
                     <List>
                         <li>
