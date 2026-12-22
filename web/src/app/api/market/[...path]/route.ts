@@ -15,6 +15,13 @@ import {
 } from "@/lib/market/validation";
 
 export const runtime = "nodejs";
+// The most a JSON body may hold. An item's fields allow 120 + 5000 + 2048
+// characters (code points), which a client may send as \uXXXX escapes, 12
+// bytes for a character outside the BMP: about 86 KB, so items get 128 KiB.
+// Everything else is short.
+const BODY_LIMIT = 16384;
+const ITEM_BODY_LIMIT = 131072;
+
 // Client operations. `protocol` marks the ones only the game calls: a tab still
 // running an older build sends no (or an older) version and must reload before
 // it can join or read the world. (server/* calls are checked in
@@ -37,7 +44,10 @@ async function handle(
         const { path } = await ctx.params;
         const internal = path.length === 2 && path[0] === "server";
         const op = path.at(-1) || "";
-        const operation = operations[op];
+        // Own entries only: "constructor" and the like are on every object.
+        const operation = Object.hasOwn(operations, op)
+            ? operations[op]
+            : undefined;
         if (
             internal
                 ? req.method !== "POST"
@@ -75,7 +85,10 @@ async function handle(
                 body = Object.fromEntries(new URL(req.url).searchParams);
             else {
                 const raw = new TextDecoder().decode(
-                    await boundedBody(req, 16384),
+                    await boundedBody(
+                        req,
+                        op === "item" ? ITEM_BODY_LIMIT : BODY_LIMIT,
+                    ),
                 );
                 try {
                     body = JSON.parse(raw);
@@ -99,6 +112,9 @@ async function handle(
             headers: { "Cache-Control": "no-store" },
         });
     } catch (e) {
+        // Anything but a MarketError is unexpected: keep its cause.
+        if (!(e instanceof MarketError))
+            console.error("Market request failed", e);
         const error =
             e instanceof MarketError
                 ? e

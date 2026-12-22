@@ -13,6 +13,10 @@ import type {
 import { type SchemaType as $Schema, schema as $schema } from "./schema";
 export type User = $ModelResult<$Schema, "User">;
 export type ApprovalCode = $ModelResult<$Schema, "ApprovalCode">;
+export type NewsletterSubscriber = $ModelResult<
+    $Schema,
+    "NewsletterSubscriber"
+>;
 export type Session = $ModelResult<$Schema, "Session">;
 export type Account = $ModelResult<$Schema, "Account">;
 export type Verification = $ModelResult<$Schema, "Verification">;
@@ -21,11 +25,18 @@ export type WishlistItem = $ModelResult<$Schema, "WishlistItem">;
 export type Store = $ModelResult<$Schema, "Store">;
 export type ImageAsset = $ModelResult<$Schema, "ImageAsset">;
 export type ItemPlacement = $ModelResult<$Schema, "ItemPlacement">;
+export type StallClaim = $ModelResult<$Schema, "StallClaim">;
+export type StallLayoutItem = $ModelResult<$Schema, "StallLayoutItem">;
 export type GameTicket = $ModelResult<$Schema, "GameTicket">;
 export type MarketRequest = $ModelResult<$Schema, "MarketRequest">;
 export type MarketRate = $ModelResult<$Schema, "MarketRate">;
 export type WorldRevision = $ModelResult<$Schema, "WorldRevision">;
+export type TokenAccount = $ModelResult<$Schema, "TokenAccount">;
+export type TokenLedgerEntry = $ModelResult<$Schema, "TokenLedgerEntry">;
+export type CasinoBet = $ModelResult<$Schema, "CasinoBet">;
+export type CasinoVoidMarker = $ModelResult<$Schema, "CasinoVoidMarker">;
 export type ScanJob = $ModelResult<$Schema, "ScanJob">;
+export type ScanCompletion = $ModelResult<$Schema, "ScanCompletion">;
 export type ScanRunpodDispatch = $ModelResult<$Schema, "ScanRunpodDispatch">;
 export type MarketReceipt = $TypeDefResult<$Schema, "MarketReceipt">;
 export type MarketId = $TypeDefResult<$Schema, "MarketId">;
@@ -36,6 +47,16 @@ export type MarketTicket = $TypeDefResult<$Schema, "MarketTicket">;
 export type MarketIdentity = $TypeDefResult<$Schema, "MarketIdentity">;
 export type MarketAdmission = $TypeDefResult<$Schema, "MarketAdmission">;
 export type MarketWorld = $TypeDefResult<$Schema, "MarketWorld">;
+export type MarketStall = $TypeDefResult<$Schema, "MarketStall">;
+export type MarketStallClaim = $TypeDefResult<$Schema, "MarketStallClaim">;
+export type MarketStallRelease = $TypeDefResult<$Schema, "MarketStallRelease">;
+export type TokenBalance = $TypeDefResult<$Schema, "TokenBalance">;
+export type TokenJoin = $TypeDefResult<$Schema, "TokenJoin">;
+export type TokenChange = $TypeDefResult<$Schema, "TokenChange">;
+export type CasinoVoid = $TypeDefResult<$Schema, "CasinoVoid">;
+export type CasinoClosed = $TypeDefResult<$Schema, "CasinoClosed">;
+export type CasinoPlayerRefund = $TypeDefResult<$Schema, "CasinoPlayerRefund">;
+export type CasinoRefunds = $TypeDefResult<$Schema, "CasinoRefunds">;
 export type MarketFrame = $TypeDefResult<$Schema, "MarketFrame">;
 export const Role = $schema.enums.Role.values;
 export type Role = (typeof Role)[keyof typeof Role];

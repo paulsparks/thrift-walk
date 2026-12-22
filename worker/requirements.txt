@@ -3,8 +3,14 @@
 numpy
 open3d
 trimesh
-Pillow
+# Older versions have memory bugs that a crafted photo can reach
+Pillow>=13.0.0
 pillow-heif
 redis
 psycopg[binary]
 scipy
+# BiRefNet (worker/birefnet), which outlines the item in each photo
+timm
+kornia
+safetensors
+huggingface-hub

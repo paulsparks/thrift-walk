@@ -1,5 +1,7 @@
 extends Node3D
 ## No backend or GPU needed: exercise GLB decoding and the normal item trigger.
+const TABLE := "stall-1-table-back"
+const WALL := "stall-1-wall-back"
 var _failed := false
 
 
@@ -51,6 +53,13 @@ func _ready() -> void:
 		"model centered on item"
 	)
 	check(absf(bounds.position.y) < 0.001, "model base rests on tabletop")
+	# A scan's front is its +Z (see worker/pipeline.py, front_turn): loading
+	# scales and moves it but must not turn it.
+	for child: MeshInstance3D in model.get_children():
+		check(
+			child.transform.basis.orthonormalized().is_equal_approx(Basis(Vector3.UP, 0.4)),
+			"loading keeps the model's front"
+		)
 	var packed := PackedScene.new()
 	check(packed.pack(model) == OK, "cache model")
 	model.free()
@@ -69,7 +78,7 @@ func _ready() -> void:
 		"x": 0.0,
 		"y": 0.9,
 		"z": 0.0,
-		"surfaceId": "lobby-table",
+		"surfaceId": TABLE,
 		"imageAssetId": null,
 		"scanJobId": "fixture",
 	}
@@ -116,82 +125,103 @@ func _ready() -> void:
 		is_equal_approx((frame.collider.shape as BoxShape3D).size.z, 0.06),
 		"image interaction volume restored"
 	)
-	# Exercise the actual scene's tabletop, bounds, reach, occlusion and overlap.
+	# Exercise a real stall's tabletop, bounds, reach, occlusion and overlap.
 	Market.set_process(false)
 	Market.placements.clear()
-	var lobby := preload("res://scenes/maps/demo_store.tscn").instantiate()
-	for surface_name: String in ["LobbyTable", "SharedDisplayWall"]:
-		var surface := lobby.get_node(NodePath(surface_name))
-		surface.owner = null
-		surface.reparent(self, false)
-	lobby.free()
+	var stall := preload("res://scenes/objects/store/stall.tscn").instantiate() as Stall
+	add_child(stall)
 	await get_tree().physics_frame
 	await get_tree().physics_frame
+	var table := stall.get_node("Tables/Back") as Node3D
+	var board := stall.get_node("Boards/Back") as Node3D
 	# Placement positions are local to the surface node; eyes are world positions.
 	var tabletop := Vector3(0, 0.9, 0)
-	var eye := Vector3(0, 1.6, 1.0)
+	var eye := Market.surface_transform(table) * Vector3(0, 2.2, 1.0)
 	check(
-		Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
+		Market.validate_position(tabletop, eye, null, true, TABLE).is_empty(),
 		"table accepts model position"
 	)
 	check(
-		not (
-			Market
-			. validate_position(Vector3(1.6, 0.9, 0), eye, null, true, "lobby-table")
-			. is_empty()
-		),
+		not Market.validate_position(Vector3(1.6, 0.9, 0), eye, null, true, TABLE).is_empty(),
 		"table rejects overhang"
 	)
 	check(
-		not Market.validate_position(tabletop, eye, null, true, "demo-board").is_empty(),
+		not Market.validate_position(tabletop, eye, null, true, WALL).is_empty(),
 		"wall rejects table coordinates"
 	)
 	check(
 		not (
 			Market
-			. validate_position(Vector3(1.5, 0.9, 0), eye, null, true, "lobby-table", PI / 4.0)
+			. validate_position(Vector3(1.5, 0.9, 0), eye, null, true, TABLE, PI / 4.0)
 			. is_empty()
 		),
 		"rotation cannot overhang table edge"
 	)
-	Market.placements["occupied"] = {"surfaceId": "lobby-table", "x": 0.0, "y": 0.9, "z": 0.0}
+	Market.placements["occupied"] = {"surfaceId": TABLE, "x": 0.0, "y": 0.9, "z": 0.0}
 	check(
-		(
-			Market.validate_position(tabletop, eye, null, true, "lobby-table")
-			== "That space is occupied"
-		),
+		Market.validate_position(tabletop, eye, null, true, TABLE) == "That space is occupied",
 		"table checks X/Z overlap"
 	)
+	# Standing at the table, the picture wall behind it is still in reach.
+	var wall_eye := Market.surface_transform(board) * Vector3(0, -0.55, 1.8)
 	check(
-		(
-			Market
-			. validate_position(
-				Vector3(0, -0.3, 0.06), Vector3(0, 1.5, -0.5), null, true, "demo-board"
-			)
-			. is_empty()
-		),
+		Market.validate_position(Vector3(0, -0.3, 0.06), wall_eye, null, true, WALL).is_empty(),
 		"table does not block wall slots"
 	)
-	# Moving and rotating the table in the scene must not break placement.
+	# Moving and rotating the stall in the scene must not break placement.
 	Market.placements.clear()
-	var table := get_node("LobbyTable") as Node3D
-	table.global_transform = Transform3D(Basis(Vector3.UP, PI / 2.0), Vector3(5, 0, -3))
+	stall.global_transform = Transform3D(Basis(Vector3.UP, PI / 2.0), Vector3(12, 0, -3))
 	await get_tree().physics_frame
 	await get_tree().physics_frame
-	var moved_eye := Market.surface_transform(table) * Vector3(0, 1.6, -1.4)
+	var moved_eye := Market.surface_transform(table) * Vector3(0, 2.2, 1.0)
 	check(
-		Market.validate_position(tabletop, moved_eye, null, true, "lobby-table").is_empty(),
+		Market.validate_position(tabletop, moved_eye, null, true, TABLE).is_empty(),
 		"moved table accepts model position"
 	)
 	check(
-		not Market.validate_position(tabletop, eye, null, true, "lobby-table").is_empty(),
+		not Market.validate_position(tabletop, eye, null, true, TABLE).is_empty(),
 		"moved table rejects reach from its old spot"
 	)
 	frame.update_data(entry)
+	# The back table sits 5.55 m into the stall, which now faces +X.
 	check(
-		frame.global_position.is_equal_approx(Vector3(5, 0.9, -3)),
+		frame.global_position.is_equal_approx(Vector3(6.45, 0.9, -3)),
 		"saved placement follows moved table"
 	)
+	# Unturned, a model shows its front (+Z) the way its table faces (into the
+	# stall: stall_smoke), and the ghost agrees with the placed model.
+	check(
+		frame.global_basis.z.is_equal_approx(Market.surface_transform(table).basis.z),
+		"unturned model faces the way its table does"
+	)
+	Market.begin({"id": "test-item", "scanJobId": "fixture"})
+	await get_tree().process_frame
+	Market._surface_xf = Market.surface_transform(table)
+	Market._position = tabletop
+	Market.rotate_preview(1.0)
+	Market.rotate_preview(-1.0)
+	check(
+		Market._preview.global_transform.is_equal_approx(frame.global_transform),
+		"placement ghost faces the way the placed model will"
+	)
+	# The hint on show is what the next one is compared with: after a refusal,
+	# aiming at a good spot again has to bring back "Click to place".
+	var hints: Array[String] = []
+	var listen := func(message: String) -> void: hints.append(message)
+	Market.preview_changed.connect(listen)
+	Market._preview_message = "Click to place · Scroll to rotate"
+	Market._pending = true
+	Market._request_id = "refused"
+	Market._result(
+		{"requestId": "refused", "status": 409, "data": {"message": "That space is occupied"}}
+	)
+	check(hints == ["That space is occupied"], "a refused placement says why")
+	check(
+		Market._preview_message == "That space is occupied",
+		"and the next hint is compared with that, not with the one before"
+	)
+	Market.preview_changed.disconnect(listen)
+	Market.cancel()
 	frame.queue_free()
 	await get_tree().process_frame
 	print("SCAN_MODEL_SMOKE_PASS" if not _failed else "SCAN_MODEL_SMOKE_FAIL")

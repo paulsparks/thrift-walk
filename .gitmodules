@@ -1,3 +1,6 @@
 [submodule "worker/mast3r"]
 	path = worker/mast3r
 	url = https://github.com/naver/mast3r
+[submodule "worker/birefnet"]
+	path = worker/birefnet
+	url = https://github.com/ZhengPeng7/BiRefNet

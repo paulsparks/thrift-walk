@@ -4,7 +4,7 @@ requests==2.34.2
 numpy==1.26.4
 open3d==0.19.0
 trimesh==4.6.8
-Pillow==11.2.1
+Pillow==13.0.0
 pillow-heif==0.22.0
 scikit-learn==1.6.1
 roma==1.5.2
@@ -15,3 +15,6 @@ scipy==1.15.2
 einops==0.8.1
 huggingface-hub==0.30.2
 safetensors==0.5.3
+# BiRefNet (the item's outline in each photo)
+timm==1.0.32
+kornia==0.9.2

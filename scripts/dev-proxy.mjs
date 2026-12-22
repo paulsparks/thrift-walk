@@ -28,11 +28,13 @@ function options(req, upgrade = false) {
         method: req.method,
         path: game ? "/" : req.url,
         // Preserve Host, Origin, cookies, and WebSocket negotiation headers.
+        // An HTTP/1.0 request may omit Host; an undefined header value would
+        // throw here and stop the proxy.
         headers: {
             ...req.headers,
-            "x-forwarded-host": req.headers.host,
+            "x-forwarded-host": req.headers.host ?? "",
             "x-forwarded-proto": "http",
-            "x-forwarded-for": req.socket.remoteAddress,
+            "x-forwarded-for": req.socket.remoteAddress ?? "",
         },
     };
 }

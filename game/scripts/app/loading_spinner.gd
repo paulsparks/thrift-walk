@@ -4,8 +4,11 @@ extends Control
 var _angle := 0.0
 
 
-func _ready() -> void:
+func _init() -> void:
 	custom_minimum_size = Vector2(40, 40)
+	# Anchored at a point (AppUI centres it), it spreads evenly around it.
+	grow_horizontal = Control.GROW_DIRECTION_BOTH
+	grow_vertical = Control.GROW_DIRECTION_BOTH
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 
 

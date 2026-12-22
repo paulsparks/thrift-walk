@@ -12,10 +12,14 @@ import type { SchemaType } from "~/zenstack/schema";
 
 import {
     fail,
-    footprintHalf,
     listingUrl,
+    MarketError,
+    overlaps,
     placement,
+    stallId,
+    stallSurfaces,
     surfaceKind,
+    surfaceStall,
     text,
     WORLD_ID,
 } from "./validation";
@@ -24,8 +28,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 // These procedures run on the internal client, after the HTTP adapter authenticates
 // the caller. Keep explicit ownership checks: this client does not install policies.
 // Never expose these procedures through the generic model API.
-type Client = ClientContract<SchemaType>;
-type Tx = TransactionClientContract<
+export type Client = ClientContract<SchemaType>;
+export type Tx = TransactionClientContract<
     SchemaType,
     ClientOptions<SchemaType>,
     Record<never, never>,
@@ -40,9 +44,14 @@ function user(client: Client) {
     return id;
 }
 
-export async function rate(client: Client, key: string, limit = 60) {
+/**
+ * Counts one more use of `key` and returns how many there have been in the
+ * current window, which starts with the first use after the last one ran
+ * out and lasts `windowMs` (a minute unless said otherwise).
+ */
+export async function hits(client: Client, key: string, windowMs = 60000) {
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 60000).toISOString();
+    const expiresAt = new Date(Date.now() + windowMs).toISOString();
     const row = await client.$qb
         .insertInto("MarketRate")
         .values({ key, count: 1, expiresAt })
@@ -64,7 +73,16 @@ export async function rate(client: Client, key: string, limit = 60) {
         )
         .returning("count")
         .executeTakeFirstOrThrow();
-    if (row.count > limit)
+    return row.count;
+}
+
+export async function rate(
+    client: Client,
+    key: string,
+    limit = 60,
+    windowMs = 60000,
+) {
+    if ((await hits(client, key, windowMs)) > limit)
         fail(429, "RATE_LIMITED", "Too many requests. Try again shortly.");
 }
 
@@ -115,7 +133,9 @@ async function owner(tx: Tx, uid: string, storeId: string) {
     )
         fail(404, "NOT_FOUND", "Store not found.");
 }
-async function identity(tx: Tx, sessionId: string) {
+// The player a live session belongs to. Fails once the session has ended or
+// the account is no longer approved.
+export async function identity(tx: Tx, sessionId: string) {
     const session = await tx.$qb
         .selectFrom("Session")
         .innerJoin("User", "User.id", "Session.userId")
@@ -129,39 +149,234 @@ async function identity(tx: Tx, sessionId: string) {
         fail(401, "SESSION_ENDED", "Your session ended. Sign in again.");
     return session.userId;
 }
+// Every change to what is in the world (placements and stall claims, and
+// editing or deleting items and stores, which can take items off display)
+// takes this lock first, so they happen one at a time and cannot interleave:
+// for example, an item cannot be placed in a stall while it is being given up.
+// Taking it before any item or placement row also keeps one lock order: the
+// world_revision triggers take it anyway, but only at the end of a statement,
+// and a writer holding item rows while it waits there can deadlock with a
+// stall being given up (releaseStall), which holds the world and then needs
+// those rows.
+async function lockWorld(tx: Tx) {
+    await tx.$qb
+        .selectFrom("WorldRevision")
+        .select("id")
+        .where("id", "=", WORLD_ID)
+        .forUpdate()
+        .executeTakeFirstOrThrow();
+}
 async function placementWrite<T>(
     client: Client,
     args: { sessionId: string; itemId: string; receipt: MarketReceipt },
     fn: (
         tx: Tx,
         item: {
+            storeId: string | null;
             imageAssetId: string | null;
             scanJobId: string | null;
             externalUrl: string | null;
         },
+        uid: string,
     ) => Promise<T>,
 ) {
     const uid = await client.$transaction((tx) => identity(tx, args.sessionId));
     await rate(client, `${uid}:placement`);
     return write(client, uid, args.receipt, async (tx) => {
         await identity(tx, args.sessionId);
-        await tx.$qb
-            .selectFrom("WorldRevision")
-            .select("id")
-            .where("id", "=", WORLD_ID)
-            .forUpdate()
-            .executeTakeFirstOrThrow();
+        await lockWorld(tx);
         const item = await tx.$qb
             .selectFrom("Item")
             .innerJoin("Store", "Store.id", "Item.storeId")
-            .select(["Item.imageAssetId", "Item.scanJobId", "Item.externalUrl"])
+            .select([
+                "Item.storeId",
+                "Item.imageAssetId",
+                "Item.scanJobId",
+                "Item.externalUrl",
+            ])
             .where("Item.id", "=", text(args.itemId, "Item ID"))
             .where("Store.ownerId", "=", uid)
             .forUpdate("Item")
             .executeTakeFirst();
         if (!item) fail(404, "NOT_FOUND", "Item not found.");
-        return fn(tx, item);
+        return fn(tx, item, uid);
     });
+}
+// Ends a player's stall claim and takes everything off the stall's tables and
+// walls, which returns those items to the owner's inventory. The arrangement
+// is remembered as the store's layout (replacing the one saved before), so
+// the next stall claimed for that store starts out the same. Returns the
+// stall that was released, or null if the player had none.
+async function releaseStall(tx: Tx, uid: string) {
+    await lockWorld(tx);
+    const claim = await tx.stallClaim.findUnique({
+        where: { userId: uid },
+        select: { stallId: true, storeId: true },
+    });
+    if (!claim) return null;
+    const inStall = {
+        worldId: WORLD_ID,
+        surfaceId: { in: stallSurfaces(claim.stallId) },
+    };
+    const shown = await tx.itemPlacement.findMany({
+        where: inStall,
+        select: {
+            itemId: true,
+            surfaceId: true,
+            x: true,
+            y: true,
+            z: true,
+            yaw: true,
+        },
+    });
+    await tx.stallLayoutItem.deleteMany({ where: { storeId: claim.storeId } });
+    if (shown.length)
+        await tx.stallLayoutItem.createMany({
+            data: shown.map(({ surfaceId, ...frame }) => ({
+                ...frame,
+                storeId: claim.storeId,
+                // "stall-4-table-left" is saved as "table-left".
+                surface: surfaceId.slice(claim.stallId.length + 1),
+            })),
+        });
+    await tx.itemPlacement.deleteMany({ where: inStall });
+    await tx.stallClaim.delete({ where: { stallId: claim.stallId } });
+    return claim.stallId;
+}
+// Puts a store's saved layout back on display in a stall just claimed for it,
+// and returns how many items that was. An item is left in the inventory if
+// it can no longer stand where it was: it was sold or removed (its row is
+// gone), is no longer ready to display, or changed between picture and model.
+async function restoreLayout(tx: Tx, stall: string, storeId: string) {
+    const saved = await tx.stallLayoutItem.findMany({
+        where: { storeId },
+        include: {
+            item: {
+                select: {
+                    storeId: true,
+                    imageAssetId: true,
+                    scanJobId: true,
+                    externalUrl: true,
+                    placement: { select: { id: true } },
+                },
+            },
+        },
+        orderBy: { itemId: "asc" },
+    });
+    const restored: {
+        id: string;
+        itemId: string;
+        worldId: string;
+        surfaceId: string;
+        model: boolean;
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+    }[] = [];
+    for (const { item, itemId, surface, x, y, z, yaw } of saved) {
+        const surfaceId = `${stall}-${surface}`;
+        const model = !!item.scanJobId;
+        if (
+            item.storeId !== storeId ||
+            item.placement ||
+            !item.externalUrl ||
+            (!item.imageAssetId && !item.scanJobId) ||
+            surfaceKind(surfaceId) !== (model ? "table" : "wall")
+        )
+            continue;
+        let frame: ReturnType<typeof placement>;
+        try {
+            frame = placement({ worldId: WORLD_ID, surfaceId, x, y, z, yaw });
+        } catch (error) {
+            // The saved spot is no longer inside the surface's bounds.
+            if (error instanceof MarketError) continue;
+            throw error;
+        }
+        if (
+            restored.some(
+                (other) =>
+                    other.surfaceId === surfaceId &&
+                    overlaps(model, frame, other),
+            )
+        )
+            continue;
+        restored.push({
+            id: randomUUID(),
+            itemId,
+            worldId: WORLD_ID,
+            surfaceId,
+            model,
+            ...frame,
+        });
+    }
+    if (restored.length)
+        await tx.itemPlacement.createMany({
+            data: restored.map(({ model: _model, ...row }) => row),
+        });
+    return restored.length;
+}
+// The world's revision on its own. Triggers raise it with every change to what
+// a snapshot holds (placements, items, stores and stall claims), in the same
+// transaction as the change.
+export async function worldRevision(client: Client) {
+    const { revision } = await client.worldRevision.findUniqueOrThrow({
+        where: { id: WORLD_ID },
+    });
+    return String(revision);
+}
+// A snapshot of the world: every placement, and which stalls are claimed.
+// `viewer` is the player asking, who learns which stall is their own. The
+// game server passes null and is the only caller told who holds each stall.
+function world(client: Client, viewer: string | null) {
+    return client.$transaction(
+        async (tx) => {
+            const rev = await tx.worldRevision.findUniqueOrThrow({
+                where: { id: WORLD_ID },
+            });
+            const frames = await tx.itemPlacement.findMany({
+                where: {
+                    worldId: WORLD_ID,
+                    item: { storeId: { not: null } },
+                },
+                include: { item: { include: { store: true } } },
+                orderBy: { id: "asc" },
+            });
+            const claims = await tx.stallClaim.findMany({
+                include: { store: { select: { name: true } } },
+                orderBy: { stallId: "asc" },
+            });
+            return {
+                revision: String(rev.revision),
+                placements: frames.flatMap(({ item, ...frame }) =>
+                    item.store
+                        ? [
+                              {
+                                  ...frame,
+                                  name: item.name,
+                                  details: item.details,
+                                  externalUrl: item.externalUrl,
+                                  imageAssetId: item.imageAssetId,
+                                  scanJobId: item.scanJobId,
+                                  storeName: item.store.name,
+                              },
+                          ]
+                        : [],
+                ),
+                stalls: claims.map((claim) => {
+                    const mine = claim.userId === viewer;
+                    return {
+                        stallId: claim.stallId,
+                        storeName: claim.store.name,
+                        ...(viewer === null
+                            ? { userId: claim.userId, storeId: claim.storeId }
+                            : { mine, storeId: mine ? claim.storeId : null }),
+                    };
+                }),
+            };
+        },
+        { isolationLevel: TransactionIsolationLevel.RepeatableRead },
+    );
 }
 
 export const marketProcedures = {
@@ -193,6 +408,10 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:stores`);
         return write(client, uid, args.receipt, async (tx) => {
+            // Deleting the store takes its items, placements and stall off
+            // display, so take the world first, like every other change to
+            // what is on display (see lockWorld).
+            await lockWorld(tx);
             await owner(tx, uid, args.id);
             await tx.store.delete({ where: { id: args.id } });
             return { id: args.id };
@@ -221,6 +440,8 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:item`);
         return write(client, uid, args.receipt, async (tx) => {
+            // Changing an item can take it off display: world first.
+            if (args.id) await lockWorld(tx);
             await owner(tx, uid, args.storeId);
             if (
                 args.id &&
@@ -303,6 +524,7 @@ export const marketProcedures = {
         const uid = user(client);
         await rate(client, `${uid}:item`);
         return write(client, uid, args.receipt, async (tx) => {
+            await lockWorld(tx);
             await owner(tx, uid, args.storeId);
             const removed = await tx.item.deleteMany({
                 where: { id: args.id, storeId: args.storeId },
@@ -377,41 +599,84 @@ export const marketProcedures = {
             return { ticket };
         });
     },
-    marketWorld: async ({ client }) =>
-        client.$transaction(
-            async (tx) => {
-                const rev = await tx.worldRevision.findUniqueOrThrow({
-                    where: { id: WORLD_ID },
-                });
-                const frames = await tx.itemPlacement.findMany({
-                    where: {
-                        worldId: WORLD_ID,
-                        item: { storeId: { not: null } },
-                    },
-                    include: { item: { include: { store: true } } },
-                    orderBy: { id: "asc" },
-                });
-                return {
-                    revision: String(rev.revision),
-                    placements: frames.flatMap(({ item, ...frame }) =>
-                        item.store
-                            ? [
-                                  {
-                                      ...frame,
-                                      name: item.name,
-                                      details: item.details,
-                                      externalUrl: item.externalUrl,
-                                      imageAssetId: item.imageAssetId,
-                                      scanJobId: item.scanJobId,
-                                      storeName: item.store.name,
-                                  },
-                              ]
-                            : [],
-                    ),
-                };
-            },
-            { isolationLevel: TransactionIsolationLevel.RepeatableRead },
-        ),
+    marketWorld: async ({ client }) => world(client, user(client)),
+    marketServerWorld: async ({ client }) => world(client, null),
+    marketClaimStall: async ({ client, args }) => {
+        const stall = stallId(args.stallId);
+        const uid = await client.$transaction((tx) =>
+            identity(tx, args.sessionId),
+        );
+        await rate(client, `${uid}:stall`, 30);
+        return write(client, uid, args.receipt, async (tx) => {
+            await identity(tx, args.sessionId);
+            await lockWorld(tx);
+            const store = await tx.store.findFirst({
+                where: { id: text(args.storeId, "Store ID"), ownerId: uid },
+                select: { id: true, name: true },
+            });
+            if (!store) fail(404, "NOT_FOUND", "Store not found.");
+            const claimed = {
+                stallId: stall,
+                storeId: store.id,
+                storeName: store.name,
+            };
+            const own = await tx.stallClaim.findUnique({
+                where: { userId: uid },
+                select: { stallId: true, storeId: true },
+            });
+            // Claiming the stall you already hold, for the same store, changes
+            // nothing: a retry after a lost reply must not look like a failure.
+            if (own?.stallId === stall && own.storeId === store.id)
+                return { ...claimed, restored: 0 };
+            if (own)
+                fail(
+                    409,
+                    "ALREADY_CLAIMED",
+                    "You already have a stall. Give it up before claiming another.",
+                );
+            if (
+                await tx.stallClaim.findUnique({
+                    where: { stallId: stall },
+                    select: { stallId: true },
+                })
+            )
+                fail(
+                    409,
+                    "STALL_TAKEN",
+                    "Someone else has claimed this stall.",
+                );
+            // A newly claimed stall starts with nothing left over from before,
+            // then with the layout this store had the last time it was open.
+            await tx.itemPlacement.deleteMany({
+                where: {
+                    worldId: WORLD_ID,
+                    surfaceId: { in: stallSurfaces(stall) },
+                },
+            });
+            await tx.stallClaim.create({
+                data: { stallId: stall, userId: uid, storeId: store.id },
+            });
+            return {
+                ...claimed,
+                restored: await restoreLayout(tx, stall, store.id),
+            };
+        });
+    },
+    marketReleaseStall: async ({ client, args }) => {
+        const uid = await client.$transaction((tx) =>
+            identity(tx, args.sessionId),
+        );
+        await rate(client, `${uid}:stall`, 30);
+        return write(client, uid, args.receipt, async (tx) => {
+            await identity(tx, args.sessionId);
+            return { stallId: await releaseStall(tx, uid) };
+        });
+    },
+    // Called by the game server once a stall's holder has left the game.
+    marketReleaseAbsent: async ({ client, args }) =>
+        client.$transaction(async (tx) => ({
+            stallId: await releaseStall(tx, text(args.userId, "Player ID")),
+        })),
     marketRedeemTicket: async ({ client, args }) =>
         client.$transaction(async (tx) => {
             const ticket = await tx.$qb
@@ -439,7 +704,7 @@ export const marketProcedures = {
             userId: await identity(tx, args.sessionId),
         })),
     marketPlace: async ({ client, args }) =>
-        placementWrite(client, args, async (tx, item) => {
+        placementWrite(client, args, async (tx, item, uid) => {
             if ((!item.imageAssetId && !item.scanJobId) || !item.externalUrl)
                 fail(422, "INCOMPLETE_ITEM", "Finish setup in browser.");
             if (
@@ -452,6 +717,27 @@ export const marketProcedures = {
                     item.scanJobId
                         ? "Place 3D models on a table."
                         : "Place image frames on a wall.",
+                );
+            // Only the player who claimed a stall may fill it, and only with
+            // items from the store they opened it for.
+            const stall = surfaceStall(args.surfaceId);
+            const claim = stall
+                ? await tx.stallClaim.findUnique({
+                      where: { stallId: stall },
+                      select: { userId: true, storeId: true },
+                  })
+                : null;
+            if (claim?.userId !== uid)
+                fail(
+                    403,
+                    "NOT_YOUR_STALL",
+                    "Claim this stall before placing items in it.",
+                );
+            if (claim.storeId !== item.storeId)
+                fail(
+                    422,
+                    "WRONG_STORE",
+                    "Your stall is showing a different store. Place items from that store.",
                 );
             const p = placement(args);
             if (
@@ -469,19 +755,7 @@ export const marketProcedures = {
                 where: { worldId: args.worldId, surfaceId: args.surfaceId },
                 select: { x: true, y: true, z: true, yaw: true },
             });
-            if (
-                neighbors.some((other) => {
-                    const separation = item.scanJobId
-                        ? footprintHalf(p.yaw) + footprintHalf(other.yaw) + 0.01
-                        : 0.61;
-                    return (
-                        Math.abs(other.x - p.x) < separation &&
-                        (item.scanJobId
-                            ? Math.abs(other.z - p.z) < separation
-                            : Math.abs(other.y - p.y) < 0.81)
-                    );
-                })
-            )
+            if (neighbors.some((other) => overlaps(!!item.scanJobId, p, other)))
                 fail(409, "OCCUPIED", "That space is occupied.");
             return json(
                 await tx.itemPlacement.create({
@@ -512,4 +786,4 @@ export const marketProcedures = {
                 );
             return { id: args.placementId };
         }),
-} satisfies ProceduresOptions<SchemaType>;
+} satisfies Partial<ProceduresOptions<SchemaType>>;

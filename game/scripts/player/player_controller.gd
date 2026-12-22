@@ -5,6 +5,19 @@ extends CharacterBody3D
 ## and reconciles against snapshots; other clients interpolate the server state.
 const RECONCILIATION_SPEED := 14.0
 const HARD_SNAP_DISTANCE := 1.5
+# A speech bubble shows at most this much of a message, for this long.
+const SPEECH_LENGTH := 90
+const SPEECH_MS := 6000
+# Closer than this to where the server has it, in meters or radians, a body is
+# there: much less can be lost to rounding at the far end of the mall.
+const SETTLED := 0.00005
+# The server leaves a player alone who has been standing still for REST_AFTER
+# ticks, and only looks every REST_TICKS whether something moves them after all
+# (another player pushing past, say).
+const REST_AFTER := 60
+const REST_TICKS := 8
+# A client with nothing new to say sends its input every IDLE_SEND_TICKS only.
+const IDLE_SEND_TICKS := 6
 
 ## Set by the server. Only this peer may submit input for this player.
 var controlling_peer_id := 0
@@ -12,6 +25,11 @@ var display_name := "Visitor"
 var hand_ray: Dictionary = {"collider": null, "hold_pos": null}
 
 var _nameplate: Label3D
+# What the player last said in chat, shown above the name for a few seconds.
+var _speech: Label3D
+var _speech_until := 0
+# Whether they are placed for a player who crouches.
+var _named_low := false
 
 # Server-side input state. Input from anyone except the assigned peer is ignored.
 var _move_input := Vector2.ZERO
@@ -22,6 +40,7 @@ var _look_yaw := 0.0
 var _look_pitch := 0.0
 var _last_received_input_sequence := -1
 var _last_input_ms := 0
+var _still_ticks := 0
 
 # Remote clients interpolate this state; the owner rewinds and replays input.
 var _server_position := Vector3.ZERO
@@ -32,25 +51,33 @@ var _server_on_floor := false
 var _server_crouched := false
 var _has_server_state := false
 var _has_unreconciled_server_state := false
+# Another player's body stands as the server last described it.
+var _settled := false
 
 # Client-side prediction state. Each saved input is replayed after the server
 # acknowledges the input sequence it has simulated.
 var _next_input_sequence := 0
 var _pending_inputs: Array[PlayerInputFrame] = []
+# How hard gravity pulled after each of those (it grows during a fall), by
+# sequence, and after the last one the server has acknowledged.
+var _pending_gravity: Dictionary[int, float] = {}
+var _acknowledged_gravity := PlayerMovement.GRAVITY
+var _sent_input := PlayerInputFrame.new()
 
 var _movement: PlayerMovement
 var _view: PlayerView
 
 var _last_collider: CollisionObject3D = null
+# The physics tick at which `hand_ray` was last worked out, or -1.
+var _ray_tick := -1
 
 @onready var camera: Camera3D = $Camera3D
 @onready var ui: Control = $PlayerUI
-@onready var playermodel: MeshInstance3D = $Playermodel
+@onready var playermodel: PlayerAvatar = $Playermodel
 
 
 func _ready() -> void:
 	_nameplate = Label3D.new()
-	_nameplate.position = Vector3(0, 1.65, 0)
 	_nameplate.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	_nameplate.font_size = 36
 	_nameplate.pixel_size = 0.005
@@ -59,9 +86,26 @@ func _ready() -> void:
 	_nameplate.text = display_name
 	_nameplate.visibility_range_end = 25.0
 	add_child(_nameplate)
+	_speech = Label3D.new()
+	_speech.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_speech.font_size = 32
+	_speech.pixel_size = 0.005
+	_speech.outline_size = 10
+	_speech.modulate = Color("f4f1de")
+	_speech.outline_modulate = Color("1e222a")
+	_speech.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_speech.width = 420.0
+	_speech.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	_speech.visibility_range_end = 25.0
+	_speech.visible = false
+	add_child(_speech)
+	_place_name(false)
 	_server_position = global_position
 	_movement = PlayerMovement.new(self, camera)
 	_view = PlayerView.new(camera, ui)
+	playermodel.set_shirt(PlayerAvatar.shirt_for(display_name))
+	playermodel.set_animating(not Server.is_dedicated())
+	InputMode.look.connect(_touch_look)
 	_update_local_presentation()
 
 
@@ -76,8 +120,21 @@ func _is_local_controller() -> bool:
 func _update_local_presentation() -> void:
 	var is_local := _is_local_controller()
 	_view.set_local_control(is_local)
-	playermodel.visible = not is_local
+	# Your own body is never drawn, but it still casts a shadow.
+	playermodel.set_first_person(is_local)
 	_nameplate.visible = not is_local
+	# What runs every frame is for the player's own hands and eyes.
+	set_process(is_local)
+
+
+## Shows a chat message above this player's head for a few seconds. A player
+## never sees their own (the camera is inside their head).
+func show_speech(text: String) -> void:
+	if _is_local_controller():
+		return
+	_speech.text = text if text.length() <= SPEECH_LENGTH else text.left(SPEECH_LENGTH - 1) + "…"
+	_speech.visible = true
+	_speech_until = Time.get_ticks_msec() + SPEECH_MS
 
 
 ## Authority-only: clients cannot claim a player for themselves.
@@ -88,13 +145,20 @@ func set_controlling_peer(peer_id: int) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if not _is_local_controller():
+	# accept_mouse_motion() is false unless the controls are active.
+	if not event is InputEventMouseMotion or not _is_local_controller():
 		return
-	if not InputMode.controls_active():
-		return
-	if event is InputEventMouseMotion and InputMode.accept_mouse_motion():
+	if InputMode.accept_mouse_motion():
 		var mouse_motion := event as InputEventMouseMotion
 		_view.apply_mouse_motion(mouse_motion.relative)
+		_look_yaw = _view.get_yaw()
+		_look_pitch = _view.get_pitch()
+
+
+## Looking around by dragging a finger (see TouchControls).
+func _touch_look(relative: Vector2) -> void:
+	if _is_local_controller() and InputMode.controls_active():
+		_view.apply_mouse_motion(relative)
 		_look_yaw = _view.get_yaw()
 		_look_pitch = _view.get_pitch()
 
@@ -103,21 +167,19 @@ func _physics_process(delta: float) -> void:
 	if not multiplayer.has_multiplayer_peer():
 		return
 	if multiplayer.is_server():
-		_simulate_server(delta)
-		(
-			Server
-			. sync_player(
-				controlling_peer_id,
-				{
-					"position": global_position,
-					"velocity": velocity,
-					"yaw": rotation.y,
-					"pitch": camera.rotation.x,
-					"on_floor": is_on_floor(),
-					"crouched": _movement.crouched,
-					"sequence": _last_received_input_sequence,
-				}
-			)
+		if _at_rest():
+			_turn()
+		else:
+			_simulate_server(delta)
+		Server.sync_player(
+			controlling_peer_id,
+			global_position,
+			velocity,
+			rotation.y,
+			camera.rotation.x,
+			is_on_floor(),
+			_movement.crouched,
+			_last_received_input_sequence
 		)
 	else:
 		if _is_local_controller():
@@ -129,32 +191,62 @@ func _physics_process(delta: float) -> void:
 
 func _submit_and_predict_local_input(delta: float) -> void:
 	var input_frame := PlayerInputFrame.new()
-	input_frame.sequence = _next_input_sequence
+	# Asked once: in a browser, each time is a call out to the page.
+	var active := InputMode.controls_active()
 	input_frame.move = (
-		Input.get_vector("left", "right", "forwards", "backwards")
-		if InputMode.controls_active()
-		else Vector2.ZERO
+		Input.get_vector("left", "right", "forwards", "backwards") if active else Vector2.ZERO
 	)
-	input_frame.jump = InputMode.controls_active() and Input.is_action_just_pressed("jump")
-	input_frame.sprint = InputMode.controls_active() and Input.is_action_pressed("sprint")
-	input_frame.crouch = InputMode.controls_active() and Input.is_action_pressed("crouch")
+	input_frame.jump = active and Input.is_action_just_pressed("jump")
+	input_frame.sprint = active and Input.is_action_pressed("sprint")
+	input_frame.crouch = active and Input.is_action_pressed("crouch")
 	input_frame.yaw = _view.get_yaw()
 	input_frame.pitch = _view.get_pitch()
 	input_frame.delta = delta
+	_submit_and_predict(input_frame)
+
+
+## Sends one frame of input to the server and applies it locally straight away.
+func _submit_and_predict(input_frame: PlayerInputFrame) -> void:
+	input_frame.sequence = _next_input_sequence
 	_next_input_sequence += 1
 	_pending_inputs.append(input_frame)
-	_submit_input.rpc_id(
-		1,
-		input_frame.sequence,
-		input_frame.move,
-		input_frame.jump,
-		input_frame.sprint,
-		input_frame.yaw,
-		input_frame.pitch,
-		input_frame.crouch
+	if _worth_sending(input_frame):
+		_sent_input = input_frame
+		_submit_input.rpc_id(
+			1,
+			input_frame.sequence,
+			input_frame.move,
+			input_frame.jump,
+			input_frame.sprint,
+			input_frame.yaw,
+			input_frame.pitch,
+			input_frame.crouch
+		)
+	_predict_input(input_frame)
+	_reconcile_prediction(input_frame.delta)
+
+
+func _predict_input(input_frame: PlayerInputFrame) -> void:
+	_simulate_input(input_frame.delta, input_frame)
+	_pending_gravity[input_frame.sequence] = _movement._current_gravity
+
+
+## Whether the server has to hear of this frame: not of every one in which the
+## player stands still and looks the same way. (In the air each one counts: the
+## server answers with where a jump has got to by the last frame it was sent.)
+func _worth_sending(input_frame: PlayerInputFrame) -> bool:
+	return (
+		input_frame.move != Vector2.ZERO
+		or input_frame.jump
+		or input_frame.crouch
+		or _sent_input.move != Vector2.ZERO
+		or _sent_input.crouch
+		or input_frame.yaw != _sent_input.yaw
+		or input_frame.pitch != _sent_input.pitch
+		or velocity != Vector3.ZERO
+		or not is_on_floor()
+		or input_frame.sequence - _sent_input.sequence >= IDLE_SEND_TICKS
 	)
-	_simulate_input(delta, input_frame)
-	_reconcile_prediction(delta)
 
 
 @rpc("any_peer", "unreliable")
@@ -171,6 +263,7 @@ func _submit_input(
 		return
 	if multiplayer.get_remote_sender_id() != controlling_peer_id:
 		return
+	Server.heard(controlling_peer_id)
 	if sequence <= _last_received_input_sequence:
 		return
 	if (
@@ -188,6 +281,28 @@ func _submit_input(
 	_wants_crouch = crouch_pressed
 	_look_yaw = wrapf(yaw, -PI, PI)
 	_look_pitch = clamp(pitch, deg_to_rad(-90.0), deg_to_rad(90.0))
+
+
+## Server only: whether this tick can be left out for a player standing still.
+func _at_rest() -> bool:
+	_still_ticks += 1
+	if (
+		_move_input != Vector2.ZERO
+		or _wants_jump
+		or _wants_crouch != _movement.crouched
+		or not is_on_floor()
+		or not velocity.is_zero_approx()
+	):
+		_still_ticks = 0
+	return _still_ticks > REST_AFTER and _still_ticks % REST_TICKS != 0
+
+
+## Looks where the player looks, and nothing else.
+func _turn() -> void:
+	if rotation.y != _look_yaw:
+		rotation.y = _look_yaw
+	if camera.rotation.x != _look_pitch:
+		camera.rotation.x = _look_pitch
 
 
 func _simulate_server(delta: float) -> void:
@@ -230,10 +345,13 @@ func _sync_state(
 	_last_received_input_sequence = acknowledged_input_sequence
 	_has_server_state = true
 	_has_unreconciled_server_state = true
+	_settled = false
 
 
 func _apply_remote_server_state(delta: float) -> void:
-	if not _has_server_state:
+	# (Most players stand still most of the time, and moving a body, even to
+	# where it is, moves everything on it.)
+	if not _has_server_state or _settled:
 		return
 	var weight := 1.0 - exp(-20.0 * delta)
 	global_position = global_position.lerp(_server_position, weight)
@@ -242,6 +360,12 @@ func _apply_remote_server_state(delta: float) -> void:
 	rotation.y = lerp_angle(rotation.y, _server_yaw, weight)
 	camera.rotation.x = lerp(camera.rotation.x, _server_pitch, weight)
 	_view.set_server_look(_server_yaw, camera.rotation.x)
+	_settled = (
+		_server_velocity == Vector3.ZERO
+		and global_position.distance_to(_server_position) < SETTLED
+		and absf(angle_difference(rotation.y, _server_yaw)) < SETTLED
+		and absf(camera.rotation.x - _server_pitch) < SETTLED
+	)
 
 
 func _reconcile_prediction(delta: float) -> void:
@@ -252,7 +376,11 @@ func _reconcile_prediction(delta: float) -> void:
 		not _pending_inputs.is_empty()
 		and _pending_inputs[0].sequence <= _last_received_input_sequence
 	):
-		_pending_inputs.pop_front()
+		var sequence: int = _pending_inputs.pop_front().sequence
+		_acknowledged_gravity = _pending_gravity.get(sequence, PlayerMovement.GRAVITY)
+		_pending_gravity.erase(sequence)
+	if _stands_as_server_says():
+		return
 
 	# Rewind to the server's collision-checked state, then replay only input the
 	# server has not seen yet. Each recorded frame uses its own delta instead of
@@ -260,13 +388,15 @@ func _reconcile_prediction(delta: float) -> void:
 	var predicted_position := global_position
 	var predicted_velocity := velocity
 	var predicted_crouched := _movement.crouched
+	_movement.set_crouched(_server_crouched)
+	_rewind_floor()
 	global_position = _server_position
 	velocity = _server_velocity
-	_movement.set_crouched(_server_crouched)
+	_movement._current_gravity = _acknowledged_gravity
 	rotation.y = _server_yaw
 	_view.set_server_look(_server_yaw, _server_pitch)
 	for input_frame in _pending_inputs:
-		_simulate_input(input_frame.delta, input_frame)
+		_predict_input(input_frame)
 	if not _pending_inputs.is_empty():
 		var latest_input: PlayerInputFrame = _pending_inputs[_pending_inputs.size() - 1]
 		_view.set_server_look(latest_input.yaw, latest_input.pitch)
@@ -284,21 +414,74 @@ func _reconcile_prediction(delta: float) -> void:
 	velocity = predicted_velocity.lerp(replayed_velocity, correction_weight)
 
 
+## Makes is_on_floor() say what it said on the server. It still tells of the
+## frame predicted last, and a replayed jump only leaves from a floor. May move
+## the body and change its velocity.
+func _rewind_floor() -> void:
+	if _server_on_floor == is_on_floor():
+		return
+	global_position = _server_position
+	if _server_on_floor:
+		apply_floor_snap()
+		return
+	# Only a move clears it: one that goes nowhere, in the mode without floors.
+	velocity = Vector3.ZERO
+	motion_mode = MOTION_MODE_FLOATING
+	move_and_slide()
+	motion_mode = MOTION_MODE_GROUNDED
+
+
+## Whether replaying the inputs the server has not seen would change nothing:
+## the player stands still, where the server has them, and none of those
+## inputs moves them. Each replayed input is a whole step of moving and
+## colliding, and most of the time a player is standing and looking.
+func _stands_as_server_says() -> bool:
+	if (
+		_pending_inputs.is_empty()
+		or velocity != Vector3.ZERO
+		or _server_velocity != Vector3.ZERO
+		or not is_on_floor()
+		or not _server_on_floor
+		or _server_crouched != _movement.crouched
+		or global_position.distance_to(_server_position) >= SETTLED
+	):
+		return false
+	for input_frame in _pending_inputs:
+		if (
+			input_frame.move != Vector2.ZERO
+			or input_frame.jump
+			or input_frame.crouch != _movement.crouched
+		):
+			return false
+	return true
+
+
 func _update_head_bob(delta: float) -> void:
-	var grounded := (
-		is_on_floor() if multiplayer.is_server() or _is_local_controller() else _server_on_floor
-	)
-	_view.update_head_bob(delta, velocity, grounded, _movement.crouched)
-	# Match the remaining 1.4-unit collider while keeping the feet at y=-1.2.
-	playermodel.scale.y = 1.4 / 2.2 if _movement.crouched else 1.0
-	playermodel.position.y = -0.5 if _movement.crouched else -0.1
-	_nameplate.position.y = 0.85 if _movement.crouched else 1.65
+	# Nobody looks through another player's eyes. (The server does: it checks
+	# what a player can see from them.)
+	if multiplayer.is_server() or _is_local_controller():
+		_view.update_head_bob(delta, velocity, is_on_floor(), _movement.crouched)
+	if playermodel.is_animating():
+		# The body turns with the yaw, so its animation wants the velocity in
+		# the player's own frame (walking backwards plays the walk in reverse).
+		playermodel.update_motion(delta, basis.inverse() * velocity, _movement.crouched)
+	if _named_low != _movement.crouched:
+		_place_name(_movement.crouched)
+	if _speech.visible and Time.get_ticks_msec() >= _speech_until:
+		_speech.visible = false
+
+
+## Puts the name and what the player says over their head.
+func _place_name(low: bool) -> void:
+	_named_low = low
+	_nameplate.position.y = 0.85 if low else 1.65
+	_speech.position.y = _nameplate.position.y + 0.14
 
 
 func _input(event: InputEvent) -> void:
-	if not _is_local_controller() or not InputMode.gameplay():
+	if not event.is_action_pressed("interact") or event.is_echo():
 		return
-	if event.is_action_pressed("interact") and not event.is_echo():
+	if _is_local_controller() and InputMode.gameplay():
 		var collider := hand_ray.get("collider") as CollisionObject3D
 		if is_instance_valid(collider) and collider.has_user_signal("triggered"):
 			collider.emit_signal("triggered")
@@ -308,12 +491,18 @@ func _process(_delta: float) -> void:
 	if not _is_local_controller():
 		ui.visible = false
 		return
-	ui.visible = InputMode.gameplay()
-	hand_ray = (
-		_view.get_raycast(get_world_3d(), get_viewport())
-		if InputMode.gameplay()
-		else {"collider": null}
-	)
+	var playing := InputMode.gameplay()
+	ui.visible = playing
+	if not playing:
+		_ray_tick = -1
+		hand_ray = {"collider": null}
+	elif _ray_tick == Engine.get_physics_frames():
+		# The view and the mall only move in physics ticks: on a screen faster
+		# than those the player is still looking at the same thing.
+		return
+	else:
+		_ray_tick = Engine.get_physics_frames()
+		hand_ray = _view.get_raycast(get_world_3d(), get_viewport(), [get_rid()])
 	_update_gaze_target()
 
 

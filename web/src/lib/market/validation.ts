@@ -10,14 +10,32 @@ export class MarketError extends Error {
 export function fail(status: number, code: string, message: string): never {
     throw new MarketError(status, code, message);
 }
+/**
+ * A required piece of text, trimmed, of 1 to `max` characters. Characters are
+ * counted as code points, as the game's text fields and the database's
+ * length() checks count them, so an emoji is one character, not two.
+ */
 export function text(value: unknown, field: string, max = 120): string {
-    if (typeof value !== "string" || !value.trim() || value.trim().length > max)
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (
+        !trimmed ||
+        // A code point is at most two UTF-16 units: skip counting the obvious.
+        trimmed.length > max * 2 ||
+        (trimmed.length > max && [...trimmed].length > max)
+    )
         fail(
             422,
             "INVALID_INPUT",
             `${field} must contain 1–${max} characters.`,
         );
-    return value.trim();
+    // The database cannot store a NUL character in text.
+    if (trimmed.includes("\0"))
+        fail(
+            422,
+            "INVALID_INPUT",
+            `${field} contains a character that is not allowed.`,
+        );
+    return trimmed;
 }
 export function listingUrl(value: unknown): string {
     const raw = text(value, "Listing URL", 2048);
@@ -31,15 +49,28 @@ export function listingUrl(value: unknown): string {
         fail(422, "INVALID_URL", "Use HTTPS without embedded credentials.");
     return url.href;
 }
-// The only world. Its WorldRevision row is created by migrations.
-export const WORLD_ID = "demo_store";
+// The only world. Its WorldRevision row is created by migrations, and
+// WORLD_ID in game/scripts/server/server.gd must match.
+export const WORLD_ID = "retro_mall";
 
 // Version of the contract between the game client and this API. Bump it (here
 // and PROTOCOL in game/scripts/app/api.gd) whenever a deploy changes what the
 // game sends or how it must read responses, so tabs still running the old
 // build are told to reload instead of misreading data.
 //   2: placements are stored in surface-local coordinates.
-export const GAME_PROTOCOL = 2;
+//   3: the retro mall map; items are placed in stalls that players claim.
+//   4: in-game text chat (new messages between the game and its server).
+//   5: player movement reaches clients as one packed snapshot per tick.
+//   6: tokens (the game server tells each client its balance; token-* calls).
+//   7: the casino (new messages between the game and its server; bets are
+//      kept open on the backend until settled: casino-* calls).
+//   8: the casino's baccarat, blackjack and poker tables, and taking chips
+//      back off a bet (new messages between the game and its server).
+//   9: the game server tells players only the world's revision; they fetch
+//      the world over HTTP (a WebSocket message over 64 KiB is dropped).
+//   10: a client that was not reading (a browser tab in the background) is
+//      sent who is in the mall when it is back (a new message).
+export const GAME_PROTOCOL = 10;
 export const GAME_PROTOCOL_HEADER = "x-thrift-protocol";
 export function requireGameProtocol(req: Request) {
     if (req.headers.get(GAME_PROTOCOL_HEADER) !== String(GAME_PROTOCOL))
@@ -50,20 +81,47 @@ export function requireGameProtocol(req: Request) {
         );
 }
 
-// Display surfaces in the world. Each must match a node in the game scene in the
-// "display_surface" group with the same metadata/surface_id and surface_kind.
-// Placements are stored in that node's local space, so a surface can be moved
-// or rotated in the editor without changing anything here. Adding a new surface
-// means adding a scene node with a unique surface_id and listing it here.
+// Market stalls. Each stall in the game scene (game/scenes/objects/store/
+// stall.tscn, numbered 1..STALL_COUNT) has three tables and three picture
+// boards, named after the wall they stand against as seen from the concourse.
+// To add stalls, place more in the map and raise STALL_COUNT.
+export const STALL_COUNT = 10;
+const STALL_SIDES = ["left", "back", "right"] as const;
+export function stallId(value: unknown): string {
+    const match = typeof value === "string" && /^stall-([1-9]\d?)$/.exec(value);
+    if (!match || Number(match[1]) > STALL_COUNT)
+        fail(422, "INVALID_STALL", "That stall does not exist.");
+    return value as string;
+}
+
+// Display surfaces in the world. Each matches a node in the game scene in the
+// "display_surface" group with the same surface_id and surface_kind (stall.gd
+// names them). Placements are stored in that node's local space, so a stall
+// can be moved or rotated in the editor without changing anything here.
 export type SurfaceKind = "table" | "wall";
-const SURFACES: Record<string, SurfaceKind> = {
-    "lobby-table": "table",
-    "demo-board": "wall",
-};
+const SURFACES = new Map<string, { kind: SurfaceKind; stallId: string }>();
+for (let number = 1; number <= STALL_COUNT; number++)
+    for (const kind of ["table", "wall"] as const)
+        for (const side of STALL_SIDES)
+            SURFACES.set(`stall-${number}-${kind}-${side}`, {
+                kind,
+                stallId: `stall-${number}`,
+            });
+function surface(surfaceId: unknown) {
+    return typeof surfaceId === "string" ? SURFACES.get(surfaceId) : undefined;
+}
 export function surfaceKind(surfaceId: unknown): SurfaceKind | undefined {
-    return typeof surfaceId === "string" && Object.hasOwn(SURFACES, surfaceId)
-        ? SURFACES[surfaceId]
-        : undefined;
+    return surface(surfaceId)?.kind;
+}
+// The stall a surface belongs to. Items may only be placed there by the
+// player who has claimed that stall.
+export function surfaceStall(surfaceId: unknown): string | undefined {
+    return surface(surfaceId)?.stallId;
+}
+export function stallSurfaces(stall: string): string[] {
+    return [...SURFACES]
+        .filter(([, entry]) => entry.stallId === stall)
+        .map(([id]) => id);
 }
 
 // Surface-local bounds by kind. These mirror market.gd (TABLE_* / WALL_*).
@@ -79,6 +137,20 @@ const WALL_FRONT = 0.06;
 // Half of an item's axis-aligned footprint (0.6 m square) rotated by yaw.
 export function footprintHalf(yaw: number) {
     return 0.3 * (Math.abs(Math.cos(yaw)) + Math.abs(Math.sin(yaw)));
+}
+
+// Whether two items on the same surface are too close together. Models
+// (`model`) stand on a table and are compared by footprint; picture frames
+// hang on a wall and are compared as 0.6 × 0.8 m rectangles.
+type Spot = { x: number; y: number; z: number; yaw: number };
+export function overlaps(model: boolean, a: Spot, b: Spot) {
+    const separation = model
+        ? footprintHalf(a.yaw) + footprintHalf(b.yaw) + 0.01
+        : 0.61;
+    return (
+        Math.abs(a.x - b.x) < separation &&
+        (model ? Math.abs(a.z - b.z) < separation : Math.abs(a.y - b.y) < 0.81)
+    );
 }
 
 export function placement(value: Record<string, unknown>) {

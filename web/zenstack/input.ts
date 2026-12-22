@@ -128,6 +128,102 @@ export type ApprovalCodeGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "ApprovalCode", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "ApprovalCode", Args, Options>;
+export type NewsletterSubscriberFindManyArgs = $FindManyArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberExistsArgs = $ExistsArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCreateArgs = $CreateArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCreateManyAndReturnArgs =
+    $CreateManyAndReturnArgs<$Schema, "NewsletterSubscriber">;
+export type NewsletterSubscriberUpdateArgs = $UpdateArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberUpdateManyAndReturnArgs =
+    $UpdateManyAndReturnArgs<$Schema, "NewsletterSubscriber">;
+export type NewsletterSubscriberUpsertArgs = $UpsertArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberDeleteArgs = $DeleteArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCountArgs = $CountArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberAggregateArgs = $AggregateArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberGroupByArgs = $GroupByArgs<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberWhereInput = $WhereInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberSelect = $SelectInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberInclude = $IncludeInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberOmit = $OmitInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "NewsletterSubscriber"
+>;
+export type NewsletterSubscriberGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "NewsletterSubscriber", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "NewsletterSubscriber", Args, Options>;
 export type SessionFindManyArgs = $FindManyArgs<$Schema, "Session">;
 export type SessionFindUniqueArgs = $FindUniqueArgs<$Schema, "Session">;
 export type SessionFindFirstArgs = $FindFirstArgs<$Schema, "Session">;
@@ -502,6 +598,122 @@ export type ItemPlacementGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "ItemPlacement", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "ItemPlacement", Args, Options>;
+export type StallClaimFindManyArgs = $FindManyArgs<$Schema, "StallClaim">;
+export type StallClaimFindUniqueArgs = $FindUniqueArgs<$Schema, "StallClaim">;
+export type StallClaimFindFirstArgs = $FindFirstArgs<$Schema, "StallClaim">;
+export type StallClaimExistsArgs = $ExistsArgs<$Schema, "StallClaim">;
+export type StallClaimCreateArgs = $CreateArgs<$Schema, "StallClaim">;
+export type StallClaimCreateManyArgs = $CreateManyArgs<$Schema, "StallClaim">;
+export type StallClaimCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUpdateArgs = $UpdateArgs<$Schema, "StallClaim">;
+export type StallClaimUpdateManyArgs = $UpdateManyArgs<$Schema, "StallClaim">;
+export type StallClaimUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUpsertArgs = $UpsertArgs<$Schema, "StallClaim">;
+export type StallClaimDeleteArgs = $DeleteArgs<$Schema, "StallClaim">;
+export type StallClaimDeleteManyArgs = $DeleteManyArgs<$Schema, "StallClaim">;
+export type StallClaimCountArgs = $CountArgs<$Schema, "StallClaim">;
+export type StallClaimAggregateArgs = $AggregateArgs<$Schema, "StallClaim">;
+export type StallClaimGroupByArgs = $GroupByArgs<$Schema, "StallClaim">;
+export type StallClaimWhereInput = $WhereInput<$Schema, "StallClaim">;
+export type StallClaimSelect = $SelectInput<$Schema, "StallClaim">;
+export type StallClaimInclude = $IncludeInput<$Schema, "StallClaim">;
+export type StallClaimOmit = $OmitInput<$Schema, "StallClaim">;
+export type StallClaimUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "StallClaim"
+>;
+export type StallClaimGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "StallClaim", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "StallClaim", Args, Options>;
+export type StallLayoutItemFindManyArgs = $FindManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemExistsArgs = $ExistsArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemCreateArgs = $CreateArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpdateArgs = $UpdateArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUpsertArgs = $UpsertArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemDeleteArgs = $DeleteArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCountArgs = $CountArgs<$Schema, "StallLayoutItem">;
+export type StallLayoutItemAggregateArgs = $AggregateArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemGroupByArgs = $GroupByArgs<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemWhereInput = $WhereInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemSelect = $SelectInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemInclude = $IncludeInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemOmit = $OmitInput<$Schema, "StallLayoutItem">;
+export type StallLayoutItemUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "StallLayoutItem"
+>;
+export type StallLayoutItemGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "StallLayoutItem", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "StallLayoutItem", Args, Options>;
 export type GameTicketFindManyArgs = $FindManyArgs<$Schema, "GameTicket">;
 export type GameTicketFindUniqueArgs = $FindUniqueArgs<$Schema, "GameTicket">;
 export type GameTicketFindFirstArgs = $FindFirstArgs<$Schema, "GameTicket">;
@@ -722,6 +934,292 @@ export type WorldRevisionGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "WorldRevision", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "WorldRevision", Args, Options>;
+export type TokenAccountFindManyArgs = $FindManyArgs<$Schema, "TokenAccount">;
+export type TokenAccountFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountFindFirstArgs = $FindFirstArgs<$Schema, "TokenAccount">;
+export type TokenAccountExistsArgs = $ExistsArgs<$Schema, "TokenAccount">;
+export type TokenAccountCreateArgs = $CreateArgs<$Schema, "TokenAccount">;
+export type TokenAccountCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpdateArgs = $UpdateArgs<$Schema, "TokenAccount">;
+export type TokenAccountUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUpsertArgs = $UpsertArgs<$Schema, "TokenAccount">;
+export type TokenAccountDeleteArgs = $DeleteArgs<$Schema, "TokenAccount">;
+export type TokenAccountDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCountArgs = $CountArgs<$Schema, "TokenAccount">;
+export type TokenAccountAggregateArgs = $AggregateArgs<$Schema, "TokenAccount">;
+export type TokenAccountGroupByArgs = $GroupByArgs<$Schema, "TokenAccount">;
+export type TokenAccountWhereInput = $WhereInput<$Schema, "TokenAccount">;
+export type TokenAccountSelect = $SelectInput<$Schema, "TokenAccount">;
+export type TokenAccountInclude = $IncludeInput<$Schema, "TokenAccount">;
+export type TokenAccountOmit = $OmitInput<$Schema, "TokenAccount">;
+export type TokenAccountUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "TokenAccount"
+>;
+export type TokenAccountGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "TokenAccount", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "TokenAccount", Args, Options>;
+export type TokenLedgerEntryFindManyArgs = $FindManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryExistsArgs = $ExistsArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateArgs = $CreateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateArgs = $UpdateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUpsertArgs = $UpsertArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryDeleteArgs = $DeleteArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCountArgs = $CountArgs<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryAggregateArgs = $AggregateArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryGroupByArgs = $GroupByArgs<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryWhereInput = $WhereInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntrySelect = $SelectInput<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryInclude = $IncludeInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryOmit = $OmitInput<$Schema, "TokenLedgerEntry">;
+export type TokenLedgerEntryUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "TokenLedgerEntry"
+>;
+export type TokenLedgerEntryGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "TokenLedgerEntry", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "TokenLedgerEntry", Args, Options>;
+export type CasinoBetFindManyArgs = $FindManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetFindUniqueArgs = $FindUniqueArgs<$Schema, "CasinoBet">;
+export type CasinoBetFindFirstArgs = $FindFirstArgs<$Schema, "CasinoBet">;
+export type CasinoBetExistsArgs = $ExistsArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateArgs = $CreateArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateManyArgs = $CreateManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUpdateArgs = $UpdateArgs<$Schema, "CasinoBet">;
+export type CasinoBetUpdateManyArgs = $UpdateManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUpsertArgs = $UpsertArgs<$Schema, "CasinoBet">;
+export type CasinoBetDeleteArgs = $DeleteArgs<$Schema, "CasinoBet">;
+export type CasinoBetDeleteManyArgs = $DeleteManyArgs<$Schema, "CasinoBet">;
+export type CasinoBetCountArgs = $CountArgs<$Schema, "CasinoBet">;
+export type CasinoBetAggregateArgs = $AggregateArgs<$Schema, "CasinoBet">;
+export type CasinoBetGroupByArgs = $GroupByArgs<$Schema, "CasinoBet">;
+export type CasinoBetWhereInput = $WhereInput<$Schema, "CasinoBet">;
+export type CasinoBetSelect = $SelectInput<$Schema, "CasinoBet">;
+export type CasinoBetInclude = $IncludeInput<$Schema, "CasinoBet">;
+export type CasinoBetOmit = $OmitInput<$Schema, "CasinoBet">;
+export type CasinoBetUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "CasinoBet"
+>;
+export type CasinoBetGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "CasinoBet", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "CasinoBet", Args, Options>;
+export type CasinoVoidMarkerFindManyArgs = $FindManyArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerExistsArgs = $ExistsArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCreateArgs = $CreateArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerUpdateArgs = $UpdateArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerUpsertArgs = $UpsertArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerDeleteArgs = $DeleteArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCountArgs = $CountArgs<$Schema, "CasinoVoidMarker">;
+export type CasinoVoidMarkerAggregateArgs = $AggregateArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerGroupByArgs = $GroupByArgs<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerWhereInput = $WhereInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerSelect = $SelectInput<$Schema, "CasinoVoidMarker">;
+export type CasinoVoidMarkerInclude = $IncludeInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerOmit = $OmitInput<$Schema, "CasinoVoidMarker">;
+export type CasinoVoidMarkerUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "CasinoVoidMarker"
+>;
+export type CasinoVoidMarkerGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "CasinoVoidMarker", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "CasinoVoidMarker", Args, Options>;
 export type ScanJobFindManyArgs = $FindManyArgs<$Schema, "ScanJob">;
 export type ScanJobFindUniqueArgs = $FindUniqueArgs<$Schema, "ScanJob">;
 export type ScanJobFindFirstArgs = $FindFirstArgs<$Schema, "ScanJob">;
@@ -762,6 +1260,73 @@ export type ScanJobGetPayload<
     Args extends $SelectIncludeOmit<$Schema, "ScanJob", true>,
     Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
 > = $Result<$Schema, "ScanJob", Args, Options>;
+export type ScanCompletionFindManyArgs = $FindManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionFindUniqueArgs = $FindUniqueArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionFindFirstArgs = $FindFirstArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionExistsArgs = $ExistsArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionCreateArgs = $CreateArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionCreateManyArgs = $CreateManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCreateManyAndReturnArgs = $CreateManyAndReturnArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpdateArgs = $UpdateArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionUpdateManyArgs = $UpdateManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpdateManyAndReturnArgs = $UpdateManyAndReturnArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUpsertArgs = $UpsertArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionDeleteArgs = $DeleteArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionDeleteManyArgs = $DeleteManyArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCountArgs = $CountArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionAggregateArgs = $AggregateArgs<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionGroupByArgs = $GroupByArgs<$Schema, "ScanCompletion">;
+export type ScanCompletionWhereInput = $WhereInput<$Schema, "ScanCompletion">;
+export type ScanCompletionSelect = $SelectInput<$Schema, "ScanCompletion">;
+export type ScanCompletionInclude = $IncludeInput<$Schema, "ScanCompletion">;
+export type ScanCompletionOmit = $OmitInput<$Schema, "ScanCompletion">;
+export type ScanCompletionUncheckedCreateInput = $UncheckedCreateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCheckedCreateInput = $CheckedCreateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionUncheckedUpdateInput = $UncheckedUpdateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionCheckedUpdateInput = $CheckedUpdateInput<
+    $Schema,
+    "ScanCompletion"
+>;
+export type ScanCompletionGetPayload<
+    Args extends $SelectIncludeOmit<$Schema, "ScanCompletion", true>,
+    Options extends $QueryOptions<$Schema> = $QueryOptions<$Schema>,
+> = $Result<$Schema, "ScanCompletion", Args, Options>;
 export type ScanRunpodDispatchFindManyArgs = $FindManyArgs<
     $Schema,
     "ScanRunpodDispatch"

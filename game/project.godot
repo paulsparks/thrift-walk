@@ -14,15 +14,28 @@ config/name="ThriftWalk"
 run/main_scene="res://scenes/app/login.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
 config/icon="res://icon.svg"
+boot_splash/bg_color=Color(0.11764706, 0.13333334, 0.16470589, 1)
+boot_splash/image="res://resources/branding/boot_splash.png"
 
 [autoload]
 
 Api="*res://scripts/app/api.gd"
 InputMode="*res://scripts/app/input_mode.gd"
 Server="*res://scripts/server/server.gd"
+Graphics="*res://scripts/app/graphics.gd"
 Market="*res://scripts/store/market.gd"
 AppUI="*res://scripts/app/app_ui.gd"
+Chat="*res://scripts/app/chat.gd"
+Tokens="*res://scripts/app/tokens.gd"
+Casino="*res://scripts/casino/casino.gd"
+BaccaratGame="*res://scripts/casino/baccarat_game.gd"
+BlackjackGame="*res://scripts/casino/blackjack_game.gd"
+PokerGame="*res://scripts/casino/poker_game.gd"
 Context="*res://scripts/interactive/context.gd"
+
+[compression]
+
+formats/zstd/compression_level=19
 
 [debug]
 
@@ -34,6 +47,7 @@ gdscript/warnings/unsafe_call_argument=2
 [display]
 
 window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
 
 [input]
 
@@ -126,4 +140,13 @@ sprint={
 rendering_device/driver.windows="d3d12"
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
+textures/webp_compression/compression_method=6
+textures/webp_compression/lossless_compression_factor=100.0
 limits/opengl/max_lights_per_object=16
+lights_and_shadows/positional_shadow/atlas_quadrant_0_subdiv=3
+lights_and_shadows/positional_shadow/atlas_quadrant_1_subdiv=3
+lights_and_shadows/positional_shadow/atlas_quadrant_3_subdiv=3
+
+[threading]
+
+worker_pool/max_threads.dedicated_server=1

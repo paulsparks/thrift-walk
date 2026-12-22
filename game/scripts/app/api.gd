@@ -2,9 +2,11 @@ extends Node
 ## Browser requests use HttpOnly cookies via fetch. Native cookies live only in RAM.
 signal session_ended
 signal account_changed
+## The session was forgotten: the player signed out, or it ended (`clear`).
+signal cleared
 signal client_outdated(message: String)
 # Must match GAME_PROTOCOL in web/src/lib/market/validation.ts.
-const PROTOCOL := 2
+const PROTOCOL := 10
 var user: Dictionary = {}
 var generation := 0
 var cookies: Dictionary = {}
@@ -148,6 +150,12 @@ func cookie_headers() -> PackedStringArray:
 	return PackedStringArray(["Cookie: " + "; ".join(pairs)])
 
 
+## Whether a failed request says the backend could not be reached or is briefly
+## down (restarting, overloaded), rather than that it answered "no".
+func is_outage(status: int) -> bool:
+	return status == 0 or status == 408 or status == 429 or status >= 500
+
+
 func validate() -> Dictionary:
 	var result := await request("/api/market/session")
 	if (result.status as int) == 200:
@@ -182,6 +190,7 @@ func clear() -> void:
 	generation += 1
 	user.clear()
 	cookies.clear()
+	cleared.emit()
 
 
 func request_id() -> String:

@@ -46,8 +46,8 @@ Set these in its private `.env.production` (do not commit or paste credentials):
 - `RUNPOD_ENDPOINT_ID`: the existing endpoint ID.
 - `PUBLIC_ORIGIN`: reuse the public HTTPS app origin already used by the main
   Compose configuration; required, with no default.
-  Only the dispatcher reads this setting. Use an origin only (no path,
-  credentials, query or fragment); a trailing slash is accepted. For example:
+  The website and Caddy read it too. Use an origin only: no path, credentials,
+  query, fragment or trailing slash (a trailing slash breaks the site). For example:
   `PUBLIC_ORIGIN=https://app.example.com`.
 - `SCAN_TRANSFER_SECRET`: dedicated random secret, at least 32 characters.
   Generate it locally with `openssl rand -hex 32`.
@@ -113,8 +113,10 @@ when deletion races with submission. A lost submit response has no remote ID to
 cancel; its signed transfers are still revoked and Runpod's TTL bounds the job.
 Remote cancellation requires the dispatcher to be running. Late uploads and
 progress/results cannot republish canceled/deleted scans. Scans used by store
-items remain protected from deletion. Canceled cloud scans retain their files
-until deleted; orphan dispatch records are pruned one day after their TTL.
+items remain protected from deletion. A canceled scan's files are removed at
+once if it was still waiting, otherwise when the dispatcher has stopped its
+remote job; the scan stays in the list until the user deletes it. Orphan
+dispatch records are pruned one day after their TTL.
 
 Apply migration `20261122000000_scan_cancellation` and rebuild/restart **both web
 and scan-dispatcher** together. This changes the scan enum and preserves the

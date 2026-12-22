@@ -2,6 +2,10 @@
 FROM pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel
 ARG MAST3R_REVISION=f5209afc300cec36239a7ac992263f36847bbba0
 ARG MODEL_REVISION=06e7259f34c3060f322df5cb0c7b9094f57e41fc
+# BiRefNet outlines the item in each photo (worker/outline.py). Keep these in
+# step with the worker/birefnet submodule and MODEL_REVISION in outline.py.
+ARG BIREFNET_REVISION=7982911c8eaf343995f73bf7d73f48a9a0e4fef6
+ARG OUTLINE_MODEL_REVISION=e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 HF_HOME=/opt/hf
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates blender libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
@@ -9,23 +13,32 @@ WORKDIR /app
 RUN git clone https://github.com/naver/mast3r.git mast3r \
     && git -C mast3r checkout "$MAST3R_REVISION" \
     && git -C mast3r submodule update --init --recursive
+RUN git clone https://github.com/ZhengPeng7/BiRefNet.git birefnet \
+    && git -C birefnet checkout "$BIREFNET_REVISION"
 COPY worker/requirements-runpod.txt ./
 RUN pip install --no-cache-dir -r requirements-runpod.txt
 # Compile RoPE for the approved Ampere/Ada GPU types, without needing a build GPU.
 ENV TORCH_CUDA_ARCH_LIST="8.6;8.9+PTX"
 RUN cd mast3r/dust3r/croco/models/curope && python setup.py build_ext --inplace
 RUN MODEL_REVISION="$MODEL_REVISION" python -c 'import os; from huggingface_hub import snapshot_download; snapshot_download("naver/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric", revision=os.environ["MODEL_REVISION"], local_dir="/opt/model", allow_patterns=["config.json", "*.safetensors", "pytorch_model.bin"])'
+RUN OUTLINE_MODEL_REVISION="$OUTLINE_MODEL_REVISION" python -c 'import os; from huggingface_hub import hf_hub_download; hf_hub_download("ZhengPeng7/BiRefNet", "model.safetensors", revision=os.environ["OUTLINE_MODEL_REVISION"], local_dir="/opt/outline")'
 # Ubuntu's Blender uses system Python, not the Conda environment above.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-numpy \
     && rm -rf /var/lib/apt/lists/*
 COPY worker/pipeline.py worker/preview.py worker/render_preview.py worker/runpod_handler.py ./
-COPY worker/blender.py worker/diagnostics.py worker/photo_texture.py ./
-COPY worker/texture.py worker/unwrap_texture.py worker/smoke_texture.py worker/smoke_preview.py ./
+COPY worker/blender.py worker/diagnostics.py worker/photo_texture.py worker/volume.py ./
+COPY worker/outline.py worker/outline_model.py ./
+COPY worker/texture.py worker/unwrap_texture.py worker/uv_islands.py worker/smoke_texture.py worker/smoke_preview.py ./
 COPY worker/test_photo_texture.py ./
+# Local modules are imported lazily, so a missing one would only fail at scan time.
+RUN python -c "import blender, diagnostics, outline, photo_texture, pipeline, preview, texture, volume"
+# BiRefNet runs as a script of its own: load it once (no GPU needed) so that a
+# missing package or a weights file that does not fit fails the build.
+RUN python outline_model.py birefnet /opt/outline/model.safetensors cpu
 RUN python test_photo_texture.py
 RUN python smoke_texture.py
 RUN python smoke_preview.py
-ENV SCAN_MODEL_PATH=/opt/model HF_HUB_OFFLINE=1
+ENV SCAN_MODEL_PATH=/opt/model SCAN_OUTLINE_MODEL_PATH=/opt/outline HF_HUB_OFFLINE=1
 # Ubuntu's Blender 3.0 tries to compile unsupported CUDA kernels at scan time.
 # Keep previews reliable until a newer GPU-enabled Blender build is validated.
 ENV SCAN_PREVIEW_DEVICE=CPU

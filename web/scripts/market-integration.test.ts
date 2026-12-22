@@ -1,10 +1,18 @@
 import { NextRequest } from "next/server";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import sharp from "sharp";
 
-import { GAME_PROTOCOL, listingUrl, placement } from "@/lib/market/validation";
+import {
+    GAME_PROTOCOL,
+    listingUrl,
+    placement,
+    stallSurfaces,
+    text,
+    WORLD_ID,
+} from "@/lib/market/validation";
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
     mkdir,
@@ -12,6 +20,8 @@ import {
     readdir,
     readFile,
     rm,
+    symlink,
+    utimes,
     writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -45,12 +55,18 @@ async function rejects(fn: () => Promise<unknown>, status: number) {
 test("marketplace authorization, persistence and races", async (t) => {
     assert.match(
         process.env.DATABASE_URL || "",
-        /:55432\//,
-        "Use the isolated test database on port 55432",
+        /:554\d\d\//,
+        "Use a disposable test Postgres server on a 554xx port",
     );
     const databaseName = `market_test_${randomUUID().replaceAll("-", "")}`;
     const admin = new Pool({ connectionString: process.env.DATABASE_URL });
     await admin.query(`CREATE DATABASE "${databaseName}"`);
+    // Times are stored as UTC without a zone. A server whose own zone is ahead
+    // of UTC would see every fresh ticket as expired unless the app pins its
+    // sessions to UTC, so run everything against one.
+    await admin.query(
+        `ALTER DATABASE "${databaseName}" SET timezone TO 'Asia/Tokyo'`,
+    );
     const url = new URL(process.env.DATABASE_URL as string);
     url.pathname = `/${databaseName}`;
     process.env.DATABASE_URL = url.href;
@@ -179,7 +195,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 issueCode(h(winner.cookie)),
                 issueCode(h(winner.cookie)),
             ]);
-            assert.ok(codes.every((c) => /^\d{6}$/.test(c)));
+            assert.ok(codes.every((c) => /^[2-9A-HJKMNP-Z]{10}$/.test(c)));
             assert.notEqual(codes[0], codes[1]);
             await Promise.all(
                 codes.map((code) => redeemCode(h(loser.cookie), code)),
@@ -362,14 +378,14 @@ test("marketplace authorization, persistence and races", async (t) => {
     };
     const admitted = (await serverOperation(serverRequest(), "redeem", {
         ticket: ticket.ticket,
-        worldId: "demo_store",
+        worldId: WORLD_ID,
     })) as { sessionId: string };
     assert.equal(admitted.sessionId, a.sessionId);
     await rejects(
         () =>
             serverOperation(serverRequest(), "redeem", {
                 ticket: ticket.ticket,
-                worldId: "demo_store",
+                worldId: WORLD_ID,
             }),
         401,
     );
@@ -382,7 +398,7 @@ test("marketplace authorization, persistence and races", async (t) => {
             Array.from({ length: 6 }, () =>
                 serverOperation(serverRequest(), "redeem", {
                     ticket: issued.ticket,
-                    worldId: "demo_store",
+                    worldId: WORLD_ID,
                 }),
             ),
         );
@@ -394,13 +410,40 @@ test("marketplace authorization, persistence and races", async (t) => {
     const p = {
         sessionId: a.sessionId,
         itemId: item.id,
-        worldId: "demo_store",
-        surfaceId: "demo-board",
+        worldId: WORLD_ID,
+        surfaceId: "stall-1-wall-back",
         x: 0,
         y: -0.3,
         z: 0.06,
         yaw: 0,
     };
+    const claim = (account: { sessionId: string }, stall: string, id: string) =>
+        serverOperation(serverRequest(), "claim", {
+            sessionId: account.sessionId,
+            stallId: stall,
+            storeId: id,
+            requestId: randomUUID(),
+        }) as Promise<{
+            stallId: string;
+            storeId: string;
+            storeName: string;
+            restored: number;
+        }>;
+    const release = (account: { sessionId: string }) =>
+        serverOperation(serverRequest(), "release", {
+            sessionId: account.sessionId,
+            requestId: randomUUID(),
+        }) as Promise<{ stallId: string | null }>;
+    // Nothing can be placed in a stall nobody has claimed.
+    await assert.rejects(
+        () =>
+            serverOperation(serverRequest(), "place", {
+                ...p,
+                requestId: randomUUID(),
+            }),
+        (e: unknown) => (e as { code: string }).code === "NOT_YOUR_STALL",
+    );
+    await claim(a, "stall-1", store);
     const placements = await Promise.allSettled(
         Array.from({ length: 6 }, () =>
             serverOperation(serverRequest(), "place", {
@@ -429,6 +472,25 @@ test("marketplace authorization, persistence and races", async (t) => {
         revision: 1,
         requestId: randomUUID(),
     };
+    // Input the database cannot take is refused as such, not as an outage:
+    // a revision past the 32-bit column, or a NUL character in text.
+    await rejects(
+        () =>
+            serverOperation(serverRequest(), "remove", {
+                ...remove,
+                revision: 1e12,
+                requestId: randomUUID(),
+            }),
+        422,
+    );
+    await rejects(
+        () =>
+            clientOperation(request(a.cookie), "stores", {
+                name: "a\u0000b",
+                requestId: randomUUID(),
+            }),
+        422,
+    );
     await serverOperation(serverRequest(), "remove", remove);
     const placeKey = randomUUID();
     const same = (await Promise.all(
@@ -458,6 +520,31 @@ test("marketplace authorization, persistence and races", async (t) => {
         ),
     );
     assert.equal(saved.length, 6);
+    // Answers about the signed-in member say whose they are, so a game tab
+    // notices a cookie switched to another account in another tab.
+    for (const answer of saved)
+        assert.equal((answer as { accountId: string }).accountId, a.id);
+    for (const [cookie, id] of [
+        [a.cookie, a.id],
+        [b.cookie, b.id],
+    ]) {
+        const asked = (await clientOperation(
+            request(cookie, "GET"),
+            "wishlist",
+            {
+                itemId: item.id,
+            },
+        )) as { saved: boolean; accountId: string };
+        assert.equal(asked.accountId, id);
+        assert.equal(asked.saved, id === a.id);
+        const seen = (await clientOperation(
+            request(cookie, "GET"),
+            "world",
+            {},
+        )) as { accountId: string; revision: string };
+        assert.equal(seen.accountId, id);
+        assert.ok(seen.revision);
+    }
     assert.equal(
         Number(
             (
@@ -495,6 +582,143 @@ test("marketplace authorization, persistence and races", async (t) => {
     assert.deepEqual(bobProfile.inventory, []);
     assert.deepEqual(bobProfile.wishlist, []);
     await assert.rejects(() => getProfileData(bDb, a.id));
+    // The 3D scans stat counts only the owner's finished scans.
+    assert.equal(aliceProfile.scanCount, 0);
+    assert.deepEqual(aliceProfile.scans, []);
+    const {
+        countCompletedScans,
+        listRecentCompletedScans,
+        SCAN_HISTORY_LIMIT,
+    } = await import("@/lib/completed-scans");
+    const statuses = [
+        ["Completed", a.id],
+        ["Completed", a.id],
+        ["Completed", a.id],
+        ["Failed", a.id],
+        ["Cancelled", a.id],
+        ["Pending", a.id],
+        ["Processing", a.id],
+        ["Completed", b.id],
+        ["Failed", b.id],
+    ] as const;
+    const statScans = await Promise.all(
+        statuses.map(([status, ownerId]) =>
+            db.scanJob.create({
+                data: { name: "Stat scan", status, imagePaths: [], ownerId },
+            }),
+        ),
+    );
+    assert.equal((await getProfileData(aDb, a.id)).scanCount, 3);
+    assert.equal((await getProfileData(bDb, b.id)).scanCount, 1);
+    // Another user's scans can't be read through the scoped client.
+    assert.equal(await countCompletedScans(bDb, a.id), 0);
+    await db.scanJob.delete({ where: { id: statScans[0].id } });
+    assert.equal((await getProfileData(aDb, a.id)).scanCount, 2);
+    await db.scanJob.deleteMany({ where: { name: "Stat scan" } });
+    // Scan History lists the owner's finished scans only, newest first, and
+    // stops at the limit while the stat keeps counting all of them.
+    assert.equal(SCAN_HISTORY_LIMIT, 15);
+    const historyStorage = await mkdtemp(
+        join(tmpdir(), "thrift-history-test-"),
+    );
+    const oldHistoryStorage = process.env.SCAN_STORAGE_DIR;
+    process.env.SCAN_STORAGE_DIR = historyStorage;
+    try {
+        const newest = Date.UTC(2026, 10, 30, 12);
+        const minutes = (n: number) => new Date(newest + n * 60_000);
+        // "History 00" finished last. They were uploaded in the opposite
+        // order, so sorting by upload time would list them backwards.
+        const finished = await Promise.all(
+            Array.from({ length: SCAN_HISTORY_LIMIT + 2 }, (_, i) =>
+                db.scanJob.create({
+                    data: {
+                        name: `History ${String(i).padStart(2, "0")}`,
+                        status: "Completed",
+                        imagePaths: [],
+                        ownerId: a.id,
+                        createdAt: minutes(i - 500),
+                        updatedAt: minutes(-i),
+                    },
+                }),
+            ),
+        );
+        // Newer than every finished scan, but never listed.
+        for (const status of [
+            "Failed",
+            "Cancelled",
+            "Pending",
+            "Processing",
+        ] as const)
+            await db.scanJob.create({
+                data: {
+                    name: `History ${status}`,
+                    status,
+                    imagePaths: [],
+                    ownerId: a.id,
+                    updatedAt: minutes(5),
+                },
+            });
+        const bobScan = await db.scanJob.create({
+            data: {
+                name: "History Bob",
+                status: "Completed",
+                imagePaths: [],
+                ownerId: b.id,
+                updatedAt: minutes(10),
+            },
+        });
+        await mkdir(join(historyStorage, finished[0].id));
+        await writeFile(
+            join(historyStorage, finished[0].id, "preview.png"),
+            "preview",
+        );
+        const aliceHistory = await getProfileData(aDb, a.id);
+        assert.equal(aliceHistory.scanCount, SCAN_HISTORY_LIMIT + 2);
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.id),
+            finished.slice(0, SCAN_HISTORY_LIMIT).map((scan) => scan.id),
+        );
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.name),
+            Array.from(
+                { length: SCAN_HISTORY_LIMIT },
+                (_, i) => `History ${String(i).padStart(2, "0")}`,
+            ),
+        );
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.completedAt.getTime()),
+            Array.from({ length: SCAN_HISTORY_LIMIT }, (_, i) =>
+                minutes(-i).getTime(),
+            ),
+        );
+        // Only a scan with a preview image on disk gets a thumbnail.
+        assert.deepEqual(
+            aliceHistory.scans.map((scan) => scan.hasPreview),
+            Array.from({ length: SCAN_HISTORY_LIMIT }, (_, i) => i === 0),
+        );
+        // Each user sees their own scans and nobody else's.
+        assert.deepEqual(
+            (await getProfileData(bDb, b.id)).scans.map((scan) => scan.id),
+            [bobScan.id],
+        );
+        assert.deepEqual(await listRecentCompletedScans(bDb, a.id), []);
+        assert.deepEqual(await listRecentCompletedScans(aDb, b.id), []);
+        // A deleted scan leaves the list and the next newest takes its place.
+        await db.scanJob.delete({ where: { id: finished[0].id } });
+        assert.deepEqual(
+            (await getProfileData(aDb, a.id)).scans.map((scan) => scan.id),
+            finished.slice(1, SCAN_HISTORY_LIMIT + 1).map((scan) => scan.id),
+        );
+    } finally {
+        if (oldHistoryStorage === undefined)
+            delete process.env.SCAN_STORAGE_DIR;
+        else process.env.SCAN_STORAGE_DIR = oldHistoryStorage;
+        await rm(historyStorage, { recursive: true, force: true });
+        await db.scanJob.deleteMany({
+            where: { name: { startsWith: "History " } },
+        });
+    }
+    assert.deepEqual((await getProfileData(aDb, a.id)).scans, []);
     const updatedProfile = await auth.api.updateUser({
         headers: new Headers({ cookie: a.cookie }),
         body: {
@@ -574,6 +798,8 @@ test("marketplace authorization, persistence and races", async (t) => {
         deleted,
     );
     assert.equal((await snapshot()).placements.length, 0);
+    // Deleting the store a stall shows also ends the claim on that stall.
+    assert.deepEqual((await snapshot()).stalls, []);
     assert.ok(BigInt((await snapshot()).revision) > BigInt(after.revision));
     assert.equal(
         (await pool.query('SELECT id FROM item WHERE "storeId"=$1', [store]))
@@ -583,49 +809,29 @@ test("marketplace authorization, persistence and races", async (t) => {
     assert.equal((await aDb.wishlistItem.findMany()).length, 0);
     await create(); // Deleting a store frees a slot.
     await t.test(
-        "world lock serializes overlapping placements from different owners",
+        "world lock serializes overlapping placements in a stall",
         async () => {
             const aliceStore = await db.store.findFirstOrThrow({
                 where: { ownerId: a.id },
             });
-            const bobImage = await db.imageAsset.create({
-                data: {
-                    id: randomUUID(),
-                    ownerId: b.id,
-                    storageKey: randomUUID(),
-                    mediaType: "image/webp",
-                    width: 16,
-                    height: 16,
-                    size: 100,
-                },
-            });
-            const owned = [
-                { account: a, storeId: aliceStore.id, imageId: image },
-                { account: b, storeId: duplicated[0].id, imageId: bobImage.id },
-            ];
-            const items = await Promise.all(
-                owned.map(async (entry) => {
-                    const result = await clientOperation(
-                        request(entry.account.cookie),
-                        "item",
-                        {
-                            storeId: entry.storeId,
-                            name: "Overlap test",
-                            details: "A concurrent placement",
-                            externalUrl: "https://example.com/item",
-                            imageAssetId: entry.imageId,
-                            requestId: randomUUID(),
-                        },
-                    );
-                    return result as { id: string };
-                }),
-            );
+            await claim(a, "stall-1", aliceStore.id);
+            const items = (await Promise.all(
+                ["First", "Second"].map((name) =>
+                    clientOperation(request(a.cookie), "item", {
+                        storeId: aliceStore.id,
+                        name,
+                        details: "A concurrent placement",
+                        externalUrl: "https://example.com/item",
+                        imageAssetId: image,
+                        requestId: randomUUID(),
+                    }),
+                ),
+            )) as { id: string }[];
             const results = await Promise.allSettled(
-                owned.map((entry, i) =>
+                items.map((entry) =>
                     serverOperation(serverRequest(), "place", {
                         ...p,
-                        sessionId: entry.account.sessionId,
-                        itemId: items[i].id,
+                        itemId: entry.id,
                         requestId: randomUUID(),
                     }),
                 ),
@@ -636,17 +842,868 @@ test("marketplace authorization, persistence and races", async (t) => {
             );
             const failure = results.find((r) => r.status === "rejected");
             assert.equal(failure?.reason.code, "OCCUPIED");
-            for (const [i, entry] of owned.entries())
-                await clientOperation(
-                    request(entry.account.cookie, "DELETE"),
+            for (const entry of items)
+                await clientOperation(request(a.cookie, "DELETE"), "item", {
+                    id: entry.id,
+                    storeId: aliceStore.id,
+                    requestId: randomUUID(),
+                });
+            assert.equal((await release(a)).stallId, "stall-1");
+        },
+    );
+    await t.test(
+        "deleting an item waits for a stall being given up instead of deadlocking",
+        async () => {
+            const aliceStore = await db.store.findFirstOrThrow({
+                where: { ownerId: a.id },
+            });
+            const item = (await clientOperation(request(a.cookie), "item", {
+                storeId: aliceStore.id,
+                name: "Deleted while the stall closes",
+                details: "Lock order",
+                externalUrl: "https://example.com/item",
+                imageAssetId: image,
+                requestId: randomUUID(),
+            })) as { id: string };
+            // Stands in for releaseStall: it holds the world, then saves the
+            // stall's layout, which needs the item row.
+            const releasing = await pool.connect();
+            try {
+                await releasing.query("BEGIN");
+                await releasing.query(
+                    "SELECT id FROM world_revision WHERE id=$1 FOR UPDATE",
+                    [WORLD_ID],
+                );
+                const pid = (await releasing.query("SELECT pg_backend_pid()"))
+                    .rows[0].pg_backend_pid;
+                const deleting = clientOperation(
+                    request(a.cookie, "DELETE"),
                     "item",
                     {
-                        id: items[i].id,
-                        storeId: entry.storeId,
+                        id: item.id,
+                        storeId: aliceStore.id,
                         requestId: randomUUID(),
                     },
                 );
-            await db.imageAsset.delete({ where: { id: bobImage.id } });
+                deleting.catch(() => undefined);
+                // Wait until the delete is queued behind the world lock.
+                for (let i = 0; ; i++) {
+                    const waiting = await pool.query(
+                        `SELECT 1 FROM pg_stat_activity
+                         WHERE $1 = ANY(pg_blocking_pids(pid))`,
+                        [pid],
+                    );
+                    if (waiting.rowCount) break;
+                    assert.ok(i < 200, "The delete never waited for the world");
+                    await new Promise((r) => setTimeout(r, 25));
+                }
+                await releasing.query(
+                    `INSERT INTO stall_layout_item("itemId","storeId",surface,x,y,z,yaw)
+                     VALUES($1,$2,'wall-back',0,0,0.06,0)`,
+                    [item.id, aliceStore.id],
+                );
+                await releasing.query("COMMIT");
+                assert.deepEqual(await deleting, { id: item.id });
+            } finally {
+                await releasing.query("ROLLBACK").catch(() => undefined);
+                releasing.release();
+            }
+            assert.equal(
+                await db.item.findUnique({ where: { id: item.id } }),
+                null,
+            );
+            assert.equal(
+                await db.stallLayoutItem.count({ where: { itemId: item.id } }),
+                0,
+            );
+        },
+    );
+    await t.test(
+        "a stall has one holder, a player has one stall, and only its store fits",
+        async () => {
+            const [aliceStore, otherStore] = await db.store.findMany({
+                where: { ownerId: a.id },
+                orderBy: { createdAt: "asc" },
+            });
+            const bobStore = duplicated[0].id;
+            const revision = async () => BigInt((await snapshot()).revision);
+            const code = (expected: string) => (e: unknown) =>
+                (e as { code: string }).code === expected;
+            for (const stall of ["stall-0", "stall-11", "stall-1x", "lobby"])
+                await rejects(() => claim(a, stall, aliceStore.id), 422);
+            // A stall can only show a store the player owns.
+            await rejects(() => claim(b, "stall-3", aliceStore.id), 404);
+            await rejects(
+                () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: "missing-session",
+                        stallId: "stall-3",
+                        storeId: bobStore,
+                        requestId: randomUUID(),
+                    }),
+                401,
+            );
+            assert.deepEqual((await snapshot()).stalls, []);
+
+            // Two players race for one stall: exactly one gets it.
+            const before = await revision();
+            const race = await Promise.allSettled([
+                claim(a, "stall-3", aliceStore.id),
+                claim(b, "stall-3", bobStore),
+            ]);
+            assert.equal(
+                race.filter((r) => r.status === "fulfilled").length,
+                1,
+            );
+            const lost = race.find((r) => r.status === "rejected");
+            assert.equal(lost?.reason.status, 409);
+            assert.equal(lost?.reason.code, "STALL_TAKEN");
+            assert.ok((await revision()) > before);
+            const [winner, loser] =
+                race[0].status === "fulfilled" ? [a, b] : [b, a];
+            const winnerStore = winner === a ? aliceStore.id : bobStore;
+            const loserStore = winner === a ? bobStore : aliceStore.id;
+
+            // One player races for several stalls: they end up with one.
+            const greedy = await Promise.allSettled(
+                ["stall-4", "stall-5", "stall-6", "stall-7"].map((stall) =>
+                    claim(loser, stall, loserStore),
+                ),
+            );
+            assert.equal(
+                greedy.filter((r) => r.status === "fulfilled").length,
+                1,
+            );
+            for (const result of greedy)
+                if (result.status === "rejected")
+                    assert.equal(result.reason.code, "ALREADY_CLAIMED");
+            assert.equal(await db.stallClaim.count(), 2);
+            await assert.rejects(
+                () => claim(winner, "stall-8", winnerStore),
+                code("ALREADY_CLAIMED"),
+            );
+            // Asking again for the stall you hold is not an error...
+            assert.deepEqual(await claim(winner, "stall-3", winnerStore), {
+                stallId: "stall-3",
+                storeId: winnerStore,
+                storeName: (
+                    await db.store.findUniqueOrThrow({
+                        where: { id: winnerStore },
+                    })
+                ).name,
+                restored: 0,
+            });
+            // ...and one request ID always gets the same answer.
+            assert.match((await release(loser)).stallId ?? "", /^stall-[4-7]$/);
+            const key = randomUUID();
+            const repeated = await Promise.all(
+                Array.from({ length: 4 }, () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: loser.sessionId,
+                        stallId: "stall-4",
+                        storeId: loserStore,
+                        requestId: key,
+                    }),
+                ),
+            );
+            // (Compared by value: a replayed answer comes back from a JSON
+            // column, which does not keep the order of its keys.)
+            for (const answer of repeated)
+                assert.deepEqual(answer, repeated[0]);
+
+            // The game server sees who holds each stall; players only see
+            // which one is theirs.
+            const server = await snapshot();
+            assert.deepEqual(
+                server.stalls.map((s) => [s.stallId, s.userId, s.storeId]),
+                [
+                    ["stall-3", winner.id, winnerStore],
+                    ["stall-4", loser.id, loserStore],
+                ],
+            );
+            const seen = (await clientOperation(
+                request(winner.cookie, "GET"),
+                "world",
+                {},
+            )) as { stalls: Record<string, unknown>[] };
+            assert.deepEqual(seen.stalls, [
+                {
+                    stallId: "stall-3",
+                    storeName: server.stalls[0].storeName,
+                    mine: true,
+                    storeId: winnerStore,
+                },
+                {
+                    stallId: "stall-4",
+                    storeName: server.stalls[1].storeName,
+                    mine: false,
+                    storeId: null,
+                },
+            ]);
+
+            // Only the holder can fill a stall, and only from the store it shows.
+            await release(a);
+            await claim(a, "stall-9", aliceStore.id);
+            const make = async (storeId: string, name: string) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    storeId,
+                    name,
+                    details: "Stall rules",
+                    externalUrl: "https://example.com/item",
+                    imageAssetId: image,
+                    requestId: randomUUID(),
+                })) as { id: string };
+            const shown = await make(aliceStore.id, "From the stall's store");
+            const other = await make(otherStore.id, "From another store");
+            const place = (itemId: string, surfaceId: string) =>
+                serverOperation(serverRequest(), "place", {
+                    ...p,
+                    itemId,
+                    surfaceId,
+                    requestId: randomUUID(),
+                });
+            const bobStall = (await snapshot()).stalls.find(
+                (s) => s.userId === b.id,
+            )?.stallId;
+            assert.ok(bobStall);
+            await assert.rejects(
+                () => place(shown.id, `${bobStall}-wall-back`),
+                code("NOT_YOUR_STALL"),
+            );
+            await assert.rejects(
+                () => place(shown.id, "stall-10-wall-left"),
+                code("NOT_YOUR_STALL"),
+            );
+            await assert.rejects(
+                () => place(other.id, "stall-9-wall-back"),
+                code("WRONG_STORE"),
+            );
+            await rejects(() => place(shown.id, "stall-12-wall-back"), 422);
+            await place(shown.id, "stall-9-wall-right");
+            assert.deepEqual(stallSurfaces("stall-9").sort(), [
+                "stall-9-table-back",
+                "stall-9-table-left",
+                "stall-9-table-right",
+                "stall-9-wall-back",
+                "stall-9-wall-left",
+                "stall-9-wall-right",
+            ]);
+
+            // Giving the stall up returns its items to the inventory and
+            // frees it for someone else.
+            const filled = await snapshot();
+            assert.equal(filled.placements.length, 1);
+            assert.deepEqual(await release(a), { stallId: "stall-9" });
+            const emptied = await snapshot();
+            assert.equal(emptied.placements.length, 0);
+            assert.ok(BigInt(emptied.revision) > BigInt(filled.revision));
+            assert.deepEqual(await release(a), { stallId: null });
+            assert.ok(await db.item.findUnique({ where: { id: shown.id } }));
+            await rejects(() => place(shown.id, "stall-9-wall-right"), 403);
+
+            // The game server releases the stall of a player who has left.
+            // (Claiming again put the item back where it was: see the layout
+            // test below.)
+            assert.equal(
+                (await claim(a, "stall-9", aliceStore.id)).restored,
+                1,
+            );
+            await assert.rejects(
+                () => place(shown.id, "stall-9-wall-right"),
+                code("ALREADY_PLACED"),
+            );
+            await rejects(
+                () => serverOperation(request(a.cookie), "release-absent", {}),
+                403,
+            );
+            assert.deepEqual(
+                await serverOperation(serverRequest(), "release-absent", {
+                    playerId: a.id,
+                }),
+                { stallId: "stall-9" },
+            );
+            assert.deepEqual(
+                await serverOperation(serverRequest(), "release-absent", {
+                    playerId: a.id,
+                }),
+                { stallId: null },
+            );
+            assert.equal((await snapshot()).placements.length, 0);
+            assert.deepEqual(
+                (await snapshot()).stalls.map((s) => s.userId),
+                [b.id],
+            );
+
+            // The database itself refuses a second holder or a second stall.
+            await claim(a, "stall-9", aliceStore.id);
+            await assert.rejects(() =>
+                pool.query(
+                    'INSERT INTO stall_claim("stallId","userId","storeId") VALUES($1,$2,$3)',
+                    ["stall-9", b.id, bobStore],
+                ),
+            );
+            await assert.rejects(() =>
+                pool.query(
+                    'INSERT INTO stall_claim("stallId","userId","storeId") VALUES($1,$2,$3)',
+                    ["stall-10", a.id, aliceStore.id],
+                ),
+            );
+            for (const entry of [shown, other])
+                await db.item.delete({ where: { id: entry.id } });
+            await release(a);
+            await release(b);
+            assert.equal(await db.stallClaim.count(), 0);
+        },
+    );
+    await t.test(
+        "each store's stall layout is saved and put back",
+        async () => {
+            const [aliceStore, otherStore] = await db.store.findMany({
+                where: { ownerId: a.id },
+                orderBy: { createdAt: "asc" },
+            });
+            const scan = await db.scanJob.create({
+                data: {
+                    name: "Layout model",
+                    status: "Completed",
+                    glbPath: "layout/model.glb",
+                    imagePaths: [],
+                    ownerId: a.id,
+                },
+            });
+            const details = {
+                details: "Stall layout",
+                externalUrl: "https://example.com/item",
+            };
+            const make = async (storeId: string, name: string, model = false) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    ...details,
+                    storeId,
+                    name,
+                    ...(model
+                        ? { scanJobId: scan.id }
+                        : { imageAssetId: image }),
+                    requestId: randomUUID(),
+                })) as { id: string };
+            type Spot = {
+                surface: string;
+                x: number;
+                y: number;
+                z: number;
+                yaw: number;
+            };
+            const place = (stall: string, itemId: string, spot: Spot) =>
+                serverOperation(serverRequest(), "place", {
+                    ...p,
+                    ...spot,
+                    surface: undefined,
+                    surfaceId: `${stall}-${spot.surface}`,
+                    itemId,
+                    requestId: randomUUID(),
+                });
+            const shown = async () =>
+                (await snapshot()).placements
+                    .map((f) => [f.itemId, f.surfaceId, f.x, f.y, f.z, f.yaw])
+                    .sort();
+            const left = await make(aliceStore.id, "Left picture");
+            const back = await make(aliceStore.id, "Back picture");
+            const model = await make(aliceStore.id, "Table model", true);
+            const spots = new Map<string, Spot>([
+                [
+                    left.id,
+                    { surface: "wall-left", x: 1, y: 0.3, z: 0.06, yaw: 0 },
+                ],
+                [
+                    back.id,
+                    { surface: "wall-back", x: -1.2, y: -0.3, z: 0.06, yaw: 0 },
+                ],
+                [
+                    model.id,
+                    {
+                        surface: "table-right",
+                        x: 0.5,
+                        y: 0.9,
+                        z: 0.2,
+                        yaw: Math.PI / 2,
+                    },
+                ],
+            ]);
+            const arranged = (stall: string, ids = [...spots.keys()]) =>
+                ids
+                    .map((id) => {
+                        const spot = spots.get(id) as Spot;
+                        return [
+                            id,
+                            `${stall}-${spot.surface}`,
+                            spot.x,
+                            spot.y,
+                            spot.z,
+                            spot.yaw,
+                        ];
+                    })
+                    .sort();
+            const saved = (storeId: string) =>
+                db.stallLayoutItem.count({ where: { storeId } });
+
+            // A store that has never been open has nothing to put back.
+            assert.equal(
+                (await claim(a, "stall-2", aliceStore.id)).restored,
+                0,
+            );
+            for (const [id, spot] of spots) await place("stall-2", id, spot);
+            assert.deepEqual(await shown(), arranged("stall-2"));
+            assert.equal(await saved(aliceStore.id), 0);
+
+            // Giving the stall up empties it and remembers the arrangement...
+            await release(a);
+            assert.deepEqual(await shown(), []);
+            assert.equal(await saved(aliceStore.id), 3);
+
+            // ...which comes back in whichever stall the store opens in next.
+            // Repeating the request does not put anything back twice.
+            const key = randomUUID();
+            const answers = await Promise.all(
+                Array.from({ length: 3 }, () =>
+                    serverOperation(serverRequest(), "claim", {
+                        sessionId: a.sessionId,
+                        stallId: "stall-7",
+                        storeId: aliceStore.id,
+                        requestId: key,
+                    }),
+                ),
+            );
+            for (const answer of answers)
+                assert.deepEqual(answer, {
+                    stallId: "stall-7",
+                    storeId: aliceStore.id,
+                    storeName: aliceStore.name,
+                    restored: 3,
+                });
+            assert.deepEqual(await shown(), arranged("stall-7"));
+            const inventory = (await clientOperation(
+                request(a.cookie, "GET"),
+                "inventory",
+                { storeId: aliceStore.id },
+            )) as { items: { id: string; placementId: string | null }[] };
+            for (const id of spots.keys())
+                assert.ok(
+                    inventory.items.find((entry) => entry.id === id)
+                        ?.placementId,
+                );
+
+            // Each store keeps its own layout.
+            await release(a);
+            assert.equal(
+                (await claim(a, "stall-7", otherStore.id)).restored,
+                0,
+            );
+            assert.deepEqual(await shown(), []);
+            const extra = await make(otherStore.id, "Other store's picture");
+            const extraSpot = {
+                surface: "wall-right",
+                x: 0,
+                y: 0,
+                z: 0.06,
+                yaw: 0,
+            };
+            await place("stall-7", extra.id, extraSpot);
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 3);
+            assert.equal(await saved(otherStore.id), 1);
+            assert.equal(
+                (await claim(a, "stall-5", aliceStore.id)).restored,
+                3,
+            );
+            assert.deepEqual(await shown(), arranged("stall-5"));
+
+            // Taking an item down by hand takes it out of the layout saved next.
+            const frame = (await snapshot()).placements.find(
+                (f) => f.itemId === back.id,
+            );
+            assert.ok(frame);
+            await serverOperation(serverRequest(), "remove", {
+                sessionId: a.sessionId,
+                itemId: back.id,
+                placementId: frame.id,
+                revision: frame.revision,
+                requestId: randomUUID(),
+            });
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 2);
+            assert.equal(
+                (await claim(a, "stall-5", otherStore.id)).restored,
+                1,
+            );
+            assert.deepEqual(await shown(), [
+                [extra.id, "stall-5-wall-right", 0, 0, 0.06, 0],
+            ]);
+            await release(a);
+
+            // An item that can no longer stand where it was stays in the
+            // inventory: one was deleted, the other was saved on a wall and
+            // has since become a model.
+            await clientOperation(request(a.cookie, "DELETE"), "item", {
+                id: model.id,
+                storeId: aliceStore.id,
+                requestId: randomUUID(),
+            });
+            await clientOperation(request(a.cookie), "item", {
+                ...details,
+                id: left.id,
+                storeId: aliceStore.id,
+                name: "Left picture",
+                scanJobId: scan.id,
+                requestId: randomUUID(),
+            });
+            assert.equal(
+                (await claim(a, "stall-1", aliceStore.id)).restored,
+                0,
+            );
+            assert.deepEqual(await shown(), []);
+            await release(a);
+            assert.equal(await saved(aliceStore.id), 0);
+
+            // Saved rows are checked again when they are put back. Of two
+            // pictures saved on top of each other only one returns; a spot off
+            // the wall and another store's item are left out.
+            const near = await make(aliceStore.id, "Overlapping picture");
+            const far = await make(aliceStore.id, "Picture off the wall");
+            const row = (itemId: string, x: number) =>
+                pool.query(
+                    'INSERT INTO stall_layout_item("itemId","storeId",surface,x,y,z,yaw) VALUES($1,$2,$3,$4,0,0.06,0) ON CONFLICT ("itemId") DO UPDATE SET "storeId"=EXCLUDED."storeId", surface=EXCLUDED.surface, x=EXCLUDED.x',
+                    [itemId, aliceStore.id, "wall-back", x],
+                );
+            await row(back.id, 0);
+            await row(near.id, 0.3);
+            await row(far.id, 9);
+            await row(extra.id, -2);
+            assert.equal(
+                (await claim(a, "stall-1", aliceStore.id)).restored,
+                1,
+            );
+            const kept = await shown();
+            assert.equal(kept.length, 1);
+            assert.ok([back.id, near.id].includes(kept[0][0] as string));
+            assert.equal(kept[0][1], "stall-1-wall-back");
+
+            for (const entry of [left, back, near, far, extra])
+                await db.item.delete({ where: { id: entry.id } });
+            await db.scanJob.delete({ where: { id: scan.id } });
+            await release(a);
+            assert.equal(await db.stallLayoutItem.count(), 0);
+            assert.equal(await db.stallClaim.count(), 0);
+        },
+    );
+    await t.test(
+        "a world the caller already has is answered with its revision alone",
+        async () => {
+            type World = {
+                revision: string;
+                accountId?: string;
+                stalls?: { stallId: string; mine?: boolean }[];
+            };
+            const serverWorld = (body: Record<string, unknown>) =>
+                serverOperation(
+                    serverRequest(),
+                    "world",
+                    body,
+                ) as Promise<World>;
+            const view = (who: typeof a, body: Record<string, unknown>) =>
+                clientOperation(
+                    request(who.cookie, "GET"),
+                    "world",
+                    body,
+                ) as Promise<World>;
+            // The SQL run by `fn`, on any connection.
+            const queries = async (fn: () => Promise<unknown>) => {
+                const seen: string[] = [];
+                const original = Client.prototype.query;
+                Client.prototype.query = function (
+                    this: Client,
+                    ...args: unknown[]
+                ) {
+                    const [first] = args as [string | { text: string }];
+                    seen.push(typeof first === "string" ? first : first.text);
+                    return Reflect.apply(original, this, args);
+                } as typeof original;
+                try {
+                    await fn();
+                } finally {
+                    Client.prototype.query = original;
+                }
+                return seen;
+            };
+            const store = await db.store.create({
+                data: { ownerId: a.id, name: "Unchanged" },
+            });
+            // The tests before this one used up Alice's claims for the minute.
+            await db.marketRate.deleteMany({ where: { key: `${a.id}:stall` } });
+            const make = async (name: string) =>
+                (await clientOperation(request(a.cookie), "item", {
+                    storeId: store.id,
+                    name,
+                    details: "World revision",
+                    externalUrl: "https://example.com/item",
+                    imageAssetId: image,
+                    requestId: randomUUID(),
+                })) as { id: string };
+            const item = await make("Shown");
+            await claim(a, "stall-1", store.id);
+            await serverOperation(serverRequest(), "place", {
+                ...p,
+                itemId: item.id,
+                surfaceId: "stall-1-wall-back",
+                sessionId: a.sessionId,
+                requestId: randomUUID(),
+            });
+
+            // The game server.
+            const { revision } = await serverWorld({});
+            assert.deepEqual(await serverWorld({ revision }), { revision });
+            const asked = await queries(() => serverWorld({ revision }));
+            assert.equal(asked.length, 1, asked.join("\n"));
+            for (const old of [
+                String(BigInt(revision) - BigInt(1)),
+                String(BigInt(revision) + BigInt(1)),
+                "",
+                "-1",
+                {},
+                [revision, revision],
+            ])
+                assert.equal(
+                    (await serverWorld({ revision: old })).stalls?.length,
+                    1,
+                    JSON.stringify(old),
+                );
+
+            // A player: only for the view made for their own account.
+            const mine = { revision, viewer: a.id };
+            assert.deepEqual(await view(a, mine), {
+                revision,
+                accountId: a.id,
+            });
+            const read = await queries(() => view(a, mine));
+            assert.ok(
+                read.every((sql) => !/item_placement|stall_claim/.test(sql)),
+            );
+            const others = await view(b, mine);
+            assert.equal(others.accountId, b.id);
+            assert.equal(others.stalls?.[0].mine, false);
+            assert.equal((await view(a, { revision })).stalls?.[0].mine, true);
+            await rejects(
+                () => clientOperation(request("", "GET"), "world", mine),
+                401,
+            );
+            await db.user.update({
+                where: { id: a.id },
+                data: { approved: false },
+            });
+            await rejects(() => view(a, mine), 403);
+            await db.user.update({
+                where: { id: a.id },
+                data: { approved: true },
+            });
+
+            // Everything that changes a snapshot raises the revision, so the
+            // copy from before it is never called current.
+            let before = await view(a, {});
+            const changes = async (
+                what: string,
+                fn: () => Promise<unknown>,
+            ) => {
+                await fn();
+                const after = await view(a, {
+                    revision: before.revision,
+                    viewer: a.id,
+                });
+                assert.ok(after.stalls, what);
+                assert.notEqual(after.revision, before.revision, what);
+                before = after;
+            };
+            await changes("editing an item", () =>
+                db.item.update({
+                    where: { id: item.id },
+                    data: { name: "Renamed" },
+                }),
+            );
+            await changes("renaming a store", () =>
+                db.store.update({
+                    where: { id: store.id },
+                    data: { name: "Renamed" },
+                }),
+            );
+            await changes("deleting an item", () =>
+                db.item.delete({ where: { id: item.id } }),
+            );
+            await changes("giving up a stall", () => release(a));
+            assert.deepEqual(before.stalls, []);
+            await changes("claiming one", () => claim(a, "stall-1", store.id));
+            await changes("deleting its store", () =>
+                db.store.delete({ where: { id: store.id } }),
+            );
+            assert.deepEqual(before.stalls, []);
+            // The holder's account goes, and the claim with it.
+            const leaver = await db.user.create({
+                data: {
+                    id: randomUUID(),
+                    name: "Leaver",
+                    email: "leaver@example.test",
+                },
+            });
+            const theirs = await db.store.create({
+                data: { ownerId: leaver.id, name: "Closing" },
+            });
+            await changes("another player's claim", () =>
+                db.stallClaim.create({
+                    data: {
+                        stallId: "stall-2",
+                        userId: leaver.id,
+                        storeId: theirs.id,
+                    },
+                }),
+            );
+            await changes("deleting an account", () =>
+                db.user.delete({ where: { id: leaver.id } }),
+            );
+            assert.deepEqual(before.stalls, []);
+        },
+    );
+    await t.test(
+        "pictures come at the game's size and are kept until they change",
+        async () => {
+            const { cleanupMedia, upload } = await import("@/lib/market/media");
+            const images = await import("@/app/api/media/[id]/route");
+            const previousRoot = process.env.MEDIA_ROOT;
+            const mediaRoot = await mkdtemp(join(tmpdir(), "thrift-copies-"));
+            process.env.MEDIA_ROOT = mediaRoot;
+            const send = async (
+                width: number,
+                height: number,
+                owner = b.id,
+            ) => {
+                const form = new FormData();
+                const picture = await sharp({
+                    create: { width, height, channels: 3, background: "teal" },
+                })
+                    .png()
+                    .toBuffer();
+                form.set("image", new File([new Uint8Array(picture)], "p.png"));
+                return (
+                    await upload(
+                        new Request(`${origin}/api/market/upload`, {
+                            method: "POST",
+                            body: form,
+                        }),
+                        owner,
+                    )
+                ).id;
+            };
+            const attach = (imageAssetId: string) =>
+                db.item.create({
+                    data: { name: "Picture", details: "Copies", imageAssetId },
+                });
+            const get = (id: string, query = "", known?: string) =>
+                images.GET(
+                    new Request(`${origin}/api/media/${id}${query}`, {
+                        headers: known ? { "if-none-match": known } : {},
+                    }),
+                    { params: Promise.resolve({ id }) },
+                );
+            const size = async (response: Response) => {
+                assert.equal(response.status, 200);
+                const { width, height } = await sharp(
+                    Buffer.from(await response.arrayBuffer()),
+                ).metadata();
+                return [width, height];
+            };
+            const made: string[] = [];
+            try {
+                const big = await send(2000, 1500);
+                const small = await send(1024, 300);
+                made.push(big, small);
+                assert.deepEqual(
+                    (await readdir(mediaRoot)).sort(),
+                    [
+                        `${big}.webp`,
+                        `${big}.frame.webp`,
+                        `${big}.thumb.webp`,
+                        `${small}.webp`,
+                        `${small}.thumb.webp`,
+                    ].sort(),
+                );
+                // Not on an item yet, so not for anyone to see.
+                for (const query of ["", "?frame=1", "?thumb=1"])
+                    assert.equal((await get(big, query)).status, 404);
+                await attach(big);
+                await attach(small);
+                assert.deepEqual(await size(await get(big)), [2000, 1500]);
+                assert.deepEqual(
+                    await size(await get(big, "?frame=1")),
+                    [1024, 768],
+                );
+                assert.deepEqual(
+                    await size(await get(big, "?thumb=1")),
+                    [256, 192],
+                );
+                assert.deepEqual(
+                    await size(await get(small, "?frame=1")),
+                    [1024, 300],
+                );
+
+                // The browser keeps a picture, but asks before each use.
+                const first = await get(big, "?frame=1");
+                const tag = first.headers.get("etag") ?? "";
+                assert.match(tag, /^"[^"]+"$/);
+                assert.equal(
+                    first.headers.get("cache-control"),
+                    "private, no-cache",
+                );
+                for (const known of [tag, `W/${tag}`, `"other", ${tag}`]) {
+                    const again = await get(big, "?frame=1", known);
+                    assert.equal(again.status, 304, known);
+                    assert.equal(again.headers.get("etag"), tag);
+                    assert.equal((await again.arrayBuffer()).byteLength, 0);
+                }
+                assert.equal((await get(big, "?frame=1", '"x"')).status, 200);
+                assert.equal((await get(big, "", tag)).status, 200);
+                // Taken off its item, it is refused whatever the browser has.
+                await db.item.deleteMany({ where: { imageAssetId: big } });
+                assert.equal((await get(big, "?frame=1", tag)).status, 404);
+                await attach(big);
+
+                // An upload from before there were copies for the game.
+                await rm(join(mediaRoot, `${big}.frame.webp`));
+                assert.deepEqual(
+                    await size(await get(big, "?frame=1")),
+                    [2000, 1500],
+                );
+
+                // An upload that cannot be recorded leaves no files behind,
+                // and the cleanup job takes every copy of an old one.
+                const files = await readdir(mediaRoot);
+                await assert.rejects(() => send(2000, 1500, "nobody"));
+                assert.deepEqual(await readdir(mediaRoot), files);
+                const orphan = randomUUID();
+                const old = new Date(Date.now() - 25 * 3600000);
+                for (const copy of ["", ".frame", ".thumb", ".other"]) {
+                    const file = join(mediaRoot, `${orphan}${copy}.webp`);
+                    await writeFile(file, "old");
+                    await utimes(file, old, old);
+                }
+                await cleanupMedia();
+                assert.deepEqual(
+                    (await readdir(mediaRoot)).sort(),
+                    [...files, `${orphan}.other.webp`].sort(),
+                );
+            } finally {
+                await db.item.deleteMany({
+                    where: { imageAssetId: { in: made } },
+                });
+                await db.imageAsset.deleteMany({ where: { id: { in: made } } });
+                if (previousRoot === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = previousRoot;
+                await rm(mediaRoot, { recursive: true, force: true });
+            }
         },
     );
     await t.test(
@@ -701,6 +1758,15 @@ test("marketplace authorization, persistence and races", async (t) => {
                     401,
                 );
                 assert.equal((await call("server/world", {})).status, 403);
+                // Names every object inherits are not operations.
+                for (const op of ["constructor", "toString", "__proto__"]) {
+                    const unknown = await call(op, {});
+                    assert.equal(unknown.status, 405, op);
+                    assert.equal(
+                        (await unknown.json()).code,
+                        "METHOD_NOT_ALLOWED",
+                    );
+                }
                 const invalid = await call("item", {
                     storeId: duplicated[0].id,
                     requestId: randomUUID(),
@@ -739,6 +1805,51 @@ test("marketplace authorization, persistence and races", async (t) => {
                 );
                 assert.equal(upload.status, 200);
                 imageId = (await upload.json()).id as string;
+                // An account that has uploaded a day's worth is refused
+                // before its upload is read; older uploads do not count.
+                const { DAILY_UPLOAD_LIMIT } = await import(
+                    "@/lib/market/media"
+                );
+                const recent = Number(
+                    (
+                        await pool.query(
+                            `SELECT count(*) FROM image_asset WHERE "ownerId"=$1
+                             AND "createdAt" > timezone('utc', now()) - interval '24 hours'`,
+                            [b.id],
+                        )
+                    ).rows[0].count,
+                );
+                const filler = `limit-${randomUUID()}`;
+                const fill = (count: number, age: string) =>
+                    pool.query(
+                        `INSERT INTO image_asset
+                         SELECT $1 || n, $2, $1 || n, 'image/webp', 1, 1, 1,
+                                timezone('utc', now()) - $4::interval
+                         FROM generate_series(1, $3) AS n`,
+                        [`${filler}-${age}-`, b.id, count, age],
+                    );
+                await fill(5, "25 hours");
+                await fill(DAILY_UPLOAD_LIMIT - recent - 1, "1 hour");
+                const another = () =>
+                    market.POST(
+                        new Request(`${origin}/api/market/upload`, {
+                            method: "POST",
+                            headers: { cookie: b.cookie, origin },
+                            body: form,
+                        }),
+                        { params: Promise.resolve({ path: ["upload"] }) },
+                    );
+                const last = await another();
+                assert.equal(last.status, 200);
+                const lastId = (await last.json()).id as string;
+                const refused = await another();
+                assert.equal(refused.status, 429);
+                assert.equal((await refused.json()).code, "UPLOAD_LIMIT");
+                await db.imageAsset.deleteMany({
+                    where: {
+                        OR: [{ id: lastId }, { id: { startsWith: filler } }],
+                    },
+                });
                 const body = {
                     storeId: duplicated[0].id,
                     name: "HTTP item",
@@ -751,6 +1862,84 @@ test("marketplace authorization, persistence and races", async (t) => {
                 assert.equal(saved.status, 200);
                 const item = await saved.json();
                 assert.deepEqual(await (await call("item", body)).json(), item);
+                // An item at every field's limit, in characters that take
+                // three bytes in UTF-8, fits, even with every character sent
+                // as a \u escape. Other requests stay small.
+                const raw = (op: string, text: string) =>
+                    market.POST(
+                        new Request(`${origin}/api/market/${op}`, {
+                            method: "POST",
+                            headers: {
+                                cookie: b.cookie,
+                                origin,
+                                "content-type": "application/json",
+                            },
+                            body: text,
+                        }),
+                        { params: Promise.resolve({ path: [op] }) },
+                    );
+                // The reported case: Chinese text at every limit, sent as
+                // plain UTF-8, is over 16 KiB.
+                const longest = {
+                    storeId: duplicated[0].id,
+                    name: "店".repeat(120),
+                    details: "品".repeat(5000),
+                    externalUrl: `https://example.com/${"a".repeat(2028)}`,
+                    imageAssetId: imageId,
+                    requestId: randomUUID(),
+                };
+                const plainText = JSON.stringify(longest);
+                assert.ok(Buffer.byteLength(plainText) > 16384);
+                const plain = await raw("item", plainText);
+                assert.equal(plain.status, 200, await plain.clone().text());
+                assert.equal(
+                    (
+                        await pool.query(
+                            "SELECT details FROM item WHERE id=$1",
+                            [(await plain.json()).id],
+                        )
+                    ).rows[0].details,
+                    longest.details,
+                );
+                // The worst case: emoji (one character each, two UTF-16
+                // units), every one sent as \u escapes.
+                const emoji = {
+                    ...longest,
+                    name: "🛍".repeat(120),
+                    details: "🧸".repeat(5000),
+                    requestId: randomUUID(),
+                };
+                const escaped = JSON.stringify(emoji).replace(
+                    /[^ -~]/g,
+                    (c) =>
+                        `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+                );
+                assert.ok(escaped.length > 60000);
+                const fits = await raw("item", escaped);
+                assert.equal(fits.status, 200, await fits.clone().text());
+                assert.equal(
+                    (
+                        await pool.query(
+                            "SELECT details FROM item WHERE id=$1",
+                            [(await fits.json()).id],
+                        )
+                    ).rows[0].details,
+                    emoji.details,
+                );
+                const huge = await raw(
+                    "item",
+                    JSON.stringify({ ...longest, pad: "x".repeat(140000) }),
+                );
+                assert.equal((await huge.json()).code, "REQUEST_TOO_LARGE");
+                const bigStore = await raw(
+                    "stores",
+                    JSON.stringify({
+                        name: "Big",
+                        pad: "x".repeat(20000),
+                        requestId: randomUUID(),
+                    }),
+                );
+                assert.equal((await bigStore.json()).code, "REQUEST_TOO_LARGE");
                 const inventory = await market.GET(
                     new Request(
                         `${origin}/api/market/inventory?storeId=${duplicated[0].id}`,
@@ -1008,6 +2197,261 @@ test("marketplace authorization, persistence and races", async (t) => {
         },
     );
     await t.test(
+        "waiting scans expire with a stopped worker, not behind a live one",
+        async () => {
+            const { expireScans } = await import("@/lib/scan-lifecycle");
+            const make = (status: "Pending" | "Processing" | "Completed") =>
+                db.scanJob.create({
+                    data: {
+                        name: "Expiry test",
+                        ownerId: b.id,
+                        status,
+                        progress: 1,
+                        imagePaths: ["expiry/0.jpg"],
+                    },
+                });
+            const status = async (id: string) =>
+                (await db.scanJob.findUniqueOrThrow({ where: { id } })).status;
+            // Last touched this long ago, in the UTC the app stores.
+            const touch = (hours: number, ids?: string[]) =>
+                pool.query(
+                    `UPDATE scan_job SET "updatedAt" = timezone('utc', now()) - make_interval(hours => $2)
+                     WHERE $1::text[] IS NULL OR id = ANY($1)`,
+                    [ids ?? null, hours],
+                );
+            // Nothing from the earlier tests may pass for a live worker.
+            await touch(2);
+            const running = await make("Processing");
+            const waiting = await make("Pending");
+            await touch(2, [running.id, waiting.id]);
+            await expireScans(a.id);
+            assert.equal(await status(running.id), "Failed");
+            assert.equal(await status(waiting.id), "Failed");
+            // The ORM leaves updatedAt alone on a bulk update today. Should it
+            // start stamping them, a job failed from the web must still not
+            // pass for the worker's own doing.
+            await touch(0, [running.id]);
+            const later = await make("Pending");
+            await touch(2, [later.id]);
+            await expireScans(a.id);
+            assert.equal(await status(later.id), "Failed");
+            // A worker that finished something recently is alive: keep waiting.
+            await make("Completed");
+            const queued = await make("Pending");
+            await touch(2, [queued.id]);
+            await expireScans(a.id);
+            assert.equal(await status(queued.id), "Pending");
+
+            // An upload whose photos never arrived is removed once it is
+            // older than any upload can take (Node ends a request after 5
+            // minutes), with its folder, whether or not a worker is busy, so
+            // it does not hold the member's scan places for long.
+            const storage = await mkdtemp(join(tmpdir(), "thrift-abandoned-"));
+            const oldStorage = process.env.SCAN_STORAGE_DIR;
+            process.env.SCAN_STORAGE_DIR = storage;
+            try {
+                const empty = () =>
+                    db.scanJob.create({
+                        data: { name: "Expiry test", ownerId: b.id },
+                    });
+                const abandoned = await empty();
+                const uploading = await empty();
+                const created = (minutes: number, ids: string[]) =>
+                    pool.query(
+                        `UPDATE scan_job SET "createdAt" = timezone('utc', now()) - make_interval(mins => $2)
+                         WHERE id = ANY($1)`,
+                        [ids, minutes],
+                    );
+                await created(15, [abandoned.id, queued.id]);
+                await created(4, [uploading.id]);
+                await mkdir(join(storage, abandoned.id));
+                await writeFile(join(storage, abandoned.id, "01.jpg"), "photo");
+                await expireScans(a.id);
+                assert.equal(
+                    await db.scanJob.findUnique({
+                        where: { id: abandoned.id },
+                    }),
+                    null,
+                );
+                await assert.rejects(readdir(join(storage, abandoned.id)));
+                assert.equal(await status(uploading.id), "Pending");
+                assert.equal(await status(queued.id), "Pending");
+            } finally {
+                if (oldStorage === undefined)
+                    delete process.env.SCAN_STORAGE_DIR;
+                else process.env.SCAN_STORAGE_DIR = oldStorage;
+                await rm(storage, { recursive: true, force: true });
+            }
+            await db.scanJob.deleteMany({ where: { name: "Expiry test" } });
+        },
+    );
+    await t.test(
+        "a scan upload needs an approved account and is bounded in size",
+        async () => {
+            const scans = await import("@/app/api/scan/route");
+            const { SCAN_MAX_UPLOAD_BYTES } = await import("@/lib/scan-config");
+            const storage = await mkdtemp(join(tmpdir(), "thrift-upload-"));
+            const saved = {
+                storage: process.env.SCAN_STORAGE_DIR,
+                backend: process.env.SCAN_BACKEND,
+            };
+            process.env.SCAN_STORAGE_DIR = storage;
+            // Rows only: nothing is pushed to a Redis queue.
+            process.env.SCAN_BACKEND = "runpod";
+            const jobs = () => db.scanJob.count({ where: { ownerId: b.id } });
+            const post = (init: RequestInit) =>
+                scans.POST(
+                    new NextRequest(`${origin}/api/scan`, {
+                        method: "POST",
+                        ...init,
+                        headers: { cookie: b.cookie, ...init.headers },
+                    } as ConstructorParameters<typeof NextRequest>[1]),
+                );
+            const photos = (name = "Upload test") => {
+                const form = new FormData();
+                form.set("name", name);
+                for (let i = 0; i < 3; i++)
+                    form.append(
+                        "photos",
+                        new File([new Uint8Array([i])], `${i}.jpg`, {
+                            type: "image/jpeg",
+                        }),
+                    );
+                return form;
+            };
+            try {
+                const before = await jobs();
+                await pool.query(
+                    `UPDATE "user" SET approved = false WHERE id = $1`,
+                    [b.id],
+                );
+                try {
+                    assert.equal((await post({ body: photos() })).status, 403);
+                } finally {
+                    await pool.query(
+                        `UPDATE "user" SET approved = true WHERE id = $1`,
+                        [b.id],
+                    );
+                }
+                // Said to be too big: refused before the body is read.
+                const declared = await post({
+                    body: "x",
+                    headers: {
+                        "content-type": "multipart/form-data; boundary=x",
+                        "content-length": String(SCAN_MAX_UPLOAD_BYTES + 1),
+                    },
+                });
+                assert.equal(declared.status, 413);
+                // Sent without a length and too big: cut off.
+                let sent = 0;
+                const chunk = new Uint8Array(1024 * 1024);
+                const streamed = await post({
+                    body: new ReadableStream<Uint8Array>({
+                        pull(controller) {
+                            if (sent > SCAN_MAX_UPLOAD_BYTES + chunk.length)
+                                controller.close();
+                            else {
+                                sent += chunk.length;
+                                controller.enqueue(chunk);
+                            }
+                        },
+                    }),
+                    duplex: "half",
+                    headers: {
+                        "content-type": "multipart/form-data; boundary=x",
+                    },
+                } as RequestInit);
+                assert.equal(streamed.status, 413);
+                assert.ok(sent <= SCAN_MAX_UPLOAD_BYTES + 2 * chunk.length);
+                assert.equal(await jobs(), before);
+                // An ordinary upload still goes through. Its name is cut to
+                // 80 characters without splitting an emoji.
+                const longName = `${"a".repeat(79)}😀b`;
+                const accepted = await post({ body: photos(longName) });
+                assert.equal(
+                    accepted.status,
+                    201,
+                    await accepted.clone().text(),
+                );
+                const { id } = await accepted.json();
+                const saved = await db.scanJob.findUniqueOrThrow({
+                    where: { id },
+                });
+                assert.equal(saved.imagePaths.length, 3);
+                assert.equal(saved.name, `${"a".repeat(79)}😀`);
+                assert.equal((await readdir(join(storage, id))).length, 3);
+                await db.scanJob.delete({ where: { id } });
+
+                // Many uploads at the same moment: only as many bodies are
+                // read as the member may have scans in progress. The rest are
+                // refused before a byte of theirs is taken in.
+                const { SCAN_MAX_ACTIVE_PER_USER } = await import(
+                    "@/lib/scan-config"
+                );
+                const encoded = new Response(photos());
+                const type = encoded.headers.get("content-type") as string;
+                const bytes = new Uint8Array(await encoded.arrayBuffer());
+                let reading = 0;
+                let release = () => {};
+                const gate = new Promise<void>((resolve) => {
+                    release = resolve;
+                });
+                const slow = () => {
+                    let done = false;
+                    return new ReadableStream<Uint8Array>(
+                        {
+                            async pull(controller) {
+                                if (done) return controller.close();
+                                done = true;
+                                reading++;
+                                await gate;
+                                controller.enqueue(bytes);
+                            },
+                        },
+                        { highWaterMark: 0 },
+                    );
+                };
+                const sending = Array.from({ length: 5 }, () =>
+                    post({
+                        body: slow(),
+                        duplex: "half",
+                        headers: { "content-type": type },
+                    } as RequestInit),
+                );
+                const refusedEarly = await Promise.race([
+                    Promise.all(sending),
+                    new Promise((r) => setTimeout(r, 1500, "waiting")),
+                ]);
+                assert.equal(refusedEarly, "waiting");
+                assert.equal(reading, SCAN_MAX_ACTIVE_PER_USER);
+                release();
+                const answers = (await Promise.all(sending)).map(
+                    (r) => r.status,
+                );
+                assert.deepEqual(
+                    answers.filter((code) => code === 201).length,
+                    SCAN_MAX_ACTIVE_PER_USER,
+                );
+                assert.deepEqual(
+                    answers.filter((code) => code === 429).length,
+                    5 - SCAN_MAX_ACTIVE_PER_USER,
+                );
+                assert.equal(await jobs(), before + SCAN_MAX_ACTIVE_PER_USER);
+                await db.scanJob.deleteMany({
+                    where: { ownerId: b.id, name: "Upload test" },
+                });
+            } finally {
+                for (const [key, value] of [
+                    ["SCAN_STORAGE_DIR", saved.storage],
+                    ["SCAN_BACKEND", saved.backend],
+                ] as const)
+                    if (value === undefined) delete process.env[key];
+                    else process.env[key] = value;
+                await rm(storage, { recursive: true, force: true });
+            }
+        },
+    );
+    await t.test(
         "scan items enforce ownership, survive placement, and protect their models",
         async () => {
             const models = await import("@/app/api/media/models/[id]/route");
@@ -1141,6 +2585,40 @@ test("marketplace authorization, persistence and races", async (t) => {
                     Buffer.from(await served.arrayBuffer()),
                     bytes,
                 );
+                // The browser may keep a model, but asks before each use, here
+                // and at the owner's own address. A new model is sent.
+                const own = await import("@/app/api/scan/[id]/model/route");
+                const known = served.headers.get("etag") ?? "";
+                assert.equal(
+                    served.headers.get("cache-control"),
+                    "private, no-cache",
+                );
+                const again = (cookie = "") =>
+                    new NextRequest(modelRequest.url, {
+                        headers: { cookie, "if-none-match": known },
+                    });
+                assert.equal((await models.GET(again(), context)).status, 304);
+                assert.equal(
+                    (await own.GET(again(b.cookie), context)).status,
+                    304,
+                );
+                assert.equal(
+                    (await own.GET(again(a.cookie), context)).status,
+                    404,
+                );
+                assert.equal((await own.GET(again(), context)).status, 401);
+                const rebuilt = Buffer.from("a rebuilt model");
+                await writeFile(join(storage, "chair.glb"), rebuilt);
+                for (const response of [
+                    await models.GET(again(), context),
+                    await own.GET(again(b.cookie), context),
+                ]) {
+                    assert.equal(response.status, 200);
+                    assert.deepEqual(
+                        Buffer.from(await response.arrayBuffer()),
+                        rebuilt,
+                    );
+                }
                 assert.equal(
                     (await scans.DELETE(deleteRequest, context)).status,
                     409,
@@ -1148,10 +2626,12 @@ test("marketplace authorization, persistence and races", async (t) => {
                 await assert.rejects(() =>
                     db.scanJob.delete({ where: { id: scan.id } }),
                 );
+                await claim(b, "stall-2", body.storeId);
                 await rejects(
                     () =>
                         serverOperation(serverRequest(), "place", {
                             ...p,
+                            surfaceId: "stall-2-wall-back",
                             itemId: modelItem?.id,
                             sessionId: b.sessionId,
                             requestId: randomUUID(),
@@ -1160,7 +2640,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 );
                 await serverOperation(serverRequest(), "place", {
                     ...p,
-                    surfaceId: "lobby-table",
+                    surfaceId: "stall-2-table-back",
                     x: 0,
                     y: 0.9,
                     z: 0,
@@ -1208,12 +2688,14 @@ test("marketplace authorization, persistence and races", async (t) => {
                     (await models.GET(modelRequest, context)).status,
                     404,
                 );
+                // Not even "you have it already" once it is off the market.
+                assert.equal((await models.GET(again(), context)).status, 404);
                 // Images cannot be placed on tables; changing media clears placement.
                 await rejects(
                     () =>
                         serverOperation(serverRequest(), "place", {
                             ...p,
-                            surfaceId: "lobby-table",
+                            surfaceId: "stall-2-table-back",
                             x: 0,
                             y: 0.9,
                             z: 0,
@@ -1225,6 +2707,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                 );
                 await serverOperation(serverRequest(), "place", {
                     ...p,
+                    surfaceId: "stall-2-wall-back",
                     itemId: modelItem?.id,
                     sessionId: b.sessionId,
                     requestId: randomUUID(),
@@ -1256,6 +2739,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                     204,
                 );
             } finally {
+                await db.stallClaim.deleteMany({ where: { userId: b.id } });
                 if (modelItem)
                     await db.item.deleteMany({ where: { id: modelItem.id } });
                 await db.scanJob.deleteMany({
@@ -1303,8 +2787,20 @@ test("marketplace authorization, persistence and races", async (t) => {
                 abandoned = randomUUID();
             for (const id of [attached, abandoned])
                 await pool.query(
-                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,now()-interval '25 hours')`,
+                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,timezone('utc',now())-interval '25 hours')`,
                     [id, a.id],
+                );
+            // Request receipts: a day-old one goes, a recent one stays.
+            const oldReceipt = randomUUID(),
+                newReceipt = randomUUID();
+            for (const [key, age] of [
+                [oldReceipt, "25 hours"],
+                [newReceipt, "23 hours"],
+            ])
+                await pool.query(
+                    `INSERT INTO market_request("userId",key,fingerprint,result,"createdAt")
+                     VALUES($1,$2,'f','{}',timezone('utc',now())-$3::interval)`,
+                    [a.id, key, age],
                 );
             await attaching.query("BEGIN");
             await attaching.query(
@@ -1339,6 +2835,15 @@ test("marketplace authorization, persistence and races", async (t) => {
                 await running;
             }
             await cleanupMedia();
+            assert.deepEqual(
+                (
+                    await pool.query(
+                        `SELECT key FROM market_request WHERE key = ANY($1)`,
+                        [[oldReceipt, newReceipt]],
+                    )
+                ).rows,
+                [{ key: newReceipt }],
+            );
             assert.equal(
                 (
                     await pool.query(
@@ -1372,6 +2877,144 @@ test("marketplace authorization, persistence and races", async (t) => {
             await rm(mediaRoot, { recursive: true, force: true });
         }
     });
+    await t.test(
+        "only a missing picture or model is a 404, and cleanup survives a bad file",
+        async () => {
+            const { cleanupMedia } = await import("@/lib/market/media");
+            const images = await import("@/app/api/media/[id]/route");
+            const models = await import("@/app/api/media/models/[id]/route");
+            const oldMedia = process.env.MEDIA_ROOT;
+            const oldScans = process.env.SCAN_STORAGE_DIR;
+            const folder = await mkdtemp(join(tmpdir(), "thrift-errors-"));
+            process.env.MEDIA_ROOT = folder;
+            process.env.SCAN_STORAGE_DIR = folder;
+            const imageId = randomUUID();
+            const logged = t.mock.method(console, "error", () => {});
+            const status = async (route: typeof images, id: string) =>
+                (
+                    await route.GET(new Request(`${origin}/api/media/${id}`), {
+                        params: Promise.resolve({ id }),
+                    })
+                ).status;
+            const store = await db.store.create({
+                data: { name: "Errors", ownerId: a.id },
+            });
+            const scan = await db.scanJob.create({
+                data: {
+                    name: "Errors",
+                    status: "Completed",
+                    imagePaths: [],
+                    glbPath: "errors.glb",
+                    ownerId: a.id,
+                },
+            });
+            try {
+                await pool.query(
+                    `INSERT INTO image_asset VALUES($1,$2,$1,'image/webp',64,64,100,timezone('utc',now()))`,
+                    [imageId, a.id],
+                );
+                for (const media of [
+                    { imageAssetId: imageId },
+                    { scanJobId: scan.id },
+                ])
+                    await db.item.create({
+                        data: {
+                            name: "Errors",
+                            details: "Errors",
+                            storeId: store.id,
+                            ...media,
+                        },
+                    });
+                assert.equal(await status(images, imageId), 404);
+                assert.equal(await status(models, scan.id), 404);
+                assert.equal(logged.mock.callCount(), 0);
+                // A folder opens, but cannot be read as a file.
+                await mkdir(join(folder, `${imageId}.webp`));
+                await mkdir(join(folder, "errors.glb"));
+                assert.equal(await status(images, imageId), 503);
+                assert.equal(await status(models, scan.id), 503);
+                assert.equal(logged.mock.callCount(), 2);
+                await pool.query("ALTER TABLE item RENAME TO item_away");
+                try {
+                    assert.equal(await status(images, imageId), 503);
+                } finally {
+                    await pool.query("ALTER TABLE item_away RENAME TO item");
+                }
+
+                // The cleanup job cannot delete a folder, and a link to
+                // nothing is a file that has gone since the folder was listed.
+                const old = new Date(Date.now() - 25 * 3600000);
+                const stuck = join(folder, `${randomUUID()}.webp`);
+                await mkdir(stuck);
+                await utimes(stuck, old, old);
+                await symlink(
+                    join(folder, "nothing"),
+                    join(folder, `${randomUUID()}.webp`),
+                );
+                const receipt = randomUUID();
+                const fill = async () => {
+                    await pool.query(
+                        `INSERT INTO market_request("userId",key,fingerprint,result,"createdAt")
+                         VALUES($1,$2,'f','{}',timezone('utc',now())-interval '25 hours')`,
+                        [a.id, receipt],
+                    );
+                    for (const [id, age] of [
+                        ["expired", "-1 minute"],
+                        ["current", "1 minute"],
+                    ])
+                        await pool.query(
+                            `INSERT INTO session(id,token,"userId","updatedAt","expiresAt")
+                             VALUES($1,$1,$2,now(),timezone('utc',now())+$3::interval)
+                             ON CONFLICT DO NOTHING`,
+                            [id, a.id, age],
+                        );
+                };
+                const pruned = async () => {
+                    assert.equal(
+                        await db.marketRequest.count({
+                            where: { key: receipt },
+                        }),
+                        0,
+                    );
+                    assert.deepEqual(
+                        await db.session.findMany({
+                            where: { id: { in: ["expired", "current"] } },
+                            select: { id: true },
+                        }),
+                        [{ id: "current" }],
+                    );
+                };
+                await fill();
+                await assert.rejects(
+                    cleanupMedia,
+                    (e: unknown) =>
+                        e instanceof AggregateError && e.errors.length === 1,
+                );
+                await pruned();
+                await fill();
+                const run = spawnSync(
+                    "node_modules/.bin/tsx",
+                    ["scripts/cleanup-media.ts"],
+                    { encoding: "utf8", env: process.env },
+                );
+                assert.equal(run.status, 1);
+                assert.ok(run.stderr.includes(stuck), run.stderr);
+                await pruned();
+            } finally {
+                logged.mock.restore();
+                await db.item.deleteMany({ where: { storeId: store.id } });
+                await db.store.delete({ where: { id: store.id } });
+                await db.scanJob.delete({ where: { id: scan.id } });
+                await db.imageAsset.deleteMany({ where: { id: imageId } });
+                await db.session.deleteMany({ where: { id: "current" } });
+                if (oldMedia === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = oldMedia;
+                if (oldScans === undefined) delete process.env.SCAN_STORAGE_DIR;
+                else process.env.SCAN_STORAGE_DIR = oldScans;
+                await rm(folder, { recursive: true, force: true });
+            }
+        },
+    );
     await pool.query("DELETE FROM session WHERE id=$1", [a.sessionId]);
     await rejects(
         () =>
@@ -1384,6 +3027,22 @@ test("marketplace authorization, persistence and races", async (t) => {
         () => clientOperation(request(a.cookie, "GET"), "stores", {}),
         401,
     );
+});
+
+test("text limits count characters as the game and database do", () => {
+    // 70 characters, 55 of them emoji: 125 UTF-16 units. The game's store
+    // name field (max_length 120) and the database's length() both say 70.
+    const name = `${"🛍".repeat(55)} Second Chance!`;
+    assert.equal([...name].length, 70);
+    assert.ok(name.length > 120);
+    assert.equal(text(name, "Store name"), name);
+    assert.equal(text(` ${"🛍".repeat(120)} `, "Store name"), "🛍".repeat(120));
+    for (const bad of ["🛍".repeat(121), "a".repeat(121), "  ", "", 7, null])
+        assert.throws(
+            () => text(bad, "Store name"),
+            (e: unknown) => (e as { status: number }).status === 422,
+        );
+    assert.throws(() => text("a\0b", "Store name"));
 });
 
 test("reject unsafe links and forged geometry", () => {
@@ -1403,11 +3062,15 @@ test("reject unsafe links and forged geometry", () => {
         { x: 0.15 },
         { yaw: 1 },
         { surfaceId: "anywhere" },
+        { surfaceId: "demo-board" },
+        { surfaceId: "stall-11-wall-back" },
+        { surfaceId: "stall-1-wall-front" },
+        { worldId: "demo_store" },
     ])
         assert.throws(() =>
             placement({
-                worldId: "demo_store",
-                surfaceId: "demo-board",
+                worldId: WORLD_ID,
+                surfaceId: "stall-1-wall-back",
                 x: 0,
                 y: -0.3,
                 z: 0.06,
@@ -1419,8 +3082,8 @@ test("reject unsafe links and forged geometry", () => {
 
 test("table geometry rejects edge overhang and forged heights", () => {
     const valid = {
-        worldId: "demo_store",
-        surfaceId: "lobby-table",
+        worldId: WORLD_ID,
+        surfaceId: "stall-10-table-left",
         x: 0,
         y: 0.9,
         z: 0,

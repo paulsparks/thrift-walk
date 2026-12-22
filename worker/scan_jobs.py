@@ -15,6 +15,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import psycopg
 
 JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
+# Where a relative SCAN_STORAGE_DIR starts: the folder above worker/, which is
+# the repository root in development. The web app starts from the same place
+# (scanStorageRoot in web/src/lib/scan-storage.ts).
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+
+
+def storage_root(setting: str) -> Path:
+    """The folder a SCAN_STORAGE_DIR setting names.
+
+    A relative setting does not depend on where the worker was started from, so
+    the worker and the web app always end up in the same folder.
+    """
+    return (REPOSITORY_ROOT / setting).resolve()
 
 
 def postgres_url(url: str) -> str:
@@ -22,6 +35,23 @@ def postgres_url(url: str) -> str:
     parts = urlsplit(url)
     query = [(k, v) for k, v in parse_qsl(parts.query) if k != "schema"]
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def connect(database_url: str) -> psycopg.Connection:
+    """Open an autocommit connection whose clock reads UTC.
+
+    The web app stores times as UTC in columns that carry no time zone. Postgres
+    reads `now()` into such a column in the session's zone, so in any other zone
+    the times written here would be hours off, and the web app would see a
+    running scan as stalled (or a stalled one as running).
+    """
+    conn = psycopg.connect(postgres_url(database_url), autocommit=True)
+    try:
+        conn.execute("SET TIME ZONE 'UTC'")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def remove_job_folder(storage_root: Path, job_id: str) -> None:

@@ -117,6 +117,9 @@ def render(source: Path, destination: Path) -> None:
     camera_data = bpy.data.cameras.new("Preview camera")
     camera = bpy.data.objects.new("Preview camera", camera_data)
     bpy.context.collection.objects.link(camera)
+    # A scan's front is glTF +z (see front_turn in pipeline.py), which the
+    # importer makes Blender -y: the camera stands in front of the item, 31
+    # degrees round to its right and 27 degrees above it.
     camera.location = center + Vector((3, -5, 3)).normalized() * extent * 3
     camera.rotation_euler = (
         (center - camera.location).to_track_quat("-Z", "Y").to_euler()

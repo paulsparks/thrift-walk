@@ -3,8 +3,26 @@
 }
 
 {$SITE_ADDRESS} {
-	# Do not cache old game exports across deployments.
-	@game_assets path /game/*
+	# Browser hardening for every response: HTTPS only, no MIME sniffing, and
+	# no other site may frame these pages. The Godot web export is built
+	# without thread support, so it needs no cross-origin isolation (COOP/COEP)
+	# headers. "?" only fills in a header the app did not set, so stricter
+	# per-route policies stay intact.
+	header {
+		?Strict-Transport-Security "max-age=31536000"
+		?X-Content-Type-Options "nosniff"
+		?X-Frame-Options "SAMEORIGIN"
+		?Content-Security-Policy "frame-ancestors 'self'"
+		defer
+	}
+
+	# Do not cache old game exports across deployments. Files with a hash of
+	# their contents in their name never change; the web app has browsers keep
+	# those (web/next.config.ts).
+	@game_assets {
+		path /game/*
+		not path_regexp ^/game/index\.[0-9a-f]{12}\.
+	}
 	header @game_assets Cache-Control "no-cache"
 
 	# Only Compose's internal health probe needs this endpoint.
@@ -16,6 +34,21 @@
 		reverse_proxy game:8080
 	}
 	handle {
+		# Request body limits, so nobody can make the web app hold a large
+		# body. Only the uploads take big ones: a scan's photos (POST
+		# /api/scan, up to SCAN_MAX_UPLOAD_BYTES, about 211 MB), the scan
+		# worker's results (/api/scan-transfer/*) and a stall image (POST
+		# /api/market/upload). These routes check who is asking before they
+		# read the body. Everything else gets 1 MiB, the same as
+		# proxyClientMaxBodySize in web/next.config.ts.
+		@uploads path /api/scan /api/scan-transfer/* /api/market/upload
+		request_body @uploads {
+			max_size 215MB
+		}
+		@other_requests not path /api/scan /api/scan-transfer/* /api/market/upload
+		request_body @other_requests {
+			max_size 1MiB
+		}
 		encode zstd gzip
 		reverse_proxy web:3000
 	}

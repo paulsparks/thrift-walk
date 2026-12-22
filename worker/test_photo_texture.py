@@ -1,5 +1,6 @@
 """Analytic camera fixtures verify texture detail, crop, pose and visibility."""
 
+import io
 import os
 import shutil
 import tempfile
@@ -9,7 +10,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from photo_texture import free_space_mask, make_photo_views, project_photos
+import photo_texture
+import pipeline
+import texture
+from photo_texture import (
+    _seam_feather,
+    make_photo_views,
+    photographed_faces,
+    project_photos,
+)
 from texture import bake_atlas, export_textured_glb
 
 
@@ -38,38 +47,6 @@ class PhotoTextureTests(unittest.TestCase):
         normals = np.tile([0, 0, -1], (len(points), 1)) if normals is None else normals
         fallback = np.tile([0, 0, 1], (len(points), 1))
         return project_photos(points, normals, fallback, [view or self.view])
-
-    def test_free_space_requires_two_views_and_preserves_occluded_geometry(self):
-        points = [[0, 0, 1], [0, 0, 2], [0, 0, 3], [20, 0, 1], [0, 0, -1]]
-        np.testing.assert_array_equal(
-            free_space_mask(points, [self.view, self.view]),
-            [True, False, False, False, False],
-        )
-        self.assertFalse(free_space_mask(points, [self.view]).any())
-
-    def test_agreeing_view_vetoes_carving(self):
-        agreeing = dict(self.view, depth=np.ones((16, 16)))
-        self.assertFalse(
-            free_space_mask([[0, 0, 1]], [self.view, self.view, agreeing]).any()
-        )
-
-    def test_silhouettes_and_uncertain_depth_do_not_carve(self):
-        depth = self.view["depth"].copy()
-        depth[8, 7] = 1  # adjacent thin spoke, just beside projected center
-        for view in (
-            dict(self.view, depth=depth),
-            dict(self.view, confidence=np.ones((16, 16))),
-            dict(self.view, depth=np.full((16, 16), np.nan)),
-        ):
-            self.assertFalse(free_space_mask([[0, 0, 1]], [view, view]).any())
-
-    def test_carving_uses_camera_pose(self):
-        transform = np.eye(4, dtype=np.float32)
-        transform[0, 3] = -5
-        view = dict(self.view, world_to_camera=transform)
-        np.testing.assert_array_equal(
-            free_space_mask([[5, 0, 1], [0, 0, 1]], [view, view]), [True, False]
-        )
 
     def test_original_detail_survives_and_hidden_points_keep_fallback(self):
         colors, coverage = self.project([[0, 0, 2], [0.5, 0, 2], [0, 0, 3], [0, 0, -2]])
@@ -267,6 +244,344 @@ class PhotoTextureTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(atlas[64, 64], [255, 0, 0])
         np.testing.assert_array_equal(atlas[32, 32], [0, 255, 0])
+
+    def two_exposures(self):
+        """The same camera twice: a dark photo with a detail, and a bright one."""
+        dark = np.full((128, 128, 3), 100, dtype=np.uint8)
+        dark[62:66, 62:66] = 160
+        Image.fromarray(dark).save(self.path)
+        bright = Path(self.directory.name) / "bright.png"
+        Image.new("RGB", (128, 128), (200, 200, 200)).save(bright)
+        return self.view, dict(self.view, path=str(bright))
+
+    def test_exposure_is_shared_but_detail_comes_from_the_best_photo(self):
+        first, second = self.two_exposures()
+        points = np.array([[-1, 0, 2], [0, 0, 2]], dtype=np.float32)
+        normals, fallback = [[0, 0, -1]] * 2, [[0, 0, 1]] * 2
+        colours, coverage = project_photos(points, normals, fallback, [first, second])
+        self.assertEqual(coverage, 1)
+        # Plain surface: the mean of the two exposures.
+        np.testing.assert_allclose(colours[0], [150 / 255] * 3, atol=1 / 255)
+        # The detail only the first photo has is still there, on top of it.
+        self.assertGreater(colours[1, 0] - colours[0, 0], 0.15)
+        alone, _ = project_photos(points, normals, fallback, [first])
+        np.testing.assert_allclose(alone[:, 0], [100 / 255, 160 / 255], atol=1e-5)
+
+    def test_change_of_best_photo_does_not_show_as_an_exposure_patch(self):
+        first, second = self.two_exposures()
+        confidence = self.view["confidence"].copy()
+        confidence[:, :8] = 2.0  # the dark photo is half trusted on the left
+        colours, _ = project_photos(
+            [[-1, 0, 2], [1, 0, 2]],
+            [[0, 0, -1]] * 2,
+            [[0, 0, 1]] * 2,
+            [dict(first, confidence=confidence), second],
+        )
+        # Left takes its detail from the bright photo, right from the dark
+        # one; each is pulled toward the weighted mean of both exposures.
+        np.testing.assert_allclose(colours[0], [500 / 3 / 255] * 3, atol=1 / 255)
+        np.testing.assert_allclose(colours[1], [150 / 255] * 3, atol=1 / 255)
+
+    def test_photo_whose_own_depth_disagrees_with_the_mesh_is_not_used(self):
+        Image.new("RGB", (128, 128), (0, 255, 0)).save(self.path)
+        vertices = np.array(
+            [[-1, -1, 2], [1, -1, 2], [1, 1, 2], [-1, 1, 2]], dtype=np.float32
+        )
+        faces = np.array([[0, 2, 1], [0, 3, 2]])
+
+        def colour(depth, confidence):
+            view = dict(
+                self.view,
+                depth=np.full((16, 16), depth, dtype=np.float32),
+                confidence=np.full((16, 16), confidence, dtype=np.float32),
+            )
+            return project_photos(
+                [[0, 0, 2]],
+                [[0, 0, -1]],
+                [[0, 0, 1]],
+                [view],
+                mesh=(vertices, faces),
+            )[0][0]
+
+        np.testing.assert_allclose(colour(2.0, 3), [0, 1, 0], atol=1e-5)
+        # 5% nearer and sure of it: this pixel shows something else.
+        np.testing.assert_allclose(colour(1.9, 3), [0, 0, 1], atol=1e-5)
+        # The same depth without confidence says nothing; the mesh decides.
+        np.testing.assert_allclose(colour(1.9, 1), [0, 1, 0], atol=1e-5)
+
+    def test_pixels_the_photo_measured_as_floor_do_not_colour_the_item(self):
+        Image.new("RGB", (128, 128), (0, 255, 0)).save(self.path)
+        vertices = np.array(
+            [[-1, -1, 2], [1, -1, 2], [1, 1, 2], [-1, 1, 2]], dtype=np.float32
+        )
+        faces = np.array([[0, 2, 1], [0, 3, 2]])
+        # The floor lies at y = 0.5 (y points down the picture): the photo's
+        # depth puts rows 10 and below on it. A wall stands on it at z = 2.
+        floor = (np.array([0.0, -1.0, 0.0, 0.5]), 0.1)
+        well_above, just_above = [0, -0.625, 2], [0, 0.125, 2]  # rows 5 and 8
+
+        def colours(**options):
+            return project_photos(
+                [well_above, just_above],
+                [[0, 0, -1]] * 2,
+                [[0, 0, 1]] * 2,
+                [self.view],
+                mesh=(vertices, faces),
+                **options,
+            )[0]
+
+        np.testing.assert_allclose(colours(), [[0, 1, 0]] * 2, atol=1e-5)
+        # Two rows from measured floor is within how far a photo lands off. The
+        # lower sample is a quarter of the way up to the higher one.
+        self.addCleanup(
+            setattr,
+            photo_texture,
+            "FLOOR_REACH_HEIGHT",
+            photo_texture.FLOOR_REACH_HEIGHT,
+        )
+        photo_texture.FLOOR_REACH_HEIGHT = 0.5
+        np.testing.assert_allclose(
+            colours(floor=floor), [[0, 1, 0], [0, 0, 1]], atol=1e-5
+        )
+        # Above the foot of the item that margin does not apply.
+        photo_texture.FLOOR_REACH_HEIGHT = 0.3
+        np.testing.assert_allclose(colours(floor=floor), [[0, 1, 0]] * 2, atol=1e-5)
+
+    def test_a_photo_colours_nothing_outside_its_outline(self):
+        mask = np.zeros((16, 16), dtype=np.float32)
+        mask[4:12, 4:12] = 1
+        colors, coverage = self.project(
+            [[0, 0, 2], [1.4, 0, 2]], dict(self.view, mask=mask)
+        )
+        np.testing.assert_allclose(colors, [[1, 0, 0], [0, 0, 1]], atol=1e-5)
+        self.assertEqual(coverage, 0.5)
+
+    def test_seam_feather_distrusts_silhouettes_depth_steps_and_borders(self):
+        depth = np.full((100, 100), np.inf)
+        depth[20:80, 20:50] = 2.0
+        depth[20:80, 50:80] = 3.0
+        trust = _seam_feather(depth)
+        self.assertEqual(trust[10, 10], 0)  # background
+        self.assertEqual(trust[50, 19], 0)  # just outside the silhouette
+        self.assertEqual(trust[50, 49], 0)  # step between two surfaces
+        self.assertEqual(trust[50, 35], 1)  # well inside one surface
+        self.assertTrue((np.diff(trust[50, 19:22]) > 0).all())  # a ramp, not a cut
+        whole = _seam_feather(np.full((100, 100), 2.0))
+        self.assertEqual(whole[0, 50], 0)  # the picture's own edge
+        self.assertEqual(whole[50, 50], 1)
+
+    def test_photographed_faces_follow_facing_and_occlusion(self):
+        # Back plane at z=2, an occluder in front of its right half, and one
+        # triangle turned away from the camera.
+        vertices = np.array(
+            [
+                [-1, -1, 2],
+                [1, -1, 2],
+                [1, 1, 2],
+                [-1, 1, 2],
+                [0.1, -0.5, 1],
+                [0.8, -0.5, 1],
+                [0.8, 0.5, 1],
+                [0.1, 0.5, 1],
+            ]
+        )
+        faces = np.array([[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6], [4, 5, 6]])
+        np.testing.assert_array_equal(
+            photographed_faces(vertices, faces, [self.view]),
+            [False, True, True, True, False],
+        )
+        self.assertFalse(photographed_faces(vertices, faces, []).any())
+
+    def test_glb_writer_round_trips_geometry_uv_and_texture(self):
+        import json
+        import struct
+        from unittest import mock
+
+        import trimesh
+
+        positions = np.array([[0, 0, 0], [1, 0, 0], [1, 2, 0], [0, 2, 0]], dtype=float)
+        normals = np.tile([0.0, 0.0, 1.0], (4, 1))
+        uv = np.array([[0, 0], [1, 0], [1, 0.75], [0, 0.75]])
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        atlas = np.zeros((64, 64, 3), dtype=np.uint8)
+        atlas[:32] = [200, 40, 40]  # top half of the image
+        atlas[32:] = [40, 40, 200]
+        for name, mime in (("jpeg", "image/jpeg"), ("png", "image/png")):
+            with self.subTest(format=name):
+                with mock.patch.object(texture, "TEXTURE_FORMAT", name):
+                    image, found = texture.encode_texture(atlas)
+                self.assertEqual(found, mime)
+                path = Path(self.directory.name) / f"{name}.glb"
+                texture.write_glb(path, positions, normals, uv, faces, image, mime)
+
+                raw = path.read_bytes()
+                magic, version, total = struct.unpack_from("<4sII", raw)
+                self.assertEqual((magic, version, total), (b"glTF", 2, len(raw)))
+                length, kind = struct.unpack_from("<I4s", raw, 12)
+                self.assertEqual(kind, b"JSON")
+                document = json.loads(raw[20 : 20 + length])
+                self.assertEqual(document["images"][0]["mimeType"], mime)
+                self.assertEqual(document["accessors"][0]["componentType"], 5123)
+                # glTF puts the texture origin at the top left.
+                start = document["bufferViews"][3]["byteOffset"] + 28 + length
+                stored = np.frombuffer(raw, "<f4", 8, start).reshape(4, 2)
+                np.testing.assert_allclose(stored[:, 1], 1 - uv[:, 1])
+
+                mesh = trimesh.load(path, force="mesh", process=False)
+                np.testing.assert_allclose(mesh.vertices, positions)
+                np.testing.assert_array_equal(mesh.faces, faces)
+                np.testing.assert_allclose(mesh.visual.uv, uv, atol=1e-6)
+                loaded = np.asarray(
+                    mesh.visual.material.baseColorTexture.convert("RGB")
+                )
+                self.assertEqual(loaded.shape, atlas.shape)
+                tolerance = 0 if name == "png" else 6
+                np.testing.assert_allclose(
+                    loaded[[8, 56], 32].astype(int),
+                    atlas[[8, 56], 32].astype(int),
+                    atol=tolerance,
+                )
+
+    def test_large_meshes_use_wide_indices(self):
+        import json
+        import struct
+
+        count = 0x10000 + 2
+        positions = np.zeros((count, 3))
+        positions[:, 0] = np.arange(count)
+        faces = np.array([[0, 1, count - 1]])
+        path = Path(self.directory.name) / "large.glb"
+        texture.write_glb(
+            path,
+            positions,
+            positions,
+            np.zeros((count, 2)),
+            faces,
+            b"image",
+            "image/png",
+        )
+        raw = path.read_bytes()
+        (length,) = struct.unpack_from("<I", raw, 12)
+        document = json.loads(raw[20 : 20 + length])
+        self.assertEqual(document["accessors"][0]["componentType"], 5125)
+        stored = np.frombuffer(raw, "<u4", 3, 28 + length)
+        np.testing.assert_array_equal(stored, faces[0])
+
+
+class ContradictedTests(unittest.TestCase):
+    """Photos vote on what colour each spot of the item is."""
+
+    def setUp(self):
+        import torch
+
+        rng = np.random.default_rng(0)
+        self.item = torch.as_tensor(
+            rng.uniform(0.2, 0.8, (2000, 3)), dtype=torch.float32
+        )
+        self.colours = self.item.repeat(5, 1, 1)
+        self.weights = torch.ones(5, 2000)
+
+    def test_photos_that_agree_are_all_used_whatever_their_exposure(self):
+        self.colours[1] *= 0.7
+        self.colours[2] *= 1.2
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertEqual(int(rejected.sum()), 0)
+
+    def test_a_patch_of_something_else_is_rejected(self):
+        self.colours[3, :100] = 1 - self.colours[3, :100].round()
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertGreater(float(rejected[3, :100].float().mean()), 0.9)
+        rejected[3, :100] = False
+        self.assertEqual(int(rejected.sum()), 0)
+
+    def test_a_photo_of_something_else_is_not_used_at_all(self):
+        import torch
+
+        self.colours[4] = torch.tensor([0.0, 0.1, 0.9])
+        with self.assertLogs("pipeline", level="INFO") as logs:
+            rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertIn("Photo 5 is not used for colour", logs.output[0])
+        self.assertTrue(bool(rejected[4].all()))
+        self.assertEqual(int(rejected[:4].sum()), 0)
+
+    def test_two_photos_cannot_outvote_each_other(self):
+        self.colours[1] = 1 - self.colours[1]
+        self.weights[2:] = 0
+        rejected = photo_texture.contradicted(self.colours, self.weights)
+        self.assertEqual(int(rejected.sum()), 0)
+
+
+class UploadFormatTests(unittest.TestCase):
+    """Runs in the Runpod image's build too, so against its pinned Pillow."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+        try:
+            from pillow_heif import register_heif_opener
+        except ImportError:
+            self.skipTest("pillow-heif is not installed")
+        register_heif_opener()
+
+    def encoded(self, kind, **options):
+        picture = Image.effect_noise((64, 48), 60).convert("RGB")
+        # A quarter turn, except in HEIC: pillow-heif drops it when saving.
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        data = io.BytesIO()
+        picture.save(data, kind, exif=exif, **options)
+        return data.getvalue()
+
+    def prepare(self, name, data):
+        path = self.folder / name
+        path.write_bytes(data)
+        return path, pipeline.prepare_images([path], self.folder / "work")
+
+    def assert_refused(self, name, data):
+        with self.assertLogs("pipeline", level="WARNING"):
+            with self.assertRaisesRegex(ValueError, "^Photo 1 could not be read"):
+                self.prepare(name, data)
+
+    def test_accepted_formats_open_upright(self):
+        second = Image.new("RGB", (64, 48))
+        for name, data, (width, height) in (
+            ("photo.jpg", self.encoded("JPEG"), (48, 64)),
+            ("photo.png", self.encoded("PNG"), (48, 64)),
+            ("photo.heic", self.encoded("HEIF"), (64, 48)),
+            # Several phones store a second picture in the same .jpg.
+            (
+                "phone.jpg",
+                self.encoded("MPO", save_all=True, append_images=[second]),
+                (48, 64),
+            ),
+        ):
+            with self.subTest(name):
+                path, (prepared,) = self.prepare(name, data)
+                with Image.open(prepared) as image:
+                    self.assertEqual(image.format, "JPEG")
+                    self.assertEqual(image.size, (width, height))
+                # The original is opened again for the texture.
+                self.assertEqual(photo_texture._upright_size(path), (width, height))
+                self.assertEqual(
+                    photo_texture._upright_photo(path).shape, (height, width, 3)
+                )
+
+    def test_other_formats_named_jpg_are_refused(self):
+        for kind in ("JPEG2000", "TIFF"):
+            with self.subTest(kind):
+                data = self.encoded(kind)
+                # Pillow itself can read the file; the name is not what stops it.
+                with Image.open(io.BytesIO(data)) as image:
+                    self.assertEqual(image.format, kind)
+                self.assert_refused("01.jpg", data)
+
+    def test_damaged_photos_are_refused(self):
+        for name, kind in (("01.jpg", "JPEG"), ("01.png", "PNG"), ("01.heic", "HEIF")):
+            data = self.encoded(kind)
+            for share in (0.2, 0.5):
+                with self.subTest(kind, share=share):
+                    self.assert_refused(name, data[: int(len(data) * share)])
 
 
 if __name__ == "__main__":

@@ -1,118 +1,125 @@
-"use client";
-
+import { IconBrandDiscord, IconMail } from "@tabler/icons-react";
 import Link from "next/link";
-import { type FormEvent, useState } from "react";
 
+import { getSiteConfig } from "@/lib/site-config";
+
+import { NewsletterForm } from "./newsletter-form";
 import { ThriftWalkLogo } from "./thriftwalk-logo";
 
-const gameLinks = [
-    { label: "How to play", href: "/#how" },
-    { label: "My Store", href: "/my-store" },
-    { label: "Leaderboards", href: "/leaderboards" },
+const columns: { title: string; links: { label: string; href: string }[] }[] = [
+    {
+        title: "The mall",
+        links: [
+            { label: "Enter the mall", href: "/play" },
+            { label: "How it works", href: "/#how" },
+            { label: "My Stores", href: "/my-store" },
+            { label: "Scan an item", href: "/my-store/upload" },
+            { label: "Leaderboards", href: "/leaderboards" },
+        ],
+    },
+    {
+        title: "Help",
+        links: [
+            { label: "How to play", href: "/help" },
+            { label: "3D scanning FAQ", href: "/help/3d-scan" },
+            { label: "Connected sites", href: "/connected-sites" },
+            { label: "Contact", href: "/contact" },
+        ],
+    },
+    {
+        title: "ThriftWalk",
+        links: [
+            { label: "About", href: "/about" },
+            { label: "Terms of service", href: "/terms" },
+            { label: "Privacy policy", href: "/privacy" },
+        ],
+    },
 ];
 
-const companyLinks = [
-    { label: "About us", href: "/about" },
-    { label: "Connected sites", href: "/connected-sites" },
-    { label: "Terms of service", href: "/terms" },
-    { label: "Privacy policy", href: "/privacy" },
-];
-
-export function SiteFooter() {
-    const [done, setDone] = useState(false);
-
-    function onSubmit(e: FormEvent<HTMLFormElement>) {
-        e.preventDefault();
-        // TODO: send the email value to your signup endpoint
-        setDone(true);
-        e.currentTarget.reset();
-    }
+export async function SiteFooter() {
+    const { discordUrl, contactEmail } = await getSiteConfig();
 
     return (
-        <footer className="border-t-2 border-base-content py-14">
-            <div className="mx-auto grid max-w-6xl gap-10 px-6 sm:grid-cols-2 lg:grid-cols-[1.2fr_1fr_1fr_1.4fr]">
+        <footer>
+            <div className="tile-band" aria-hidden="true" />
+            <div className="mx-auto grid max-w-6xl gap-10 px-6 py-14 sm:grid-cols-2 lg:grid-cols-[1.3fr_1fr_1fr_1fr_1.5fr]">
                 <div>
                     <Link
                         href="/"
                         className="flex items-center gap-2.5 font-display text-xl font-extrabold"
                     >
-                        <span className="grid size-8 place-items-center rounded-lg bg-primary text-primary-content">
-                            <ThriftWalkLogo size={16} />
-                        </span>
+                        <ThriftWalkLogo size={32} />
                         ThriftWalk
                     </Link>
                     <p className="mt-3 text-base opacity-70">
-                        The online destination for virtual selling and 3D social
-                        commerce.
+                        A retro mall you walk through, stocked with real things
+                        for sale: new, handmade and{" "}
+                        <span className="whitespace-nowrap">second-hand</span>.
                     </p>
+                    {(discordUrl || contactEmail) && (
+                        <div className="mt-4 flex gap-2">
+                            {discordUrl && (
+                                <a
+                                    href={discordUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="btn btn-ghost btn-circle shadow-none"
+                                    aria-label="ThriftWalk on Discord (opens in a new tab)"
+                                    title="Discord"
+                                >
+                                    <IconBrandDiscord
+                                        size={22}
+                                        aria-hidden="true"
+                                    />
+                                </a>
+                            )}
+                            {contactEmail && (
+                                <a
+                                    href={`mailto:${contactEmail}`}
+                                    className="btn btn-ghost btn-circle shadow-none"
+                                    aria-label={`Email ${contactEmail}`}
+                                    title="Email"
+                                >
+                                    <IconMail size={22} aria-hidden="true" />
+                                </a>
+                            )}
+                        </div>
+                    )}
                 </div>
-                <nav
-                    className="flex flex-col gap-2 text-base"
-                    aria-label="Game"
-                >
-                    <h4 className="mb-1 font-display text-lg font-extrabold">
-                        Game
-                    </h4>
-                    {gameLinks.map((l) => (
-                        <Link
-                            key={l.label}
-                            className="link link-hover opacity-80"
-                            href={l.href}
-                        >
-                            {l.label}
-                        </Link>
-                    ))}
-                </nav>
-                <nav
-                    className="flex flex-col gap-2 text-base"
-                    aria-label="Company"
-                >
-                    <h4 className="mb-1 font-display text-lg font-extrabold">
-                        Company
-                    </h4>
-                    {companyLinks.map((l) => (
-                        <Link
-                            key={l.label}
-                            className="link link-hover opacity-80"
-                            href={l.href}
-                        >
-                            {l.label}
-                        </Link>
-                    ))}
-                </nav>
-                <div>
-                    <h4 className="mb-1 font-display text-lg font-extrabold">
-                        Join the market
-                    </h4>
-                    <p className="mb-3 text-base opacity-80">
-                        Get updates on new stalls and items.
-                    </p>
-                    <form onSubmit={onSubmit} className="join w-full">
-                        <input
-                            type="email"
-                            name="email"
-                            required
-                            placeholder="Email address"
-                            aria-label="Email address"
-                            className="input join-item w-full bg-base-200"
-                        />
-                        <button
-                            className="btn btn-primary join-item"
-                            type="submit"
-                        >
-                            Join
-                        </button>
-                    </form>
-                    <div
-                        role="status"
-                        className="mt-2 min-h-6 text-base font-semibold"
+                {columns.map((column) => (
+                    <nav
+                        key={column.title}
+                        className="flex flex-col text-base sm:gap-2"
+                        aria-label={column.title}
                     >
-                        {done ? "Thanks, you’re on the list." : ""}
-                    </div>
+                        <h2 className="mb-1 font-sign text-sm font-bold uppercase tracking-[0.14em]">
+                            {column.title}
+                        </h2>
+                        {column.links.map((l) => (
+                            <Link
+                                key={l.label}
+                                className="link link-hover opacity-80 max-sm:py-2.5"
+                                href={l.href}
+                            >
+                                {l.label}
+                            </Link>
+                        ))}
+                    </nav>
+                ))}
+                <div className="sm:col-span-2 lg:col-span-1">
+                    <h2 className="mb-1 font-sign text-sm font-bold uppercase tracking-[0.14em]">
+                        Join the market
+                    </h2>
+                    <p className="mb-3 text-base opacity-80">
+                        Get an email when new stalls and features open. You can
+                        unsubscribe at any time.
+                    </p>
+                    <NewsletterForm />
                 </div>
             </div>
-            <div className="mx-auto mt-12 max-w-6xl border-t border-base-content/20 px-6 pt-5 text-sm opacity-70">
-                © 2026 ThriftWalk. All rights reserved.
+            <div className="mx-auto max-w-6xl border-t border-base-content/20 px-6 py-5 text-sm opacity-70">
+                © {new Date().getFullYear()} The ThriftWalk team. Purchases
+                happen on the seller’s own site, not on ThriftWalk.
             </div>
         </footer>
     );

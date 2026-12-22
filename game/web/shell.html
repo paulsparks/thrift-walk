@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<meta name="color-scheme" content="dark">
+		<title>$GODOT_PROJECT_NAME</title>
+		<!--
+		ThriftWalk's web shell (export preset "Web": html/custom_html_shell).
+		Based on Godot 4.7's stock shell (godot.html in the web export
+		templates): the engine start-up below is the stock code, plus checks
+		that index.js loaded and that the downloads finish; the loading and
+		error screens are restyled.
+		The picture is the project's boot splash
+		(res://resources/branding/boot_splash.png, drawn by web/make_splash.py),
+		so this page and the engine's boot splash match.
+		Everything is inline: the website only serves .wasm, .pck, .js and .png
+		files as game files (web/src/proxy.ts), and nothing loads from another
+		origin. The font is SimplyMono Bold (SIL OFL 1.1, see
+		res://resources/fonts), cut down to printable ASCII as WOFF2; the command
+		is in web/make_splash.py.
+		-->
+		<script>
+document.documentElement.className = 'js';
+		</script>
+		<script>
+// Starts the two big downloads at once. The engine asks for them itself, but
+// only after index.js is here and has tried out WebGL; `fetch` then hands it
+// what is already on the way. The browser compiles the engine straight from
+// its own download, not from the copy that index.js makes to count the
+// progress: only then does it keep the compiled code for later visits. If
+// this fails, the engine loads the way it does without this script.
+// See "Loading time" in the README.
+const GODOT_CONFIG = $GODOT_CONFIG;
+(function () {
+	if (typeof WebGL2RenderingContext === 'undefined' || typeof WebAssembly.compileStreaming !== 'function') {
+		return;
+	}
+	const pageFetch = window.fetch;
+	const instantiateStreaming = WebAssembly.instantiateStreaming;
+	const wasm = GODOT_CONFIG.executable + '.wasm';
+	const pack = GODOT_CONFIG.mainPack || GODOT_CONFIG.executable + '.pck';
+	const download = pageFetch(wasm);
+	const copy = download.then((response) => response.clone());
+	const compiled = copy.then(() => WebAssembly.compileStreaming(download));
+	const started = new Map([[wasm, copy], [pack, pageFetch(pack)]]);
+	// Whoever asks for them deals with a failure; until then it is no error.
+	started.forEach((response) => response.catch(() => {}));
+	compiled.catch(() => {});
+
+	window.fetch = function (resource, ...options) {
+		const response = started.get(resource);
+		// Once only: the engine asks again if a download failed.
+		started.delete(resource);
+		return response || pageFetch.call(window, resource, ...options);
+	};
+	WebAssembly.instantiateStreaming = function (source, imports) {
+		return compiled.then(
+			(module) => WebAssembly.instantiate(module, imports).then((instance) => ({ instance, module })),
+			() => instantiateStreaming.call(WebAssembly, source, imports),
+		);
+	};
+}());
+		</script>
+		<style>
+@font-face {
+	font-family: 'SimplyMono';
+	font-style: normal;
+	font-weight: 700;
+	font-display: swap;
+	src: url(data:font/woff2;base64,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) format('woff2');
+}
+
+:root {
+	--navy: #1e222a;
+	--board: #14171c;
+	--teal: #00a896;
+	--coral: #ff4b4b;
+	--cream: #f4f1de;
+	--neon-coral: #ff6b6b;
+	--neon-teal: #2fe0cb;
+	--sign-font: 'SimplyMono', ui-monospace, 'Courier New', monospace;
+	--body-font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: var(--cream);
+	background-color: $GODOT_SPLASH_COLOR;
+	overflow: hidden;
+	touch-action: none;
+	font-family: var(--body-font);
+}
+
+#canvas {
+	display: block;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash {
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: $GODOT_SPLASH_COLOR;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+/* With JavaScript on, show the splash straight away, while index.js downloads. */
+.js #status {
+	visibility: visible;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+	transition: opacity 0.3s;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status.is-notice #status-splash {
+	opacity: 0.15;
+}
+
+/* Loading bar: a teal rail with a coral end-cap, under the sign. */
+#status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: max(6%, 1.25rem);
+	width: min(26rem, 80%);
+	margin: 0 auto;
+	display: none;
+	font-family: var(--sign-font);
+	font-weight: 700;
+}
+
+#status-label {
+	display: flex;
+	justify-content: space-between;
+	gap: 1rem;
+	margin-bottom: 0.5rem;
+	font-size: 0.875rem;
+	letter-spacing: 0.14em;
+	text-transform: uppercase;
+	color: var(--neon-teal);
+	text-shadow: 0 0 8px rgb(0 168 150 / 0.6);
+}
+
+#status-percent {
+	color: var(--neon-coral);
+	text-shadow: 0 0 8px rgb(255 75 75 / 0.55);
+	font-variant-numeric: tabular-nums;
+}
+
+#status-track {
+	position: relative;
+	height: 0.875rem;
+	overflow: hidden;
+	background: var(--board);
+	border: 2px solid var(--teal);
+	border-radius: 0.375rem;
+	box-shadow: 0 0 0 2px var(--coral);
+}
+
+#status-fill {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	width: 0;
+	background: var(--teal);
+}
+
+#status-fill::after {
+	content: '';
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	right: -0.375rem;
+	width: 0.375rem;
+	background: var(--coral);
+}
+
+/* Before the download size is known: a short teal block sliding along. */
+#status-track.is-indeterminate #status-fill {
+	width: 30%;
+	animation: status-slide 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes status-slide {
+	from { transform: translateX(-10%); }
+	to { transform: translateX(243%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	#status-splash {
+		transition: none;
+	}
+	#status-track.is-indeterminate #status-fill {
+		width: 100%;
+		animation: none;
+		opacity: 0.45;
+	}
+}
+
+/* Error card: a sign board, like the boards over the stalls. */
+#status-notice, .noscript-card {
+	display: none;
+	box-sizing: border-box;
+	width: min(34rem, calc(100% - 2rem));
+	max-height: calc(100% - 2rem);
+	overflow: auto;
+	margin: 0 auto;
+	padding: 1.5rem;
+	background: var(--board);
+	color: var(--cream);
+	border: 3px solid var(--teal);
+	border-radius: 0.5rem;
+	box-shadow: 0 0 0 3px var(--coral), 6px 6px 0 3px var(--coral);
+	line-height: 1.5;
+	z-index: 1;
+}
+
+#status-notice h1, .noscript-card h1 {
+	margin: 0 0 0.75rem;
+	font-family: var(--sign-font);
+	font-weight: 700;
+	font-size: 1.375rem;
+	line-height: 1.25;
+	color: var(--neon-coral);
+	text-shadow: 0 0 10px rgb(255 75 75 / 0.55);
+}
+
+#status-notice p, .noscript-card p {
+	margin: 0 0 0.75rem;
+}
+
+#status-notice ul {
+	margin: 0 0 0.75rem;
+	padding-left: 1.25rem;
+}
+
+#status-notice li {
+	margin-bottom: 0.375rem;
+}
+
+#status-notice li strong {
+	font-family: var(--sign-font);
+	color: var(--neon-teal);
+}
+
+.notice-detail {
+	font-family: ui-monospace, 'Courier New', monospace;
+	font-size: 0.875rem;
+	white-space: pre-wrap;
+	word-break: break-word;
+	opacity: 0.85;
+}
+
+.notice-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem;
+	margin-top: 1.25rem;
+}
+
+.notice-button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	min-height: 2.75rem;
+	padding: 0 1.125rem;
+	border-radius: 0.375rem;
+	border: 2px solid var(--teal);
+	font-family: var(--sign-font);
+	font-weight: 700;
+	font-size: 0.9375rem;
+	letter-spacing: 0.06em;
+	text-decoration: none;
+	cursor: pointer;
+}
+
+.notice-button.primary {
+	background: var(--teal);
+	color: var(--navy);
+}
+
+.notice-button.secondary {
+	background: transparent;
+	color: var(--cream);
+	border-color: var(--cream);
+}
+
+.notice-button:hover {
+	filter: brightness(1.12);
+}
+
+.notice-button:focus-visible {
+	outline: 3px solid var(--cream);
+	outline-offset: 3px;
+}
+
+.noscript-wrap {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.noscript-card {
+	display: block;
+}
+		</style>
+		$GODOT_HEAD_INCLUDE
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser cannot draw the game (no canvas support).
+		</canvas>
+
+		<noscript>
+			<div class="noscript-wrap">
+				<div class="noscript-card">
+					<h1>The game needs JavaScript</h1>
+					<p>ThriftWalk Mall runs in your browser with JavaScript. Turn it on in your browser settings, then reload this page.</p>
+					<div class="notice-actions">
+						<a class="notice-button secondary" href="/">Back to the site</a>
+					</div>
+				</div>
+			</div>
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="$GODOT_SPLASH_CLASSES" src="$GODOT_SPLASH" alt="ThriftWalk Mall">
+			<div id="status-progress" role="progressbar" aria-label="Loading the game" aria-valuemin="0" aria-valuemax="100">
+				<div id="status-label" aria-hidden="true">
+					<span id="status-text">Loading the mall</span>
+					<span id="status-percent"></span>
+				</div>
+				<div id="status-track" class="is-indeterminate">
+					<div id="status-fill"></div>
+				</div>
+			</div>
+			<div id="status-notice" role="alert"></div>
+		</div>
+
+		<script>
+// Skips shader programs that Godot prepares but never draws with. For every
+// 3D material the engine first compiles a "default" program with every
+// feature on (lightmaps and all kinds of lights at once), then the one it
+// needs (ShaderGLES3::_initialize_version in Godot 4.7; the default was meant
+// as a stand-in while the other compiles, which is still a TODO there). In
+// Chrome on Windows each default takes about a second, half a minute in all
+// on a first visit, with the page frozen. So hand the browser an empty program
+// in its place. A program that is drawn with always switches something off:
+// the first line of `unused` looks for one with nothing switched off. If a
+// later Godot writes its shaders differently, nothing matches and this does
+// nothing. See "Loading time" in the README.
+(function () {
+	if (typeof WebGL2RenderingContext === 'undefined') {
+		return;
+	}
+	const gl = WebGL2RenderingContext.prototype;
+	const shaderSource = gl.shaderSource;
+	const defined = (source, name) => new RegExp('^\\s*#define ' + name + '\\s*$', 'm').test(source);
+	const unused = (source) => defined(source, 'BASE_PASS')
+		&& !/^\s*#define (DISABLE_LIGHT\w*|DISABLE_FOG|USE_LIGHTMAP\w*|USE_ADDITIVE_LIGHTING)\s*$/m.test(source);
+	gl.shaderSource = function (shader, source) {
+		const vertex = this.getShaderParameter(shader, this.SHADER_TYPE) === this.VERTEX_SHADER;
+		if (unused(source)) {
+			source = vertex
+				? '#version 300 es\nvoid main() { gl_Position = vec4(0.0); }'
+				: '#version 300 es\nprecision mediump float;\nout vec4 color;\nvoid main() { color = vec4(0.0); }';
+		}
+		shaderSource.call(this, shader, source);
+	};
+}());
+		</script>
+		<script src="$GODOT_URL"></script>
+		<script>
+const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
+// index.js defines Engine. If it did not load (a dropped connection), say so
+// on the page instead of leaving the splash up forever.
+const engine = typeof Engine === 'function' ? new Engine(GODOT_CONFIG) : null;
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusTrack = document.getElementById('status-track');
+	const statusFill = document.getElementById('status-fill');
+	const statusText = document.getElementById('status-text');
+	const statusPercent = document.getElementById('status-percent');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusOverlay.classList.toggle('is-notice', mode === 'notice');
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function el(tag, className, text) {
+		const node = document.createElement(tag);
+		if (className) {
+			node.className = className;
+		}
+		if (text) {
+			node.textContent = text;
+		}
+		return node;
+	}
+
+	// Fills the error card: a heading, paragraphs, an optional list, and the
+	// way out. Built from text nodes only; nothing is parsed as HTML.
+	function setStatusNotice(notice) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		statusNotice.appendChild(el('h1', '', notice.title));
+		(notice.before || []).forEach((line) => {
+			statusNotice.appendChild(el('p', '', line));
+		});
+		if (notice.items && notice.items.length) {
+			const list = el('ul');
+			notice.items.forEach((item) => {
+				const li = el('li');
+				li.appendChild(el('strong', '', item.name));
+				if (item.hint) {
+					li.appendChild(document.createTextNode(': ' + item.hint));
+				}
+				list.appendChild(li);
+			});
+			statusNotice.appendChild(list);
+		}
+		(notice.after || []).forEach((line) => {
+			statusNotice.appendChild(el('p', '', line));
+		});
+		if (notice.detail) {
+			statusNotice.appendChild(el('p', 'notice-detail', notice.detail));
+		}
+		const actions = el('div', 'notice-actions');
+		if (notice.retry) {
+			const retry = el('button', 'notice-button primary', 'Try again');
+			retry.type = 'button';
+			retry.addEventListener('click', () => window.location.reload());
+			actions.appendChild(retry);
+		}
+		const back = el('a', 'notice-button ' + (notice.retry ? 'secondary' : 'primary'), 'Back to the site');
+		back.href = '/';
+		actions.appendChild(back);
+		statusNotice.appendChild(actions);
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		let detail = 'An unknown error occurred.';
+		if (err instanceof Error) {
+			detail = err.message;
+		} else if (typeof err === 'string') {
+			detail = err;
+		}
+		// Show the card before filling it, so screen readers announce the
+		// alert's text as it arrives.
+		setStatusMode('notice');
+		setStatusNotice({
+			title: 'The game could not start',
+			before: ['Something went wrong while loading the mall. Check your connection and try again.'],
+			detail: detail,
+			retry: true,
+		});
+		initializing = false;
+	}
+
+	// Engine.getMissingFeatures() returns lines like
+	// "WebGL2 - Check web browser configuration and hardware support".
+	const FEATURE_HINTS = {
+		'WebGL2': 'the 3D graphics the mall is drawn with. Turn on hardware acceleration in your browser settings, or try another browser.',
+		'Fetch': 'needed to download the game. Update your browser.',
+		'Secure Context': 'the game must be opened over a secure (https://) connection.',
+	};
+
+	function describeMissing(line) {
+		const cut = line.indexOf(' - ');
+		const name = cut === -1 ? line : line.slice(0, cut);
+		const hint = FEATURE_HINTS[name] || (cut === -1 ? '' : line.slice(cut + 3));
+		return { name: name === 'WebGL2' ? 'WebGL 2' : name, hint: hint };
+	}
+
+	function displayMissingFeatures(missing) {
+		console.error('Missing features:', missing);
+		setStatusMode('notice');
+		setStatusNotice({
+			title: 'Your browser cannot run the game',
+			before: ['It is missing:'],
+			items: missing.map(describeMissing),
+			after: ['An up-to-date Chrome, Edge, Firefox or Safari on a computer, phone or tablet usually works.'],
+			retry: false,
+		});
+		initializing = false;
+	}
+
+	const MB = 1024 * 1024;
+
+	function setProgress(current, total) {
+		if (current > 0 && total > 0) {
+			const pct = Math.min(100, Math.floor((current / total) * 100));
+			const done = current >= total;
+			statusTrack.classList.remove('is-indeterminate');
+			statusFill.style.width = pct + '%';
+			statusText.textContent = done ? 'Starting the game' : 'Loading the mall';
+			statusPercent.textContent = pct + '%';
+			statusProgress.setAttribute('aria-valuenow', String(pct));
+			statusProgress.setAttribute('aria-valuetext', done
+				? 'Starting the game'
+				: pct + '%, ' + Math.round(current / MB) + ' of ' + Math.round(total / MB) + ' MB');
+		} else {
+			statusTrack.classList.add('is-indeterminate');
+			statusFill.style.width = '';
+			statusText.textContent = 'Loading the mall';
+			statusPercent.textContent = '';
+			statusProgress.removeAttribute('aria-valuenow');
+			statusProgress.setAttribute('aria-valuetext', 'Loading the mall');
+		}
+	}
+
+	// The engine never notices a download that breaks off half-way (the
+	// preloader in index.js drops the error), so watch the downloads here.
+	// `fileSizes` names the files the engine asks for before it starts.
+	const STALL_SECONDS = 60;
+	const givingUp = new Map();
+	let downloading = 0;
+	let quietSeconds = 0;
+	let stalled = false;
+
+	function displayDownloadNotice(line) {
+		if (!initializing) {
+			return;
+		}
+		setStatusMode('notice');
+		setStatusNotice({
+			title: 'The download stopped',
+			before: [line],
+			retry: true,
+		});
+	}
+
+	function downloadMoved() {
+		quietSeconds = 0;
+		if (stalled) {
+			stalled = false;
+			setStatusMode('progress');
+		}
+	}
+
+	function downloadBroke(err) {
+		console.error(err);
+		displayDownloadNotice('The connection dropped before the mall finished loading. Check your connection and try again.');
+		initializing = false;
+	}
+
+	// For a request that fails outright, the engine asks again a second later,
+	// a few times. It does not say so when it gives up on its own .wasm file.
+	function requestFailed(file, err) {
+		downloading -= 1;
+		givingUp.set(file, setTimeout(() => {
+			if (initializing) {
+				displayFailureNotice(err);
+			}
+		}, 5000));
+	}
+
+	function watchDownload(file, response) {
+		clearTimeout(givingUp.get(file));
+		downloading += 1;
+		return response.then((result) => {
+			downloadMoved();
+			if (!result.ok) {
+				requestFailed(file, new Error('The game files did not download (' + file + ').'));
+				return result;
+			}
+			const body = result.body;
+			const getReader = body.getReader;
+			body.getReader = function (...options) {
+				const reader = getReader.apply(body, options);
+				const read = reader.read;
+				reader.read = () => read.call(reader).then((chunk) => {
+					downloadMoved();
+					if (chunk.done) {
+						downloading -= 1;
+					}
+					return chunk;
+				}, (err) => {
+					downloading -= 1;
+					downloadBroke(err);
+					throw err;
+				});
+				return reader;
+			};
+			return result;
+		}, (err) => {
+			requestFailed(file, err);
+			throw err;
+		});
+	}
+
+	function watchDownloads() {
+		const pageFetch = window.fetch;
+		window.fetch = function (resource, ...options) {
+			const response = pageFetch.call(window, resource, ...options);
+			return resource in GODOT_CONFIG.fileSizes ? watchDownload(resource, response) : response;
+		};
+		// A connection can also go silent without an error. Counting ticks, not
+		// clock time, leaves out sleep and a busy page; a tab in the background
+		// does not count, nor does the start-up after the downloads. The
+		// download is left running: if it moves again, the bar comes back.
+		const timer = setInterval(() => {
+			if (!initializing) {
+				clearInterval(timer);
+			} else if (downloading === 0 || document.hidden) {
+				quietSeconds = 0;
+			} else if (!stalled) {
+				quietSeconds += 1;
+				if (quietSeconds >= STALL_SECONDS) {
+					stalled = true;
+					displayDownloadNotice('Nothing has arrived for a minute. Check your connection and try again.');
+				}
+			}
+		}, 1000);
+	}
+
+	if (engine === null) {
+		displayFailureNotice(new Error('The game files did not download (index.js).'));
+		return;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			displayMissingFeatures(missing);
+		}
+	} else {
+		setStatusMode('progress');
+		setProgress(0, 0);
+		watchDownloads();
+		engine.startGame({
+			'onProgress': setProgress,
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>

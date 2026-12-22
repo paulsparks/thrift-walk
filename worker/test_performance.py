@@ -79,9 +79,13 @@ class ReconstructionSettingsTests(unittest.TestCase):
             [np.full(1200, 2.0)],
         )
         scene.imgs = [np.ones((1200, 3))]
+        scene.get_im_poses.return_value = [np.eye(4)]
         sparse = SimpleNamespace(sparse_global_alignment=MagicMock(return_value=scene))
+        clean = MagicMock(return_value=[np.full(1200, 2.0)])
         modules = {
+            "dust3r.cloud_opt.base_opt": SimpleNamespace(clean_pointcloud=clean),
             "dust3r.utils.device": SimpleNamespace(to_numpy=lambda value: value),
+            "dust3r.utils.geometry": SimpleNamespace(inv=lambda poses: poses),
             "dust3r.utils.image": SimpleNamespace(
                 load_images=MagicMock(return_value=[])
             ),
@@ -97,15 +101,63 @@ class ReconstructionSettingsTests(unittest.TestCase):
                 patch.dict(os.environ, {"SCAN_SUBSAMPLE": str(stride)}),
                 patch.dict("sys.modules", modules),
                 patch.object(pipeline, "load_model"),
+                patch.object(pipeline, "check_camera_spread"),
                 patch.object(pipeline, "_alignment_progress"),
+                patch.object(pipeline, "_fast_matching"),
             ):
-                pipeline.reconstruct_point_cloud(["a", "b", "c"], Path(tmp), "cpu")
+                cameras = []
+                points, _ = pipeline.reconstruct_point_cloud(
+                    ["a", "b", "c"], Path(tmp), "cpu", viewpoints=cameras
+                )
+                # One camera position per returned point, for the mesher.
+                self.assertEqual(cameras[0].shape, points.shape)
                 self.assertEqual(
                     sparse.sparse_global_alignment.call_args.kwargs["subsample"], stride
                 )
+                # The cleaning MASt3R would do is done by the pipeline, which
+                # keeps the confidences from before it for the mesher.
                 scene.get_dense_pts3d.assert_called_with(
-                    clean_depth=True, subsample=stride
+                    clean_depth=False, subsample=stride
                 )
+                self.assertIs(
+                    clean.call_args.args[0], scene.get_dense_pts3d.return_value[2]
+                )
+
+    def test_alignment_finds_scipy_distance(self):
+        import scipy.cluster.hierarchy as hierarchy
+        import scipy.spatial.distance
+
+        before = hierarchy.__dict__.get("distance")
+        hierarchy.__dict__.pop("distance", None)
+        try:
+            # As SciPy 1.18 has it: MASt3R would fail on this name.
+            self.assertFalse(hasattr(hierarchy, "distance"))
+            pipeline._restore_hierarchy_distance()
+            self.assertIs(hierarchy.distance, scipy.spatial.distance)
+            square = np.array([[0.0, 1.0], [1.0, 0.0]])
+            self.assertEqual(hierarchy.distance.squareform(square).tolist(), [1.0])
+        finally:
+            hierarchy.__dict__.pop("distance", None)
+            if before is not None:
+                hierarchy.distance = before
+
+    def test_photos_from_one_side_fail_the_scan(self):
+        def looking(degrees):
+            # A camera on a circle around the origin, looking at it.
+            angle = np.radians(degrees)
+            pose = np.eye(4)
+            forward = -np.array([np.sin(angle), 0.0, np.cos(angle)])
+            right = np.cross([0.0, 1.0, 0.0], forward)
+            pose[:3, 0], pose[:3, 1], pose[:3, 2] = right, [0.0, 1.0, 0.0], forward
+            pose[:3, 3] = -forward
+            return pose
+
+        # All the way round, and a narrow arc: both go on.
+        pipeline.check_camera_spread([looking(d) for d in range(0, 360, 40)])
+        pipeline.check_camera_spread([looking(d) for d in (0, 8, 16)])
+        # Every photo from the same side: the player is told to take them again.
+        with self.assertRaisesRegex(RuntimeError, "same side"):
+            pipeline.check_camera_spread([looking(d) for d in (0, 2, 4)])
 
     def test_unsupported_stride_is_rejected(self):
         with patch.dict(os.environ, {"SCAN_SUBSAMPLE": "3"}):
@@ -114,6 +166,11 @@ class ReconstructionSettingsTests(unittest.TestCase):
 
 
 class TimingTests(unittest.TestCase):
+    def test_reconstruction_stage_times_the_reconstruction(self):
+        # timed() wraps with functools.wraps, which leaves __wrapped__ behind.
+        self.assertTrue(hasattr(pipeline.reconstruct_point_cloud, "__wrapped__"))
+        self.assertFalse(hasattr(pipeline._restore_hierarchy_distance, "__wrapped__"))
+
     def test_failure_is_logged_without_swallowing_error(self):
         with self.assertLogs("pipeline", level="INFO") as logs:
             with self.assertRaisesRegex(ValueError, "broken"):
@@ -124,9 +181,48 @@ class TimingTests(unittest.TestCase):
         self.assertIn('"cpu_seconds":', logs.output[0])
 
 
+class InputTests(unittest.TestCase):
+    def test_unreadable_photo_is_named_by_position_not_path(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            good = folder / "01.jpg"
+            Image.new("RGB", (8, 8)).save(good)
+            broken = folder / "02.jpg"
+            broken.write_bytes(b"not a photo")
+            with self.assertLogs("pipeline", level="WARNING"):
+                with self.assertRaisesRegex(ValueError, "Photo 2 could not be read") as raised:
+                    pipeline.prepare_images([good, broken], folder / "work")
+            self.assertNotIn(tmp, str(raised.exception))
+
+
+class ScratchTests(unittest.TestCase):
+    def test_each_run_has_its_own_scratch_folder_and_removes_only_that(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            # Left behind by an earlier run that was killed, or still in use.
+            (job / "work").mkdir(parents=True)
+            used = []
+
+            def prepare(_paths, work_dir):
+                used.append(work_dir.parent)
+                self.assertTrue(work_dir.parent.is_dir())
+                raise ValueError("stop")
+
+            with patch.object(pipeline, "prepare_images", side_effect=prepare):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        pipeline.run_pipeline(["a", "b", "c"], job / "model.glb")
+            self.assertEqual(len(set(used)), 2)
+            self.assertNotIn(job / "work", used)
+            self.assertTrue((job / "work").is_dir())
+            self.assertFalse(any(folder.exists() for folder in used))
+
+
 class MeshDetailTests(unittest.TestCase):
-    def test_wheel_sized_opening_is_not_patched(self):
-        # Square frame: inner opening occupies 20% of the model diagonal.
+    def test_every_rim_is_capped_whatever_its_size(self):
+        # A flat square frame has two rims: its opening and its outer edge.
         vertices = np.array(
             [
                 [-1, -1, 0],
@@ -144,21 +240,9 @@ class MeshDetailTests(unittest.TestCase):
             + [[i, 4 + (i + 1) % 4, 4 + i] for i in range(4)]
         )
         colors = np.ones_like(vertices)
-        _, retained, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(retained), 8)
-        _, filled, _ = pipeline._close_holes(
-            vertices, triangles, colors, max_fraction=0.5
-        )
-        self.assertEqual(len(filled), 12)  # old policy sealed the opening
-
-        # A similarly sized boundary wrapping over a corner should be closed.
-        vertices[4:, :2] *= 0.8
-        vertices[4:, 2] = [0.08, -0.08, 0.08, -0.08]
-        _, corner, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(corner), 12)
-        vertices[4:] *= 3
-        _, large, _ = pipeline._close_holes(vertices, triangles, colors)
-        self.assertEqual(len(large), 8)
+        sealed_vertices, sealed, _ = pipeline._close_holes(vertices, triangles, colors)
+        self.assertEqual(len(sealed), 16)
+        self.assertEqual(pipeline._rim_loops(sealed, len(sealed_vertices)), [])
 
 
 if __name__ == "__main__":

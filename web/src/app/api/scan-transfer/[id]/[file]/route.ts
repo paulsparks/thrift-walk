@@ -51,8 +51,12 @@ export async function GET(req: Request, ctx: Context) {
                 "Cache-Control": "no-store",
             },
         });
-    } catch {
-        return new Response(null, { status: 404 });
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT")
+            return new Response(null, { status: 404 });
+        // The cloud worker tries again after a 503, but not after a 404.
+        console.error("Could not send a scan photo", err);
+        return new Response(null, { status: 503 });
     }
 }
 

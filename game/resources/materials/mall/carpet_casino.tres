@@ -1,0 +1,9 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[ext_resource type="Texture2D" path="res://resources/textures/mall/casino_carpet.png" id="1"]
+
+[resource]
+resource_name = "carpet_casino"
+albedo_texture = ExtResource("1")
+uv1_scale = Vector3(0.27778, 0.27778, 0.27778)
+texture_filter = 5

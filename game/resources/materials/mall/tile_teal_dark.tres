@@ -1,0 +1,16 @@
+[gd_resource type="StandardMaterial3D" format=3]
+
+[ext_resource type="Texture2D" path="res://resources/textures/mall/tile_albedo.png" id="1"]
+[ext_resource type="Texture2D" path="res://resources/textures/mall/tile_normal.png" id="2"]
+[ext_resource type="Texture2D" path="res://resources/textures/mall/tile_roughness.png" id="3"]
+
+[resource]
+resource_name = "tile_teal_dark"
+albedo_color = Color(0.05294, 0.42235, 0.39765, 1)
+albedo_texture = ExtResource("1")
+roughness = 1
+normal_enabled = true
+normal_texture = ExtResource("2")
+uv1_scale = Vector3(0.83333, 0.83333, 0.83333)
+roughness_texture = ExtResource("3")
+texture_filter = 5

@@ -49,7 +49,37 @@ SCAN_TRANSFER_SECRET=<output of openssl rand -hex 32>
 
 For the in-checkout layout, use `COMPOSE_FILE=docker-compose.yaml:deploy/runpod/compose.yaml`. Keeping the file list in the env file applies the same services to startup, updates, backups, and maintenance. Set `PUBLIC_ORIGIN` to the **production HTTPS origin** for the dispatcher. The GPU handler uses the signed URLs supplied in each job and needs no origin environment variable. Runpod must be able to reach the signed transfer URLs through your ingress without an interactive login. See the [worker deployment guide](runpod/README.md) for GPU image updates. A website deployment does not require publishing a GPU image.
 
-Optional env settings include `DATABASE_DIR`, `IMAGES_DIR`, and `SCANS_DIR` for existing absolute bind paths. Create those exact directories first. For password recovery configure `RESET_EMAIL_WEBHOOK_URL` and `RESET_EMAIL_WEBHOOK_SECRET` for a service that delivers the email. Google sign-in uses `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and the callback `https://market.example.com/api/auth/callback/google`.
+Optional env settings include `DATABASE_DIR`, `IMAGES_DIR`, and `SCANS_DIR` for existing absolute bind paths. Create those exact directories first. For password recovery configure `RESET_EMAIL_WEBHOOK_URL` and `RESET_EMAIL_WEBHOOK_SECRET` for a service that delivers the email. Leave `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` empty: the site has no Google sign-in button, so setting them changes nothing for members.
+
+The contact details the website shows (footer, Contact page, scan FAQ, Terms and Privacy) are settings, not code: `SITE_DISCORD_URL` is the community Discord invite (an `https://` link) and `SITE_CONTACT_EMAIL` is the address for support, privacy and legal requests. `configure.sh` writes both into a new `.env.production`; on a server set up before they existed, add the two lines yourself. `SITE_CONTACT_EMAIL` is required: Terms and Privacy tell people to use it for privacy and legal requests, so Compose refuses to start without it. Change either one and restart the `web` service (`docker compose --env-file .env.production up -d web`): no rebuild is needed, because the pages read them on each request. Leave `SITE_DISCORD_URL` empty and the site leaves the Discord link out.
+
+The site sends its own email through an SMTP server: the welcome email each address gets once when it joins the mailing list, the link that confirms rejoining it after unsubscribing, and password reset links when `RESET_EMAIL_WEBHOOK_URL` is empty (the webhook wins when both are set). With `SMTP_HOST` empty nothing is sent: signups still work, the welcome email waits until a later signup of that address, an address that unsubscribed can't rejoin, and the sign-in page offers the contact details instead of password recovery. The settings, read on every send:
+
+- `SMTP_HOST`: the server, such as `smtp.gmail.com`.
+- `SMTP_PORT`: `587` (STARTTLS, the default) or `465` (TLS from the start).
+- `SMTP_SECURE`: `true` for a TLS-only port other than 465; leave it empty otherwise.
+- `SMTP_USER` and `SMTP_PASS`: the login. With a login, the connection must be encrypted or nothing is sent.
+- `EMAIL_FROM`: the sender, such as `ThriftWalk <address>`; it falls back to `SMTP_USER`.
+- `EMAIL_DAILY_LIMIT`: how many emails the site sends itself in a day, 240 when empty. Keep it under half of what the provider allows a day (Gmail: about 500), because the site's day and the provider's can overlap. Mailing list email may use half of it and password resets for accounts not yet approved a tenth, so approved members can always reset their password. Each account also gets at most 3 reset emails an hour. A reset over a limit is dropped without telling the person asking (the web log says why); a welcome email over the limit waits for a later signup.
+
+To send through the team's Gmail account, thriftwalkcap@gmail.com:
+
+1. Sign in to that Google account and turn on 2-Step Verification (Google Account → Security). Google only offers app passwords on accounts that have it.
+2. Create an app password at https://myaccount.google.com/apppasswords (name it ThriftWalk). Google shows 16 letters once; copy them without the spaces.
+3. Put these lines in `.env.production` (`configure.sh` writes empty ones on a new install; add them yourself on an older server):
+
+   ```dotenv
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=587
+   SMTP_USER=thriftwalkcap@gmail.com
+   SMTP_PASS=<the 16-letter app password>
+   EMAIL_FROM='ThriftWalk <thriftwalkcap@gmail.com>'
+   ```
+
+4. Restart the web service: `docker compose --env-file .env.production up -d web`.
+5. Check it: an administrator opens **/admin/newsletter** and presses **Send me a test**, which emails the welcome email to their own account's address. If it fails, the web log (`docker compose --env-file .env.production logs web`) has a line starting `email: sending by smtp failed` with the error code.
+
+Gmail sends as the account itself, so `EMAIL_FROM` must use the same address (or an alias added to that Gmail account). A personal Gmail account can send only a few hundred messages a day: plenty for welcome emails and password resets, not for emailing a large list at once. For that, use a mail service with its own SMTP settings. Revoking the app password in the Google account stops the site's email at once.
 
 ### Start and check
 
@@ -94,11 +124,44 @@ For cloud scans, upload 3–20 photos as an approved user. Check that the job co
 
 1. Record the running source revision and image IDs (`dc images`), the Compose files, bind paths, and project name. Preserve any locally customized Caddyfile or Compose settings. For older in-checkout deployments add `THRIFT_SOURCE_DIR=.` to the existing env file. Keep existing credentials, especially the database password. Changing its env value alone does not change the PostgreSQL role password.
 2. Drain pending and processing scans before maintenance. Pause new uploads and check the queue in PostgreSQL with `SELECT status, count(*) FROM scan_job GROUP BY status;`. When moving from a local worker or another host, copy the entire previous scan root to the configured scan bind path, preserving per-job directories. Stop the old worker before starting the dispatcher. If old data lives in named volumes, restore it into the target bind paths first.
-3. Take a consistent backup as described below. Fetch the desired release in the source checkout and run `git lfs pull`. In a separate deployment directory, merge the release’s `thrift-walk/docker-compose.yaml` into the active parent `docker-compose.yaml`. Compare the checkout’s `deploy/Caddyfile` with your active `config/Caddyfile`. In particular, the web health probe must send its service credential. Add the overlay/env settings above when enabling Runpod. Create the scan directory and set ownership and permissions as in the fresh install.
+3. Take a consistent backup as described below. Fetch the desired release in the source checkout and run `git lfs pull`. In a separate deployment directory, merge the release’s `thrift-walk/docker-compose.yaml` into the active parent `docker-compose.yaml`. Compare the checkout’s `deploy/Caddyfile` with your active `config/Caddyfile`, and carry over its security `header` block (HSTS, `nosniff`, frame protection) and the two `request_body` limits at the top of the last `handle` block (215MB for the scan and stall image uploads, 1MiB for every other request to the web app); `configure.sh` never replaces an existing copy. Carry over its `@game_assets` block too: with the old one Caddy marks the game's files `no-cache`, and returning players ask for each of them again. Without the limits Caddy passes request bodies of any size to the web app. After editing it, run `dc restart caddy`, not `caddy reload`: Compose mounts that one file, and many editors (and `sed -i`) save by writing a new file in its place, which a running container never sees, so a reload would quietly load the old settings. Check `dc logs --tail=20 caddy` for errors after the restart. In particular, the web health probe must send its service credential. Add the overlay/env settings above when enabling Runpod. Create the scan directory and set ownership and permissions as in the fresh install.
 4. Run `dc config -q`, check `dc config --services`, then `dc build`. A failed build leaves the running containers in place. For cutover, stop the app services as in the backup procedure, take a final consistent backup if writes resumed, then run `dc up -d --wait --wait-timeout 300` and repeat the acceptance checks. PostgreSQL migrations run automatically. Existing non-admin users need approval after this upgrade.
 5. If startup fails, inspect `dc ps -a` and `dc logs --tail=100 migrate web game caddy` plus dispatcher logs. Preserve failed migration details. For rollback use the matching previous source/configuration and images. If the old app is incompatible with a migrated schema, restore the pre-upgrade database and files to fresh paths before restarting it. Retain the original paths through verification.
 
-Ordinary `dc down` and recreation preserve host data and named volumes. `down -v` removes Caddy’s certificate/config volumes. Keep PostgreSQL on major version 18 until a planned major upgrade. Run `dc run --rm cleanup` periodically to remove old unattached marketplace images and expired rate-limit buckets. Keep one game server and one dispatcher per database.
+Ordinary `dc down` and recreation preserve host data and named volumes. `down -v` removes Caddy’s certificate/config volumes. Keep PostgreSQL on major version 18 until a planned major upgrade. Run `dc run --rm cleanup` periodically to remove old unattached marketplace images, expired rate-limit buckets, expired sessions, and request receipts and called-off bet markers older than a day. The deployment does not schedule it: add it to the host's cron or a systemd timer. Every service keeps at most 5 log files of 20 MB (the `x-logging` block in `docker-compose.yaml`); containers created before that block existed only take it up after `dc up -d --force-recreate`. Keep one game server and one dispatcher per database.
+
+### Delete a member's account
+
+When a member asks for their account to be deleted, look it up by its exact email. This only prints the account and what would be deleted:
+
+```sh
+dc run --rm cleanup pnpm run account:delete --email member@example.com
+```
+
+Check that it is the right account, then delete it with the ID that was printed:
+
+```sh
+dc run --rm cleanup pnpm run account:delete --id the-printed-id --confirm
+```
+
+This removes the account with its stores, items, scans, pictures, wishlist and tokens, including the files on disk. It cannot be undone, and older backups still contain the account. If it stops while removing files, run the second command again to finish. The member's own mailing list address stays on file as unsubscribed. On a development machine, run `pnpm-s account:delete` with the same options from `web/`.
+
+### Turn an older scan
+
+Scans finished before new scans faced their first photo keep the turn they were given. `worker/orient.py` turns them, but it needs the worker's Python packages and Blender, which this server and its images do not have. Run it on a development machine (inside `devenv shell`, see the main README) on a copy of the scan's folder, then copy the result back. With the Runpod overlay enabled, from the deployment directory, copy the folder out:
+
+```sh
+scan="the scan's id"
+dc run --rm --no-deps -T --entrypoint tar web -C /data/scans -czf - "$scan" > "scan-$scan.tgz"
+```
+
+On the development machine, unpack it, run `python orient.py --turn 90 /path/to/<id>` from `worker/` (the docstring in `worker/orient.py` explains the angle), look at the new `preview.png`, then pack the folder again with `tar -czf scan-<id>-turned.tgz -C /path/to <id>`. Back on the server, unpack it through the web container, which writes the files as the containers' user (1000:1000) so the web app and dispatcher can still read them:
+
+```sh
+dc run --rm --no-deps -T --entrypoint tar web -C /data/scans -xzf - < "scan-$scan-turned.tgz"
+```
+
+The script keeps the originals as `model.before-turn.glb` and `preview.before-turn.png` in the same folder; copy those back over `model.glb` and `preview.png` to undo. Players see the turned model the next time the game loads it.
 
 ## Backup and restore
 

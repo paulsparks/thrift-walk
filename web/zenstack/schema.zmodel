@@ -30,6 +30,13 @@ model User {
     images        ImageAsset[]
     marketRequests MarketRequest[]
     scanJobs      ScanJob[]
+    scanCompletions ScanCompletion[]
+    stallClaim    StallClaim?
+    tokenAccount  TokenAccount?
+    tokenLedger   TokenLedgerEntry[]
+    casinoBets    CasinoBet[]
+    casinoVoids   CasinoVoidMarker[]
+    newsletterSignups NewsletterSubscriber[]
 
     @@map('user')
     @@allow('read', auth().id == id)
@@ -39,6 +46,37 @@ model User {
 model ApprovalCode {
     code String @id
     @@map("approval_code")
+}
+
+// Addresses on the mailing list the footer's "Join the market" form signs up
+// to, so the team can email product updates. `email` is stored trimmed and
+// lower-cased, so it is unique however it was typed. Only a link sent to the
+// address itself clears `unsubscribedAt`; signing up again does not.
+// `unsubscribeToken` (32 random bytes, base64url) goes in every email's
+// unsubscribe link; it is looked up by its SHA-256 (an index in
+// migration 20261218000000_newsletter), so how long a lookup takes says nothing
+// about which tokens exist. `userId` is the member who added the address. A row
+// stays when an account is deleted: `userId` is cleared, and the deleted
+// account's own address is marked as unsubscribed (a trigger in migration
+// 20261218030000_newsletter_keeps_opt_outs). `welcomeSentAt` is when the one
+// welcome email went to the address (migration
+// 20261218010000_newsletter_welcome); other emails to the list are sent by hand.
+// Written only by web/src/lib/newsletter.ts on the internal client.
+// Internal service state: no access policies permit client reads or writes.
+model NewsletterSubscriber {
+    id               String    @id @default(cuid())
+    email            String    @unique
+    createdAt        DateTime  @default(now())
+    unsubscribedAt   DateTime?
+    welcomeSentAt    DateTime?
+    unsubscribeToken String    @unique
+    userId           String?
+    // The member who added the address. The row outlives that account, so an
+    // address that left the list stays off it (and is never welcomed twice).
+    user             User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+    @@index([userId])
+    @@map('newsletter_subscriber')
 }
 
 model Session {
@@ -103,8 +141,11 @@ model Item {
     scanJobId String?
     scanJob ScanJob? @relation(fields: [scanJobId], references: [id], onDelete: Restrict)
     @@index([scanJobId])
+    @@index([storeId])
+    @@index([imageAssetId])
     externalUrl String?
     placement ItemPlacement?
+    stallLayout StallLayoutItem?
 
     @@map('item')
     @@allow('read', auth() != null)
@@ -119,6 +160,7 @@ model WishlistItem {
     createdAt DateTime @default(now())
 
     @@unique([userId, itemId])
+    @@index([itemId])
     @@map('wishlist_item')
     @@allow('create', auth().id == userId)
     @@allow('read,delete', auth().id == userId)
@@ -134,6 +176,8 @@ model Store {
     createdAt DateTime @default(now())
     updatedAt DateTime @default(now()) @updatedAt
     items Item[]
+    stallClaims StallClaim[]
+    stallLayout StallLayoutItem[]
     @@index([ownerId])
     @@map('store')
     @@allow('read', auth().id == ownerId)
@@ -149,6 +193,7 @@ model ImageAsset {
     size Int
     createdAt DateTime @default(now())
     items Item[]
+    @@index([ownerId])
     @@map('image_asset')
     @@allow('read', auth().id == ownerId)
 }
@@ -167,6 +212,41 @@ model ItemPlacement {
     updatedAt DateTime @default(now()) @updatedAt
     @@map('item_placement')
     @@allow('read', auth() != null)
+}
+
+// Who holds each market stall in the game, and which of their stores it shows.
+// The primary key allows one holder per stall; the unique userId allows one
+// stall per player. Rows are written only by the stall procedures below, and
+// removed when the player gives the stall up or leaves the game.
+// Internal service state: no access policies permit client reads or writes.
+model StallClaim {
+    stallId String @id
+    userId String @unique
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    storeId String
+    store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+    createdAt DateTime @default(now())
+    @@index([storeId])
+    @@map('stall_claim')
+}
+
+// How a store's stall was arranged when it was last given up: one row per item
+// that was on display. Claiming a stall for the store puts those items back.
+// `surface` is the surface within a stall ("table-left", "wall-back"), without
+// the stall number, so a layout fits whichever stall the store opens in next.
+// Internal service state: no access policies permit client reads or writes.
+model StallLayoutItem {
+    itemId String @id
+    item Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+    storeId String
+    store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+    surface String
+    x Float
+    y Float
+    z Float
+    yaw Float
+    @@index([storeId])
+    @@map('stall_layout_item')
 }
 
 // Internal service state: no access policies permit client reads or writes.
@@ -198,6 +278,92 @@ model WorldRevision {
     id String @id
     revision BigInt @default(0)
     @@map('world_revision')
+}
+
+// Tokens are play money: a player gets some for joining the game each day and
+// can win or lose them in the casino. They cannot be bought, sold, cashed out
+// or passed to another player, so nothing here ever moves tokens between users.
+//
+// One row per player who has ever held tokens. `balance` is what they can
+// spend; `lifetimeEarned` is everything they have been given or have won, and
+// never goes down. Rows change only through the token procedures below
+// (web/src/lib/tokens/procedures.ts), which add a TokenLedgerEntry each time.
+// Internal service state: no access policies permit client reads or writes.
+model TokenAccount {
+    userId String @id
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    balance Int @default(0)
+    lifetimeEarned Int @default(0)
+    createdAt DateTime @default(now())
+    updatedAt DateTime @default(now()) @updatedAt
+    @@map('token_account')
+}
+
+// Every change to a token balance, one row each, never edited afterwards.
+// `amount` is what was added to the balance (negative when tokens were spent)
+// and `earned` how much of it counted towards lifetimeEarned.
+// `grantDay` is set only on the daily grant: the calendar day in US Eastern
+// time ('2026-12-09') it was for. Its unique index is what makes the grant
+// happen once a day however many times a player joins at once.
+// `requestKey` is the caller's ID for a spend or a win. Its unique index makes
+// a repeated request (a retry after a lost reply) change the balance once.
+// Internal service state: no access policies permit client reads or writes.
+model TokenLedgerEntry {
+    id String @id
+    userId String
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    amount Int
+    earned Int @default(0)
+    reason String
+    balanceAfter Int
+    grantDay String?
+    requestKey String?
+    createdAt DateTime @default(now())
+    @@unique([userId, grantDay])
+    @@unique([userId, requestKey])
+    @@index([userId, createdAt])
+    @@map('token_ledger')
+}
+
+// A casino bet the game server has taken tokens for and not yet settled.
+// The game server keeps a round's bets in memory, so if it stops in the middle
+// of a round it forgets them; these rows are how the tokens find their way
+// back. A row is written in the same transaction as the bet's debit (its
+// `requestKey` is that debit's) and deleted when the bet is settled: paid as
+// a win, closed as a loss, or refunded. Whatever is still here when the game
+// server next starts belongs to a round that never finished, and is refunded.
+// `round` is the game server's name for the spin the bet rides on: every bet
+// on one roulette spin shares it, and a slot machine spin has one of its own.
+// Internal service state: no access policies permit client reads or writes.
+model CasinoBet {
+    userId String
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    requestKey String
+    amount Int
+    round String
+    createdAt DateTime @default(now())
+    @@id([userId, requestKey])
+    @@index([round])
+    @@index([userId, round])
+    @@map('casino_bet')
+}
+
+// A bet the game server called off (casinoVoid) when there was no open bet
+// under its key: the debit may not have reached the database yet. A debit
+// with this key that arrives afterwards is refused (BET_VOIDED), so tokens
+// are never taken for a bet already answered "nothing to give back".
+// `requestKey` is the key the bet's debit was sent with. A debit arrives
+// within seconds of being sent, so rows older than a day are deleted by the
+// cleanup job (cleanupMedia in web/src/lib/market/media.ts).
+// Internal service state: no access policies permit client reads or writes.
+model CasinoVoidMarker {
+    userId String
+    user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    requestKey String
+    createdAt DateTime @default(now())
+    @@id([userId, requestKey])
+    @@index([createdAt])
+    @@map('casino_void')
 }
 
 // Internal application procedures, exposed only by authenticated /api/market adapters.
@@ -234,6 +400,26 @@ type MarketAdmission {
 type MarketWorld {
     revision String
     placements MarketFrame[]
+    stalls MarketStall[]
+}
+// A claimed stall. Players are told which stall is theirs (mine, storeId);
+// only the game server is told who holds the others (userId).
+type MarketStall {
+    stallId String
+    storeName String
+    mine Boolean?
+    storeId String?
+    userId String?
+}
+// `restored` is how many items the store's saved layout put back on display.
+type MarketStallClaim {
+    stallId String
+    storeId String
+    storeName String
+    restored Int
+}
+type MarketStallRelease {
+    stallId String?
 }
 procedure marketStores(): MarketStores
 mutation procedure marketCreateStore(name: String, receipt: MarketReceipt): MarketStore
@@ -245,10 +431,65 @@ procedure marketWishlist(itemId: String): MarketSaved
 mutation procedure marketSetWishlist(itemId: String, saved: Boolean, receipt: MarketReceipt): MarketSaved
 mutation procedure marketIssueTicket(): MarketTicket
 procedure marketWorld(): MarketWorld
+procedure marketServerWorld(): MarketWorld
+mutation procedure marketClaimStall(sessionId: String, stallId: String, storeId: String, receipt: MarketReceipt): MarketStallClaim
+mutation procedure marketReleaseStall(sessionId: String, receipt: MarketReceipt): MarketStallRelease
+mutation procedure marketReleaseAbsent(userId: String): MarketStallRelease
 mutation procedure marketRedeemTicket(ticket: String, worldId: String): MarketAdmission
 procedure marketValidateSession(sessionId: String): MarketIdentity
 mutation procedure marketPlace(sessionId: String, itemId: String, worldId: String, surfaceId: String, x: Float, y: Float, z: Float, yaw: Float, receipt: MarketReceipt): Json
 mutation procedure marketRemove(sessionId: String, itemId: String, placementId: String, revision: Int, receipt: MarketReceipt): MarketId
+
+// Token procedures, exposed only to the game server (/api/market/server/token-*).
+// `granted` is how many tokens the daily grant just added (0 if the player
+// already had today's). `replayed` marks a request that had already been
+// applied: the balance was not changed again.
+type TokenBalance {
+    balance Int
+    lifetimeEarned Int
+}
+type TokenJoin {
+    balance Int
+    lifetimeEarned Int
+    granted Int
+    day String
+}
+type TokenChange {
+    balance Int
+    lifetimeEarned Int
+    amount Int
+    replayed Boolean
+}
+mutation procedure tokenJoin(sessionId: String): TokenJoin
+procedure tokenBalance(userId: String): TokenBalance
+// `round` on a debit records the bet as open (CasinoBet) until it is settled;
+// on a credit it settles the player's open bets in that round.
+mutation procedure tokenDebit(sessionId: String, amount: Int, reason: String, requestKey: String, round: String?): TokenChange
+mutation procedure tokenCredit(userId: String, amount: Int, earned: Int?, reason: String, requestKey: String, round: String?): TokenChange
+
+// Settling open casino bets without a win, exposed only to the game server
+// (/api/market/server/casino-*). `refunded` is how many tokens went back.
+type CasinoVoid {
+    refunded Int
+    balance Int
+    lifetimeEarned Int
+}
+type CasinoClosed {
+    closed Int
+}
+type CasinoPlayerRefund {
+    playerId String
+    amount Int
+    balance Int
+    lifetimeEarned Int
+}
+type CasinoRefunds {
+    bets Int
+    refunded CasinoPlayerRefund[]
+}
+mutation procedure casinoVoid(userId: String, requestKey: String): CasinoVoid
+mutation procedure casinoClose(round: String): CasinoClosed
+mutation procedure casinoRefund(round: String?): CasinoRefunds
 
 type MarketFrame {
     id String
@@ -295,8 +536,28 @@ model ScanJob {
     createdAt  DateTime   @default(now())
     updatedAt  DateTime   @default(now()) @updatedAt
 
+    @@index([ownerId])
     @@map('scan_job')
     @@allow('read', auth().id == ownerId)
+}
+
+// One row for each scan that has ever reached Completed, kept after the scan is
+// deleted: a player's level counts every scan they have finished, so deleting
+// one must not lower it. `scanJobId` has no relation to ScanJob for that
+// reason; as the primary key it makes a scan count once however many times it
+// is marked Completed. Rows are written only by the database, by a trigger on
+// scan_job (migration 20261213000000_scan_completions), because the worker and
+// the dispatcher mark scans Completed in plain SQL. Nothing deletes them.
+// There are no create/update/delete policies: a player can only read their own.
+model ScanCompletion {
+    scanJobId   String   @id
+    userId      String
+    user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+    completedAt DateTime @default(now())
+
+    @@index([userId])
+    @@map('scan_completion')
+    @@allow('read', auth().id == userId)
 }
 
 // Internal dispatcher journal. No client read/write policies.

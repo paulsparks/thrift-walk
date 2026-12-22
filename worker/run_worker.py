@@ -21,6 +21,7 @@ import json
 import logging
 import multiprocessing
 import os
+import shutil
 import signal
 import sys
 import time
@@ -30,14 +31,19 @@ import psycopg
 import redis
 
 import scan_jobs
+from diagnostics import ScanError
 from pipeline import run_pipeline
 from preview import generate_preview
-from scan_jobs import JOB_ID, complete, postgres_url, remove_job_folders
+from scan_jobs import JOB_ID, complete, remove_job_folders
 
 # Must match SCAN_QUEUE in web/src/lib/scan-config.ts
 QUEUE = "scan:jobs"
 POP_TIMEOUT_SECONDS = 5
 EXECUTION_TIMEOUT_SECONDS = 300
+# Shown for any failure that is not a ScanError; the log has the details.
+GENERAL_FAILURE = (
+    "Something went wrong while building the model. Please try a new scan."
+)
 
 # Failed scans are removed after this many days (0 keeps them until the user
 # deletes them). Finished models are never expired automatically.
@@ -46,6 +52,11 @@ FAILED_RETENTION_DAYS = int(os.environ.get("SCAN_FAILED_RETENTION_DAYS", "7"))
 # after this long. Left alone it would count against the user's active limit.
 ABANDONED_UPLOAD_HOURS = 1
 CLEANUP_INTERVAL_SECONDS = 3600
+# Held for as long as the worker is connected, so a second worker (or the
+# Runpod dispatcher, which takes the same lock) waits instead of re-queueing
+# and running the scans this one is working on. Same as runpod_dispatcher.LOCK_ID.
+LOCK_ID = 684391572
+LOCK_RETRY_SECONDS = 30
 
 log = logging.getLogger("worker")
 
@@ -67,12 +78,16 @@ def require_env(name: str) -> str:
 
 
 def claim(conn: psycopg.Connection, job_id: str) -> list[str] | None:
-    """Atomically move Pending -> Processing. None if it isn't ours to run."""
+    """Atomically move Pending -> Processing. None if it isn't ours to run.
+
+    A job whose imagePaths is still NULL is mid-upload: the web app queues it
+    again once its photos are saved.
+    """
     row = conn.execute(
         """
         UPDATE scan_job
         SET status = 'Processing', progress = 1, error = NULL, "updatedAt" = now()
-        WHERE id = %s AND status = 'Pending'
+        WHERE id = %s AND status = 'Pending' AND "imagePaths" IS NOT NULL
         RETURNING "imagePaths"
         """,
         (job_id,),
@@ -117,7 +132,7 @@ def expire_stale(conn: psycopg.Connection, storage_root: Path) -> None:
         """
         DELETE FROM scan_job
         WHERE status = 'Pending'
-          AND cardinality("imagePaths") = 0
+          AND coalesce(cardinality("imagePaths"), 0) = 0
           AND "createdAt" < now() - make_interval(hours => %s)
         RETURNING id
         """,
@@ -190,7 +205,11 @@ def reconstruct(photos, model, channel):
         run_pipeline(photos, model, report=lambda p: channel.send(("progress", p)))
         generate_preview(model)
         channel.send(("done", None))
+    except ScanError as exc:
+        channel.send(("scan_error", str(exc)))
     except Exception as exc:
+        # The traceback does not reach the parent process, so log it here.
+        log.exception("Reconstruction failed")
         channel.send(("error", f"{type(exc).__name__}: {exc}"))
     finally:
         channel.close()
@@ -211,7 +230,10 @@ def run_supervised(conn, job_id, photos, model):
             if not row or row[0] != "Processing":
                 raise ScanCancelled()
             if time.monotonic() - started > EXECUTION_TIMEOUT_SECONDS:
-                raise TimeoutError("Scan exceeded the 5-minute processing limit")
+                raise ScanError(
+                    "The scan took longer than 5 minutes and was stopped. "
+                    "Please try a new scan with fewer photos."
+                )
             if receiver.poll(1):
                 try:
                     kind, value = receiver.recv()
@@ -219,6 +241,8 @@ def run_supervised(conn, job_id, photos, model):
                     raise RuntimeError("Scan process exited without a result") from None
                 if kind == "done":
                     return
+                if kind == "scan_error":
+                    raise ScanError(value)
                 if kind == "error":
                     raise RuntimeError(value)
                 set_progress(conn, job_id, value)
@@ -233,6 +257,17 @@ def run_supervised(conn, job_id, photos, model):
                 child.kill()  # canceled before the child called setsid()
         child.join()
         receiver.close()
+
+
+def remove_scratch(job_dir: Path) -> None:
+    """Delete run_pipeline's scratch folders (work-*).
+
+    A scan killed for running over time (or a worker that died mid-scan)
+    never reaches run_pipeline's own cleanup. The child is gone by now.
+    """
+    for folder in job_dir.glob("work*"):
+        if folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
@@ -251,7 +286,10 @@ def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
         if not all(p.is_relative_to(storage_root) for p in photos):
             raise ValueError("A photo path points outside the storage folder")
 
-        run_supervised(conn, job_id, photos, storage_root / job_id / "model.glb")
+        try:
+            run_supervised(conn, job_id, photos, storage_root / job_id / "model.glb")
+        finally:
+            remove_scratch(storage_root / job_id)
         if not complete(conn, job_id, f"{job_id}/model.glb"):
             raise ScanCancelled()
         discard_photos(conn, storage_root, job_id, image_paths)
@@ -263,7 +301,7 @@ def process(conn: psycopg.Connection, storage_root: Path, job_id: str) -> None:
         raise  # database went away: let the outer loop reconnect and recover
     except Exception as exc:  # noqa: BLE001 - any failure should fail the job, not the worker
         log.exception("Scan %s failed", job_id)
-        fail(conn, job_id, f"{type(exc).__name__}: {exc}")
+        fail(conn, job_id, str(exc) if isinstance(exc, ScanError) else GENERAL_FAILURE)
         discard_photos(conn, storage_root, job_id, image_paths)
 
 
@@ -279,8 +317,8 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    storage_root = Path(require_env("SCAN_STORAGE_DIR")).resolve()
-    database_url = postgres_url(require_env("DATABASE_URL"))
+    storage_root = scan_jobs.storage_root(require_env("SCAN_STORAGE_DIR"))
+    database_url = require_env("DATABASE_URL")
     queue = redis.Redis.from_url(
         require_env("REDIS_URL"),
         decode_responses=True,
@@ -293,7 +331,16 @@ def main() -> None:
     try:
         while True:
             try:
-                with psycopg.connect(database_url, autocommit=True) as conn:
+                with scan_jobs.connect(database_url) as conn:
+                    if not conn.execute(
+                        "SELECT pg_try_advisory_lock(%s)", (LOCK_ID,)
+                    ).fetchone()[0]:
+                        log.warning(
+                            "Another scan worker or the Runpod dispatcher is "
+                            "running; waiting for it to stop"
+                        )
+                        time.sleep(LOCK_RETRY_SECONDS)
+                        continue
                     recover(conn, queue)
                     log.info("Waiting for scans on %s...", QUEUE)
                     last_cleanup = float("-inf")

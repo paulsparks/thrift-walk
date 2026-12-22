@@ -4,7 +4,10 @@
 !worker/pipeline.py
 !worker/blender.py
 !worker/diagnostics.py
+!worker/outline.py
+!worker/outline_model.py
 !worker/photo_texture.py
+!worker/volume.py
 !worker/test_photo_texture.py
 !worker/preview.py
 !worker/render_preview.py
@@ -12,4 +15,5 @@
 !worker/smoke_preview.py
 !worker/texture.py
 !worker/unwrap_texture.py
+!worker/uv_islands.py
 !worker/smoke_texture.py

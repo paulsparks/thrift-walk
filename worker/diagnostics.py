@@ -1,4 +1,5 @@
-"""Stage timings for worker logs, including subprocess CPU time."""
+"""Stage timings for worker logs, including subprocess CPU time, and the error
+whose message is meant for the player."""
 
 import json
 import logging
@@ -11,6 +12,16 @@ from functools import wraps
 from pathlib import Path
 
 log = logging.getLogger("pipeline")
+
+
+class ScanError(RuntimeError, ValueError):
+    """A scan failed for a reason the player can act on.
+
+    The website shows the message as it is, so it must be written for the player
+    and never quote a path, a URL or another exception. Every other error is
+    shown as a general message (see run_worker.process and
+    runpod_handler.handler), and its details stay in the log.
+    """
 
 
 def log_resources():

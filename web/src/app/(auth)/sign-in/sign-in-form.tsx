@@ -1,81 +1,106 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { type SubmitEvent, useState } from "react";
 
 import { signIn } from "@/lib/auth-client";
 
-export function SignInForm({ redirectTo }: { redirectTo: string }) {
+import {
+    FormError,
+    PasswordField,
+    SubmitButton,
+    TextField,
+} from "../_components/fields";
+
+export function SignInForm({
+    redirectTo,
+    recoveryHref,
+}: {
+    redirectTo: string;
+    /** The forgot-password page, or null when recovery is unavailable. */
+    recoveryHref: string | null;
+}) {
     const router = useRouter();
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string>();
 
     async function onSubmit(e: SubmitEvent<HTMLFormElement>) {
         e.preventDefault();
+        if (loading) return;
         const data = new FormData(e.currentTarget);
 
-        await signIn.email(
-            {
-                email: String(data.get("email")),
-                password: String(data.get("password")),
-            },
-            {
-                onRequest: () => {
-                    setError(undefined);
-                    setLoading(true);
+        try {
+            await signIn.email(
+                {
+                    email: String(data.get("email")),
+                    password: String(data.get("password")),
                 },
-                onSuccess: () => {
-                    // Leave `loading` on while navigating.
-                    router.replace(redirectTo);
-                    router.refresh();
+                {
+                    onRequest: () => {
+                        setError(undefined);
+                        setLoading(true);
+                    },
+                    onSuccess: () => {
+                        // Leave `loading` on while navigating.
+                        router.replace(redirectTo);
+                        router.refresh();
+                    },
+                    onError: (ctx) => {
+                        setLoading(false);
+                        // A proxy error page has no message of its own.
+                        setError(
+                            ctx.error.message ||
+                                "Signing in isn't working right now. Please try again later.",
+                        );
+                    },
                 },
-                onError: (ctx) => {
-                    setLoading(false);
-                    setError(ctx.error.message);
-                },
-            },
-        );
+            );
+        } catch {
+            // The request never got an answer, so onError did not run.
+            setLoading(false);
+            setError(
+                "Couldn't reach the server. Check your connection and try again.",
+            );
+        }
     }
 
     return (
-        <form onSubmit={onSubmit} className="flex flex-col gap-3">
-            <label className="fieldset">
-                <span className="fieldset-legend">Email</span>
-                <input
-                    type="email"
-                    name="email"
-                    placeholder="your@email.com"
-                    autoComplete="email"
-                    className="input input-neutral w-full"
-                    required
-                />
-            </label>
-            <label className="fieldset">
-                <span className="fieldset-legend">Password</span>
-                <input
-                    type="password"
-                    name="password"
-                    placeholder="Password"
-                    autoComplete="current-password"
-                    className="input input-neutral w-full"
-                    required
-                />
-            </label>
+        <form onSubmit={onSubmit} className="flex flex-col gap-5">
+            <TextField
+                id="sign-in-email"
+                label="Email"
+                type="email"
+                name="email"
+                autoComplete="email"
+                inputMode="email"
+                required
+            />
+            <PasswordField
+                id="sign-in-password"
+                label="Password"
+                name="password"
+                autoComplete="current-password"
+                required
+                action={
+                    recoveryHref && (
+                        <Link
+                            href={recoveryHref}
+                            className="link inline-flex min-h-11 items-center text-sm sm:min-h-0"
+                        >
+                            Forgot password?
+                        </Link>
+                    )
+                }
+            />
 
-            {error && (
-                <div role="alert" className="alert alert-error">
-                    <span>{error}</span>
-                </div>
-            )}
+            <FormError message={error} />
 
-            <button
-                type="submit"
-                className="btn btn-primary mt-2"
-                disabled={loading}
-            >
-                {loading && <span className="loading loading-spinner" />}
-                Sign in
-            </button>
+            <SubmitButton
+                busy={loading}
+                label="Sign in"
+                busyLabel="Signing in…"
+            />
         </form>
     );
 }

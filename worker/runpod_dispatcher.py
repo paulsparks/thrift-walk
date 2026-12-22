@@ -14,16 +14,16 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
-import psycopg
 import requests
 
 from scan_jobs import (
     JOB_ID,
     complete,
+    connect,
     delete_photos,
     fail,  # keeps photos for investigation; the user can delete the failed scan
-    postgres_url,
     remove_job_folder,
+    storage_root,
 )
 
 log = logging.getLogger("runpod-dispatcher")
@@ -44,6 +44,7 @@ if (
 LOCK_ID = 684391572
 TTL = 3600
 START_TIMEOUT = 180
+MAX_MESSAGE = 500  # characters of a failure message; same as the local worker
 MAX_ACTIVE = 3  # concurrent Runpod jobs; matches the endpoint's worker limit
 
 
@@ -73,6 +74,21 @@ def receipt_valid(folder):
         return False
 
 
+def user_message(result):
+    """The reason for the player that runpod_handler put in a failed job's error.
+
+    None for anything else: Runpod's own errors hold tracebacks and paths, and an
+    image built before the handler sent a reason only has those.
+    """
+    try:
+        message = json.loads(result["error"])["user_message"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(message, str):
+        return None
+    return message.strip()[:MAX_MESSAGE] or None
+
+
 def finish(conn, root, job_id, photos):
     # Also resumes cleanup of an already Completed scan, so the result is unused.
     complete(conn, job_id, f"{job_id}/model.glb")
@@ -86,17 +102,22 @@ def finish(conn, root, job_id, photos):
 def cancel_inactive(conn, base, session, root):
     # The journal deliberately survives scan deletion. Retrying cancellation is
     # safe; never discard a remote ID just because the user's row is gone.
+    # A canceled scan with no remote ID has nothing to stop remotely, but its
+    # folder is still ours to remove. Submission runs on this same loop, so a
+    # missing ID here will not arrive later.
     rows = conn.execute("""SELECT d.job_id, d.remote_id, j.status FROM scan_runpod_dispatch d
         LEFT JOIN scan_job j ON j.id=d.job_id
         WHERE (j.id IS NULL OR j.status IN ('Cancelled','Failed'))
-        AND d.remote_id IS NOT NULL AND d.cancelled_at IS NULL""").fetchall()
+        AND (d.remote_id IS NOT NULL OR j.status='Cancelled')
+        AND d.cancelled_at IS NULL""").fetchall()
     for job_id, remote_id, status in rows:
         try:
-            response = session.post(
-                f"{base}/cancel/{quote(remote_id, safe='')}", timeout=10
-            )
-            if response.status_code != 404:
-                response.raise_for_status()
+            if remote_id:
+                response = session.post(
+                    f"{base}/cancel/{quote(remote_id, safe='')}", timeout=10
+                )
+                if response.status_code != 404:
+                    response.raise_for_status()
             conn.execute(
                 "UPDATE scan_runpod_dispatch SET cancelled_at=now() WHERE job_id=%s",
                 (job_id,),
@@ -168,10 +189,17 @@ def _poll_processing(conn, root, base, session):
             continue
         status = result.get("status")
         if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            log.warning(
+                "Remote job for scan %s ended with %s: %.4000r",
+                job_id,
+                status,
+                result.get("error"),
+            )
             fail(
                 conn,
                 job_id,
-                f"Cloud reconstruction ended with {status}. Please try a new scan.",
+                user_message(result)
+                or f"Cloud reconstruction ended with {status}. Please try a new scan.",
             )
         elif status == "COMPLETED":
             # Uploads may have finished between the first receipt check and poll.
@@ -281,7 +309,7 @@ def main():
     endpoint = os.environ["RUNPOD_ENDPOINT_ID"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", endpoint):
         raise ValueError("Invalid endpoint id")
-    root = Path(os.environ["SCAN_STORAGE_DIR"]).resolve()
+    root = storage_root(os.environ["SCAN_STORAGE_DIR"])
     database_url = os.environ.get("DATABASE_URL")
     if not database_url:
         database_url = (
@@ -291,7 +319,7 @@ def main():
         )
     with (
         requests.Session() as session,
-        psycopg.connect(postgres_url(database_url), autocommit=True) as conn,
+        connect(database_url) as conn,
     ):
         session.headers["Authorization"] = "Bearer " + os.environ["RUNPOD_API_KEY"]
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK_ID,)).fetchone()[

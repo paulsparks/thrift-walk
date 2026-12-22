@@ -21,6 +21,20 @@ func _ready() -> void:
 		var first := AppUI._start_loading()
 		await settle()
 		check(panel.get_global_rect() == bounds, "spinner preserves menu bounds")
+		var overlay := AppUI.get("_loading_overlay") as Control
+		var spinner := overlay.get_child(1) as Control
+		check(
+			(
+				spinner.size == Vector2(40, 40)
+				and (
+					spinner.get_global_rect().get_center().distance_to(
+						overlay.get_global_rect().get_center()
+					)
+					< 1.0
+				)
+			),
+			"spinner is centred in the menu"
+		)
 		var second := AppUI._start_loading()
 		AppUI._finish_loading(first)
 		check(
@@ -141,6 +155,7 @@ func _ready() -> void:
 		InputMode._notification(NOTIFICATION_APPLICATION_FOCUS_OUT)
 		await get_tree().create_timer(0.2).timeout
 		check(InputMode.mode == InputMode.Mode.STORE, "blur cancels manual-unlock fallback")
+	await check_page_focus()
 	# Late results for a canceled request must not mutate a newer preview or removal.
 	Market.begin({"id": "old-item"})
 	Market.set("_request_id", "old-request")
@@ -178,6 +193,51 @@ func _ready() -> void:
 	)
 	print("MENU_LOADING_CURSOR_PASS")
 	get_tree().quit()
+
+
+## What the browser page reports when the player switches tabs and comes back.
+func check_page_focus() -> void:
+	InputMode.set_mode(InputMode.Mode.STORE)
+	await settle()
+	var refreshes := AppUI.get("_inventory_generation") as int
+	InputMode._page_focus_reported([true])
+	check(
+		(AppUI.get("_inventory_generation") as int) == refreshes,
+		"focus without a blur before it does not refresh"
+	)
+	var held := InputEventKey.new()
+	held.keycode = KEY_W
+	held.physical_keycode = KEY_W
+	held.pressed = true
+	Input.parse_input_event(held)
+	Input.flush_buffered_events()
+	check(Input.is_action_pressed("forwards"), "movement key is held")
+	# Blur and visibilitychange both report the same switch.
+	InputMode._page_focus_reported([false])
+	InputMode._page_focus_reported([false])
+	check(not Input.is_physical_key_pressed(KEY_W), "leaving the page releases the key")
+	check(not Input.is_action_pressed("forwards"), "leaving the page stops the movement")
+	check(not InputMode._has_focus(), "the game knows the page is in the background")
+	await settle()
+	check(InputMode.mode == InputMode.Mode.STORE, "leaving the page keeps the inventory open")
+	check(
+		(AppUI.get("_inventory_generation") as int) == refreshes,
+		"leaving the page does not refresh"
+	)
+	InputMode._page_focus_reported([true])
+	InputMode._page_focus_reported([true])
+	check(
+		(AppUI.get("_inventory_generation") as int) == refreshes + 1,
+		"returning to the page refreshes the inventory once"
+	)
+	InputMode.form_open = true
+	InputMode._page_focus_reported([false])
+	InputMode._page_focus_reported([true])
+	check(
+		(AppUI.get("_inventory_generation") as int) == refreshes + 1,
+		"returning to an open form does not refresh over it"
+	)
+	InputMode.set_mode(InputMode.Mode.PLAYING)
 
 
 func click_control(control: Control) -> void:
