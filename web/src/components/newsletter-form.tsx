@@ -28,10 +28,13 @@ export function NewsletterForm() {
                 body: JSON.stringify({ email }),
             });
             const body = (await response.json().catch(() => ({}))) as {
+                ok?: boolean;
                 message?: string;
                 error?: string;
             };
-            if (!response.ok) {
+            // `ok` in the answer itself too: a hotel's Wi-Fi sign-in page also
+            // answers 200.
+            if (!response.ok || body.ok !== true) {
                 setState({
                     kind: "error",
                     message:
@@ -57,7 +60,13 @@ export function NewsletterForm() {
 
     return (
         <>
-            <form onSubmit={onSubmit} className="join w-full">
+            <form
+                // Without it, a form sent before the page's JavaScript is
+                // ready puts the email address in the page's address.
+                method="post"
+                onSubmit={onSubmit}
+                className="join w-full"
+            >
                 <input
                     type="email"
                     name="email"

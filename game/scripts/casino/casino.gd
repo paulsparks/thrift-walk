@@ -20,6 +20,8 @@ extends Node
 ##   server stops in the middle of a round, the bets it had taken are still
 ##   open when it next starts, and are refunded then (`_reopen`) before any
 ##   new bet is taken. A round is either settled in full or refunded.
+## - A round's name says which run of the game server it belongs to
+##   (`round_name`), so that refund only touches the bets of older runs.
 ## - Only what a player wins on top of their stake counts towards their
 ##   lifetime total; getting a stake back counts for nothing.
 ##
@@ -84,6 +86,14 @@ const HISTORY := 10
 const SLOT_FIRST := 1.0
 const SLOT_STEP := 0.6
 
+## Server only. This run of the game server: 16 hexadecimal digits, new each
+## time it starts. They begin with the time, so that of two runs the older one
+## sorts first, which is how the backend tells.
+static var run := (
+	"%012x" % int(Time.get_unix_time_from_system() * 1000.0)
+	+ Crypto.new().generate_random_bytes(2).hex_encode()
+)
+
 ## Server only. What takes and pays tokens: the Tokens autoload, or a
 ## stand-in with the same functions in tests.
 var bank: Object
@@ -98,6 +108,10 @@ var retry_ms := 5000
 # A bet that could not be confirmed is called off this long afterwards, when
 # the request that may still have been on its way has surely ended.
 var void_ms := 15000
+## Server only. How long after opening left-over bets are looked for again, and
+## how long between one look and the next, in milliseconds (see `_sweep`).
+var first_sweep_ms := 60000
+var sweep_ms := 300000
 
 ## How the roulette round stands. Kept by the server, and copied to clients.
 var phase := Phase.OPEN
@@ -122,6 +136,8 @@ var _voiding: Dictionary[String, int] = {}
 var _serving := false
 # Whether left-over bets have been refunded, so new ones may be taken.
 var _open := false
+# The players whose left-over bets the backend last said it could not refund.
+var _stuck := []
 # How fast each player may make requests, by account, so connecting again
 # does not start anyone afresh.
 var _allowance := Allowance.new(BURST, REFILL_SECONDS)
@@ -303,21 +319,52 @@ func serve() -> void:
 	_reopen()
 
 
-## Gives back every bet the last game server left open (see the top of this
-## file), then starts taking bets. Tries until the backend answers: no bet is
-## taken while an old one might still be waiting for its refund.
+## Gives back every bet an earlier run left open (see the top of this file),
+## then starts taking bets. Tries until the backend answers: no bet is taken
+## while an old one might still be waiting for its refund.
 func _reopen() -> void:
-	while true:
-		var result: Dictionary = await bank.call(&"refund_round")
-		if result.ok as bool:
-			if (result.get("bets", 0) as int) > 0:
-				print("Casino: refunded %d bet(s) left open by the last run." % result.bets)
-			break
-		if not Api.is_outage(result.status as int):
-			push_error("Casino: could not refund left-over bets: %s" % str(result.message))
-			break
+	var result: Dictionary = await bank.call(&"refund_older_runs", run, false)
+	while Api.is_outage(result.status as int):
 		await get_tree().create_timer(retry_ms / 1000.0).timeout
+		result = await bank.call(&"refund_older_runs", run, false)
+	if result.ok as bool:
+		_note_refund(result)
+	else:
+		push_error("Casino: could not refund left-over bets: %s" % str(result.message))
 	_open = true
+	_sweep()
+
+
+## Asks for the same refund again now and then. A bet the last run asked for
+## just before it stopped can reach the backend after `_reopen` has been
+## through, and nobody knows its round any more. If the backend does not
+## answer, the next look will do.
+func _sweep() -> void:
+	var wait := first_sweep_ms
+	while true:
+		await get_tree().create_timer(wait / 1000.0).timeout
+		wait = sweep_ms
+		var result: Dictionary = await bank.call(&"refund_older_runs", run, true)
+		if result.ok as bool:
+			_note_refund(result)
+
+
+## Logs what a refund of left-over bets came to, if there is anything to say.
+func _note_refund(result: Dictionary) -> void:
+	if (result.get("bets", 0) as int) > 0:
+		print("Casino: refunded %d bet(s) left open by an earlier run." % result.bets)
+	var failed: Array = result.get("failed", [])
+	# The same ones are found at every look: they are reported once.
+	if not failed.is_empty() and failed != _stuck:
+		push_error("Casino: the left-over bets of these could not be refunded: %s" % str(failed))
+	_stuck = failed
+
+
+## Server only. A name for a new round of `game`, for the backend. The run in
+## it is how the backend tells this run's bets from the ones left over
+## (casinoRefund in web/src/lib/tokens/procedures.ts).
+static func round_name(game: String) -> String:
+	return "%s-%s-%s" % [game, run, Api.request_id()]
 
 
 func _process(_delta: float) -> void:
@@ -506,12 +553,13 @@ func _slot_spin(machine: Variant = null, stake: Variant = null) -> void:
 		_slot_reply.rpc_id(id, answer)
 	if not CasinoPeers.hears(id, refused):
 		return
-	var reply := {"ok": false, "machine": whole(machine), "message": TOO_FAST}
+	var reply := refusal(TOO_FAST)
 	if allowed(id):
 		if near(id, _slot_machine(whole(machine)), SLOT_REACH):
-			reply.merge(await play_slot(id, Server.user_of(id), whole(machine), whole(stake)), true)
+			reply = await play_slot(id, Server.user_of(id), whole(machine), whole(stake))
 		else:
-			reply.message = "Walk up to a slot machine to play it."
+			reply = refusal("Walk up to a slot machine to play it.")
+	reply["machine"] = whole(machine)
 	if CasinoPeers.present(id):
 		_slot_reply.rpc_id(id, reply)
 
@@ -536,7 +584,7 @@ func play_slot(id: int, user_id: String, machine: int, stake: int) -> Dictionary
 	_spinning_users[user_id] = true
 	_spinning_machines[machine] = true
 	# The spin is its own round: one bet, settled when the reels stop.
-	var spin_id := "slot-" + Api.request_id()
+	var spin_id := round_name("slot")
 	var taken: Dictionary = await bank.call(&"debit", id, stake, "casino_bet", spin_id, spin_id)
 	if not (taken.ok as bool):
 		_spinning_users.erase(user_id)
@@ -600,12 +648,13 @@ func _roulette_ask(spot: int, request: Callable) -> void:
 		_roulette_reply.rpc_id(id, answer)
 	if not CasinoPeers.hears(id, refused):
 		return
-	var reply := {"ok": false, "spot": spot, "message": TOO_FAST}
+	var reply := refusal(TOO_FAST)
 	if allowed(id):
 		if near(id, _roulette_table(), TABLE_REACH):
-			reply.merge(await request.call(id) as Dictionary, true)
+			reply = await request.call(id)
 		else:
-			reply.message = "Walk up to the roulette table to bet."
+			reply = refusal("Walk up to the roulette table to bet.")
+	reply["spot"] = spot
 	if CasinoPeers.present(id):
 		_roulette_reply.rpc_id(id, reply)
 
@@ -810,7 +859,7 @@ func _enter(next: Phase, length_ms: int) -> void:
 ## Clears the table for the next round, which waits for its first bet.
 func _new_round() -> void:
 	round_number += 1
-	_round = "round-" + Api.request_id()
+	_round = round_name("round")
 	phase = Phase.OPEN
 	number = -1
 	_deadline = 0

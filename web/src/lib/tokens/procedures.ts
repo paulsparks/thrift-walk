@@ -3,7 +3,7 @@ import type { ProceduresOptions } from "@zenstackhq/orm";
 import type { SchemaType } from "~/zenstack/schema";
 
 import { type Client, identity, type Tx } from "../market/procedures";
-import { fail, text } from "../market/validation";
+import { fail, MarketError, text } from "../market/validation";
 import { randomUUID } from "node:crypto";
 
 // Tokens are play money. A player is given DAILY_GRANT of them the first time
@@ -134,6 +134,24 @@ export const MAX_BET_KEY = 100 - REFUND_SUFFIX.length;
 export function casinoRound(value: unknown): string {
     return text(value, "Round", 100);
 }
+
+const RUN = /^[0-9a-f]{16}$/;
+
+/**
+ * The ID a game server gives itself each time it starts. It names every round
+ * "<game>-<run>-<rest>", so a round says which run it belongs to. An ID begins
+ * with the time of the start, so the older of two runs sorts first.
+ */
+export function casinoRun(value: unknown): string {
+    if (typeof value !== "string" || !RUN.test(value))
+        fail(422, "INVALID_INPUT", "A run is 16 hexadecimal digits.");
+    return value;
+}
+/** Rounds named before runs had IDs count as older than any run. */
+const isOlder = (round: string, run: string) => {
+    const [, its = ""] = round.split("-");
+    return !RUN.test(its) || its < run;
+};
 
 /** A bet's request key, short enough that its refund can be recorded. */
 export function betKey(value: unknown): string {
@@ -690,41 +708,69 @@ export const tokenProcedures = {
     // with no round, every open bet there is. The game server asks for them
     // all when it starts: it has no rounds under way yet, so any bet still
     // open was left by a game server that stopped in the middle of a round.
+    // That request can be held up on the way and arrive once players are
+    // betting again, even those of the next game server. So it says which `run`
+    // it is from, and only the bets of older runs are given back. (A named
+    // round is refunded whoever asks: `run` makes no difference to it.)
     //
     // Players are taken one at a time, in a fixed order, each in a transaction
     // of their own that holds their account. Two calls at once therefore take
     // turns on each player, and the second finds nothing left to refund.
+    //
+    // A player whose refund is refused keeps their open bets and is listed in
+    // `failed`; the others still get theirs. Any other error (the database is
+    // away) ends the call, and the game server asks again.
     casinoRefund: async ({ client, args }) => {
         const round = args?.round == null ? undefined : casinoRound(args.round);
-        const players = await client.casinoBet.findMany({
+        const run = args?.run == null ? undefined : casinoRun(args.run);
+        const leftOver = (bet: { round: string }) =>
+            round !== undefined || run === undefined || isOlder(bet.round, run);
+        const open = await client.casinoBet.findMany({
             where: { round },
-            select: { userId: true },
-            distinct: ["userId"],
+            select: { userId: true, round: true },
+            distinct: ["userId", "round"],
             orderBy: { userId: "asc" },
         });
+        const players = new Set(open.filter(leftOver).map((bet) => bet.userId));
         const refunded = [];
+        const failed: { playerId: string; code: string }[] = [];
         let count = 0;
-        for (const { userId } of players) {
-            const result = await client.$transaction(async (tx) => {
-                await lockAccount(tx, userId);
-                const bets = await tx.casinoBet.findMany({
-                    where: { userId, round },
-                    select: { requestKey: true, amount: true },
-                    orderBy: { createdAt: "asc" },
+        for (const userId of players) {
+            const result = await client
+                .$transaction(async (tx) => {
+                    await lockAccount(tx, userId);
+                    const bets = (
+                        await tx.casinoBet.findMany({
+                            where: { userId, round },
+                            select: {
+                                requestKey: true,
+                                amount: true,
+                                round: true,
+                            },
+                            orderBy: { createdAt: "asc" },
+                        })
+                    ).filter(leftOver);
+                    if (bets.length === 0) return null;
+                    return {
+                        playerId: userId,
+                        amount: bets.reduce((sum, bet) => sum + bet.amount, 0),
+                        bets: bets.length,
+                        ...(await refundBets(tx, userId, bets)),
+                    };
+                })
+                .catch((e: unknown) => {
+                    if (!(e instanceof MarketError)) throw e;
+                    console.error(
+                        `Casino: could not refund the open bets of player ${userId}: ${e.code}`,
+                    );
+                    failed.push({ playerId: userId, code: e.code });
+                    return null;
                 });
-                if (bets.length === 0) return null;
-                return {
-                    playerId: userId,
-                    amount: bets.reduce((sum, bet) => sum + bet.amount, 0),
-                    bets: bets.length,
-                    ...(await refundBets(tx, userId, bets)),
-                };
-            });
             if (!result) continue;
             const { bets, ...player } = result;
             count += bets;
             refunded.push(player);
         }
-        return { bets: count, refunded };
+        return { bets: count, refunded, failed };
     },
 } satisfies Partial<ProceduresOptions<SchemaType>>;

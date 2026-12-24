@@ -3,11 +3,16 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { sameOrigin, validId } from "@/lib/market/validation";
 import { isScanActive, type ScanStatus } from "@/lib/scan-config";
+import { refusal } from "@/lib/scan-request";
 import { removeScanFiles } from "@/lib/scan-storage";
 import type { SchemaType } from "~/zenstack/schema";
 
 export const runtime = "nodejs";
+
+const notFound = () =>
+    NextResponse.json({ error: "Not found" }, { status: 404 });
 
 type Tx = TransactionClientContract<
     SchemaType,
@@ -32,12 +37,15 @@ export async function DELETE(
     req: NextRequest,
     { params }: { params: Promise<{ id: string }> },
 ) {
+    const foreign = await refusal(() => sameOrigin(req));
+    if (foreign) return foreign;
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) {
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
     const { id } = await params;
+    if (!validId(id)) return notFound();
 
     const result = await db.$transaction(async (tx) => {
         // Serialize deletion with item attachment, which holds a SHARE lock.
@@ -73,10 +81,13 @@ export async function POST(
     req: NextRequest,
     { params }: { params: Promise<{ id: string }> },
 ) {
+    const foreign = await refusal(() => sameOrigin(req));
+    if (foreign) return foreign;
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session)
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     const { id } = await params;
+    if (!validId(id)) return notFound();
     const result = await db.$transaction(async (tx) => {
         const job = await lockOwnedScan(tx, id, session.user.id);
         if (!job) return { status: 404, error: "Not found" };

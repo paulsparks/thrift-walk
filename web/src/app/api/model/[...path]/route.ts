@@ -1,64 +1,65 @@
-import { RPCApiHandler } from "@zenstackhq/server/api";
-import { NextRequestHandler } from "@zenstackhq/server/next";
-import type { NextRequest } from "next/server";
-
-import { auth } from "@/lib/auth";
 import { authContext, dbWithAuth } from "@/lib/db";
-import { schema } from "~/zenstack/schema";
+import { session } from "@/lib/market/service";
+import { fail, MarketError, sameOrigin, text } from "@/lib/market/validation";
 
-const modelHandler = NextRequestHandler({
-    apiHandler: new RPCApiHandler({ schema }),
-    getClient: async (req: NextRequest) => {
-        const session = await auth.api.getSession({ headers: req.headers });
+export const runtime = "nodejs";
 
-        return session ? dbWithAuth.$setAuth(authContext(session)) : dbWithAuth;
-    },
-    useAppDir: true,
-});
-
-// The generic API is read-only except the existing private wishlist operations.
-// Deny nested mutation entry points; marketplace writes use /api/market.
-// In particular, do not expose $procs: market procedures require the identity
-// and trusted-server checks performed by the /api/market HTTP adapters.
-const handler: typeof modelHandler = async (req, context) => {
-    const segments = new URL(req.url).pathname.split("/").filter(Boolean);
-    const model = segments.at(-2);
-    const operation = segments.at(-1);
-    const reads = [
-        "findMany",
-        "findUnique",
-        "findFirst",
-        "count",
-        "aggregate",
-        "groupBy",
-    ];
-    const wishlistWrite =
-        model === "wishlistItem" &&
-        ["create", "delete", "deleteMany"].includes(operation || "");
-    if (
-        (!reads.includes(operation || "") && !wishlistWrite) ||
-        !["item", "wishlistItem", "user"].includes(model || "")
-    ) {
-        return Response.json(
+// The address ZenStack's browser hooks call (Providers.tsx). The site uses one
+// of them, to take an item off the member's own wishlist
+// (wishlist-remove-button.tsx), and that is all this route does. Do not put
+// ZenStack's general query handler here: it runs whatever query it is sent,
+// and a short one that nests relations (a store's items, their store's items,
+// and so on) asks for more rows than the database or this server can hold.
+// Give anything else the site needs its own operation in /api/market.
+async function handler(
+    req: Request,
+    ctx: { params: Promise<{ path: string[] }> },
+) {
+    try {
+        const { path } = await ctx.params;
+        if (
+            req.method !== "DELETE" ||
+            path.join("/") !== "wishlistItem/deleteMany"
+        )
+            fail(403, "FORBIDDEN", "Use the validated marketplace API.");
+        sameOrigin(req);
+        const s = await session(req);
+        const itemId = wantedItem(new URL(req.url).searchParams.get("q"));
+        const { count } = await dbWithAuth
+            .$setAuth(authContext(s))
+            .wishlistItem.deleteMany({ where: { itemId } });
+        // The shape the hook expects.
+        return answer({ data: { count } }, 200);
+    } catch (e) {
+        if (e instanceof MarketError)
+            return answer({ code: e.code, message: e.message }, e.status);
+        console.error("Wishlist request failed", e);
+        return answer(
             {
-                code: "FORBIDDEN",
-                message: "Use the validated marketplace API.",
+                code: "UNAVAILABLE",
+                message: "Service unavailable. Please retry.",
             },
-            { status: 403 },
+            503,
         );
     }
-    if (wishlistWrite) {
-        const expected = new URL(process.env.BETTER_AUTH_URL || req.url).origin;
-        if (req.headers.get("origin") !== expected)
-            return Response.json(
-                { code: "FORBIDDEN", message: "Invalid origin." },
-                { status: 403 },
-            );
+}
+
+/** The item in `{"where":{"itemId":"..."}}`, the only query taken here. */
+function wantedItem(q: string | null): string {
+    let query: { where?: { itemId?: unknown } } | null = null;
+    try {
+        query = JSON.parse(q ?? "");
+    } catch {
+        // Refused below.
     }
-    const response = await modelHandler(req, context);
-    response.headers.set("Cache-Control", "no-store");
-    return response;
-};
+    const itemId = text(query?.where?.itemId, "Item ID");
+    if (JSON.stringify(query) !== JSON.stringify({ where: { itemId } }))
+        fail(422, "INVALID_INPUT", "Name one item, and nothing else.");
+    return itemId;
+}
+
+const answer = (body: unknown, status: number) =>
+    Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 
 export {
     handler as DELETE,

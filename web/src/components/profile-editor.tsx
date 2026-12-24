@@ -3,9 +3,10 @@
 import { IconAlertTriangle, IconCircleCheck } from "@tabler/icons-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useId, useState } from "react";
+import { type ReactNode, useEffect, useId, useState } from "react";
 
 import { ProfileAvatar, safeAvatarUrl } from "@/components/profile-avatar";
+import { SessionEnded } from "@/components/session-ended";
 import { updateUser } from "@/lib/auth-client";
 import { BIO_MAX_LENGTH, bioSchema } from "@/lib/profile-bio";
 
@@ -14,7 +15,7 @@ const IMAGE_MAX_LENGTH = 2048;
 const SAVE_FAILED = "Couldn’t save your profile. Please try again.";
 
 type Values = { name: string; image: string; bio: string };
-type Errors = Partial<Record<keyof Values | "form", string>>;
+type Errors = Partial<Record<keyof Values, string>> & { form?: ReactNode };
 
 function nameError(name: string) {
     const trimmed = name.trim();
@@ -61,7 +62,7 @@ function FieldError({ id, children }: { id: string; children: string }) {
 export function ProfileEditor({
     user,
 }: {
-    user: { name: string; image: string | null; bio: string };
+    user: { id: string; name: string; image: string | null; bio: string };
 }) {
     const router = useRouter();
     const id = useId();
@@ -72,6 +73,10 @@ export function ProfileEditor({
     });
     const [errors, setErrors] = useState<Errors>({});
     const [busy, setBusy] = useState(false);
+    // Off until the page's JavaScript runs: it fills in the saved profile, so
+    // anything typed before that would be lost.
+    const [ready, setReady] = useState(false);
+    useEffect(() => setReady(true), []);
     const [saved, setSaved] = useState(false);
     // The photo link shown in the preview: follows the field after a short
     // pause, so typing doesn't fetch every partial URL.
@@ -141,6 +146,37 @@ export function ProfileEditor({
         const bio = checked.value ?? "";
         setBusy(true);
         try {
+            // Someone may have signed in to another account since, in another
+            // tab. This form must not be saved over that one's profile.
+            const session = await fetch("/api/market/session", {
+                cache: "no-store",
+            });
+            if (session.status === 401) {
+                setErrors({
+                    form: <SessionEnded back="/profile/edit" task="save" />,
+                });
+                return;
+            }
+            if (!session.ok) throw new Error(SAVE_FAILED);
+            if ((await session.json()).user.id !== user.id) {
+                setErrors({
+                    form: (
+                        <>
+                            Another account is signed in now, so nothing was
+                            saved.{" "}
+                            <button
+                                type="button"
+                                className="link"
+                                onClick={() => window.location.reload()}
+                            >
+                                Reload this page
+                            </button>{" "}
+                            to edit that account’s profile.
+                        </>
+                    ),
+                });
+                return;
+            }
             const result = await updateUser({
                 name,
                 image: image || null,
@@ -172,10 +208,15 @@ export function ProfileEditor({
     return (
         <form
             noValidate
+            // Never puts what was typed in the page's address.
+            method="post"
             onSubmit={submit}
             className="card card-border hard-shadow border-base-content bg-base-100"
         >
-            <fieldset disabled={busy} className="card-body gap-8 p-6 sm:p-8">
+            <fieldset
+                disabled={busy || !ready}
+                className="card-body gap-8 p-6 sm:p-8"
+            >
                 <legend className="sr-only">Profile details</legend>
 
                 <div>

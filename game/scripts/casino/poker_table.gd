@@ -168,7 +168,7 @@ func _lay() -> void:
 		var title := "%s  %d" % [str(entry.name).to_upper(), entry.chips as int]
 		if sitting == PokerGame.SeatState.FOLDED:
 			title += "  FOLDED"
-		_hands[place].lay(title, shown, hidden, seat == turn)
+		_hands[place].lay(title, shown, hidden, seat == turn, entry.house as bool)
 		var color := NEUTRAL if seat == own else TEAL
 		# Round the ring, so the piles do not hide the cards.
 		var along := Vector3(-ring.z, 0, ring.x).normalized() * (ChipStacks.RADIUS * 2.1)

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { getSafeRedirect, withRedirect } from "@/lib/auth-redirect";
 
 import { AuthCard } from "../_components/auth-card";
+import { skipIfSignedIn } from "../_components/skip-if-signed-in";
 import { SignUpForm } from "./sign-up-form";
 
 export const metadata: Metadata = { title: "Create account" };
@@ -14,6 +15,7 @@ export default async function SignUpPage({
     searchParams: Promise<{ redirect?: string | string[] }>;
 }) {
     const redirectTo = getSafeRedirect((await searchParams).redirect);
+    await skipIfSignedIn(redirectTo);
 
     return (
         <AuthCard

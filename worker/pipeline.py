@@ -332,9 +332,9 @@ def _fast_matching():
 @timed("prepare_images")
 def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
     """Convert uploads to upright RGB JPEGs MASt3R can read (handles HEIC)."""
-    from PIL import Image, ImageOps
+    from PIL import Image
 
-    from photo_texture import open_upload
+    from photo_texture import open_upload, upright_rgb
 
     try:
         from pillow_heif import register_heif_opener
@@ -349,14 +349,19 @@ def prepare_images(image_paths: Sequence[Path], work_dir: Path) -> list[str]:
         try:
             with open_upload(path) as source:
                 # Phones store rotation in EXIF; bake it in so all views agree.
-                upright = ImageOps.exif_transpose(source).convert("RGB")
+                upright = upright_rgb(source)
+        except Image.DecompressionBombError as exc:
+            log.warning("Photo %d is too large: %s", index, exc)
+            raise ScanError(
+                f"Photo {index} has too many pixels. Please take it at a lower"
+                " resolution and try again."
+            ) from None
         except (
             OSError,
             # Damaged PNG and HEIC files raise these.
             SyntaxError,
             ValueError,
             EOFError,
-            Image.DecompressionBombError,
         ) as exc:
             # Pillow's own message names the file's path on the server.
             log.warning("Could not read photo %d: %s", index, exc)

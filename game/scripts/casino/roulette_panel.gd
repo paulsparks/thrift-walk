@@ -335,5 +335,5 @@ func _answered(reply: Dictionary) -> void:
 
 
 func _settled(outcome: Dictionary) -> void:
-	var won := (outcome.get("payout", 0) as int) > 0
+	var won := (outcome.get("payout", 0) as int) > (outcome.get("staked", 0) as int)
 	_say(Casino.outcome_text(outcome).trim_prefix("Roulette: "), Color("41624e") if won else INK)

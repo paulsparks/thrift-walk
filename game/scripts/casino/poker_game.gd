@@ -31,10 +31,13 @@ extends Node
 ## (PokerHouse), so there is always a game. It plays with the house's chips
 ## and leaves when a second player sits down.
 ##
+## Whoever sits down starts as the big blind (PokerRound.line_up), so that nobody
+## saves the blinds by getting up before them and sitting down again after.
+##
 ## A player who does not move for `turn_ms` checks if they can and folds if
 ## they cannot, so a hand always ends. One who lets that happen `idle_limit`
-## times running, who walks away from the table or who leaves the mall is
-## stood up and paid for their chips.
+## times running or `slow_limit` times in their last ten turns, who walks away
+## from the table or who leaves the mall is stood up and paid for their chips.
 
 ## Client: the table changed (see `table`, `seat`, `hole`).
 signal changed
@@ -49,6 +52,7 @@ enum SeatState { EMPTY, WAITING, PLAYING, FOLDED }
 
 const CasinoPeers := preload("res://scripts/casino/casino_peers.gd")
 const PokerBill := preload("res://scripts/casino/poker_bill.gd")
+const Seat := preload("res://scripts/casino/poker_seat.gd")
 
 # A player must stand this close to the middle of the table to sit at it.
 const REACH := 4.5
@@ -61,51 +65,8 @@ const NOT_PAID := "You stood up, but your chips could not be paid for just now."
 const HOUSE_CHIPS := 400
 const NAME_LENGTH := 16
 const RESULTS := 6
-
-
-## Server only: a place at the table.
-class Seat:
-	extends RefCounted
-	## Whose it is: an account, HOUSE, or "" for nobody.
-	var user_id := ""
-	## The connection they sat down on.
-	var peer := 0
-	var name := ""
-	var chips := 0
-	## Their chips on the backend: the round their tokens are open bets on,
-	## and how many tokens that is.
-	var round_id := ""
-	var banked := 0
-	## Tokens are being taken or paid for this seat: it is left alone until
-	## that is done.
-	var busy := false
-	## They have got up. The seat stays theirs until the next hand is dealt,
-	## so that the hand they were in can be read to the end.
-	var gone := false
-	## They asked to get up while `busy`: they are stood up once that is
-	## done.
-	var leaving := false
-	## Turns in a row that ran out of time.
-	var idle := 0
-
-	func taken() -> bool:
-		return not user_id.is_empty()
-
-	func plays() -> bool:
-		return taken() and not gone and not busy and chips > 0
-
-	func clear() -> void:
-		user_id = ""
-		peer = 0
-		name = ""
-		chips = 0
-		round_id = ""
-		banked = 0
-		busy = false
-		gone = false
-		leaving = false
-		idle = 0
-
+## Names that read as somebody else in a sentence (see `called`).
+const TAKEN_NAMES: Array[String] = ["you", "house", "the house"]
 
 ## Server only. How long a player has for a move, how long a finished hand
 ## stays on the table before the next is dealt, and how long the house's
@@ -113,9 +74,13 @@ class Seat:
 var turn_ms := 30000
 var pause_ms := 6000
 var house_ms := 1500
-## Server only. Turns in a row a player may let run out before they are
-## stood up.
+## Server only. For how long before a hand is dealt no chips are sold, in
+## milliseconds: the deal waits for a purchase that is under way.
+var closing_ms := 500
+## Server only. Turns a player may let run out before they are stood up: this
+## many in a row, or this many of their last ten.
 var idle_limit := 2
+var slow_limit := 3
 ## Server only. Whether the house's player sits in with a player who is
 ## alone.
 var house_sits := true
@@ -134,7 +99,9 @@ var house_plays := Callable()
 ##   "seats"    Poker.SEATS of them, each {"name", "chips" (what they have
 ##              left to bet with), "state" (SeatState), "bet" (what they have
 ##              put in this betting round), "cards" (their two cards once
-##              they are shown, else empty)}
+##              they are shown, else empty), "house" (it is the house's
+##              player), "waits" (they are dealt in once the big blind
+##              reaches them)}
 ##   "button"   the seat with the dealer button, or -1
 ##   "street"   Poker.Street
 ##   "board"    PackedInt32Array: the cards face up on the table
@@ -296,7 +263,9 @@ static func checked_state(state: Dictionary) -> Dictionary:
 				"chips": maxi(Casino.whole(place.get("chips"), 0), 0),
 				"state": clampi(Casino.whole(place.get("state"), 0), 0, SeatState.FOLDED),
 				"bet": maxi(Casino.whole(place.get("bet"), 0), 0),
-				"cards": cards
+				"cards": cards,
+				"house": place.get("house") is bool and (place.house as bool),
+				"waits": place.get("waits") is bool and (place.waits as bool)
 			}
 		)
 	var own := Cards.hand(state.get("hole"), Poker.HOLE)
@@ -353,6 +322,19 @@ func _tell(message: String) -> void:
 	Chat.notice("Poker: " + message)
 
 
+## What the player at seat `index` is called in a sentence said to the one at
+## seat `you`. Members choose their own names, so one that would read as the
+## reader or as the house's player is put in quotation marks.
+static func called(seats: Array, index: int, you: int) -> String:
+	var place: Dictionary = seats[index]
+	if index == you:
+		return "You"
+	if place.get("house", false) as bool:
+		return "The house"
+	var player := str(place.name)
+	return '"%s"' % player if player.strip_edges().to_lower() in TAKEN_NAMES else player
+
+
 ## How a finished hand went, in a sentence: "You win 14 with two pair."
 ## `you` is the seat of the player it is said to, or -1.
 static func result_text(state: Dictionary, you: int) -> String:
@@ -360,13 +342,14 @@ static func result_text(state: Dictionary, you: int) -> String:
 	var lines := PackedStringArray()
 	for result: Dictionary in state.get("results", []) as Array:
 		var names := PackedStringArray()
-		for winner: int in result.seats as PackedInt32Array:
-			names.append("You" if winner == you else str((seats[winner] as Dictionary).name))
+		var winners: PackedInt32Array = result.seats
+		for winner in winners:
+			names.append(called(seats, winner, you))
 		if names.is_empty():
 			continue
 		var verb := "share"
 		if names.size() == 1:
-			verb = "win" if names[0] == "You" else "wins"
+			verb = "win" if winners[0] == you else "wins"
 		var line := "%s %s %d" % [" and ".join(names), verb, result.amount as int]
 		if (result.score as int) > 0:
 			line += " with " + Poker.kind_name(result.score as int)
@@ -395,7 +378,13 @@ func _process(_delta: float) -> void:
 	if _playing():
 		if now >= _deadline:
 			_time_up()
-	elif _next_at > 0 and now >= _next_at and _banking == 0 and Casino.is_open():
+	elif (
+		_next_at > 0
+		and now >= _next_at
+		and _banking == 0
+		and not _seats.any(func(place: Seat) -> bool: return place.adds_chips())
+		and Casino.is_open()
+	):
 		_deal()
 
 
@@ -480,7 +469,7 @@ func _answer(request: Callable, at_table: bool = true) -> void:
 ## Server only. Sits the player on connection `id` (account `user_id`,
 ## called `player` at the table) down with `buy_in` tokens' worth of chips.
 ## Returns {"ok": false, "message"} if that is refused and {"ok": true,
-## "seat"} otherwise. They are dealt in from the next hand.
+## "seat"} otherwise. They are dealt in as PokerRound.line_up says.
 func take_seat(id: int, user_id: String, player: String, buy_in: int) -> Dictionary:
 	var index := _free_seat()
 	var objection := _no_seat(user_id, buy_in, index)
@@ -491,7 +480,9 @@ func take_seat(id: int, user_id: String, player: String, buy_in: int) -> Diction
 	var place := _seats[index]
 	place.user_id = user_id
 	place.peer = id
-	place.name = player.left(NAME_LENGTH)
+	# An invisible character would get a name past `called`.
+	var shown := ChatFilter.clean(player, NAME_LENGTH)
+	place.name = shown if not shown.is_empty() else "Player"
 	place.busy = true
 	_sitting[user_id] = true
 	var refused := await _buy_for(place, id, buy_in)
@@ -545,6 +536,8 @@ func buy_chips(id: int, user_id: String, amount: int) -> Dictionary:
 	return {"ok": true}
 
 
+# Each check that fails ends the request there.
+# gdlint: disable=max-returns
 ## Why the player at seat `index` (-1: not sitting) cannot be sold `amount`
 ## more tokens' worth of chips; "" if they can.
 func _no_chips(index: int, amount: int) -> String:
@@ -556,6 +549,8 @@ func _no_chips(index: int, amount: int) -> String:
 		return "Wait a moment."
 	if _playing() and _round.dealt[index]:
 		return "Wait until the hand is over."
+	if _next_at > 0 and Time.get_ticks_msec() >= _next_at - closing_ms:
+		return "The next hand is about to be dealt. Add chips after it."
 	if _seats[index].chips >= (Poker.BUY_INS.max() as int):
 		return "You have plenty of chips already."
 	return ""
@@ -578,7 +573,7 @@ func play(user_id: String, action: int, hand: int = -1, moves: int = -1) -> Dict
 		return Casino.refusal("There is no such move.")
 	if not _round.act(index, action):
 		return Casino.refusal("You cannot raise now.")
-	_seats[index].idle = 0
+	_seats[index].turn_ended(false)
 	_moved()
 	return {"ok": true}
 
@@ -625,7 +620,7 @@ func _free_seat() -> int:
 ## taken, and otherwise the refusal to send.
 func _buy_for(place: Seat, id: int, amount: int) -> Dictionary:
 	if place.round_id.is_empty():
-		place.round_id = "poker-" + Api.request_id()
+		place.round_id = Casino.round_name("poker")
 	# A new ID each time it is asked: one that was not confirmed is called
 	# off, and asking again under its ID would take nothing.
 	var bet_id := "chips-" + Api.request_id()
@@ -818,6 +813,7 @@ func _seat_house(may_leave: bool = true) -> void:
 			_seats[index].user_id = HOUSE
 			_seats[index].name = HOUSE_NAME
 			_seats[index].chips = HOUSE_CHIPS
+			_seats[index].joined = true
 	elif guests != 1 and house != -1 and may_leave:
 		_seats[house].clear()
 
@@ -829,23 +825,25 @@ func _deal() -> void:
 		if place.gone:
 			place.clear()
 	_seat_house()
-	var chips := PackedInt32Array()
-	chips.resize(Poker.SEATS)
-	var players := 0
-	for index in _seats.size():
+	var players: Array[int] = []
+	for step in range(1, Poker.SEATS + 1):
+		var index := (maxi(_button, 0) + step) % Poker.SEATS
 		if _seats[index].plays():
-			chips[index] = _seats[index].chips
-			players += 1
-	if players < 2:
+			players.append(index)
+	if players.size() < 2:
 		_round = null
 		_send()
 		return
-	for step in range(1, Poker.SEATS + 1):
-		var next := (maxi(_button, 0) + step) % Poker.SEATS
-		if chips[next] > 0:
-			_button = next
-			break
-	var need := PokerRound.pack_size(players)
+	players = PokerRound.line_up(
+		players, players.filter(func(index: int) -> bool: return _seats[index].joined)
+	)
+	_button = players[0]
+	var chips := PackedInt32Array()
+	chips.resize(Poker.SEATS)
+	for index in players:
+		chips[index] = _seats[index].chips
+		_seats[index].joined = true
+	var need := PokerRound.pack_size(players.size())
 	var pack := stacked if stacked.size() == need else Cards.shuffled(need)
 	stacked = PackedInt32Array()
 	_hand += 1
@@ -876,7 +874,7 @@ func _time_up() -> void:
 		if not _round.act(index, action):
 			_round.act(index, Poker.Action.CALL)
 	else:
-		place.idle += 1
+		place.turn_ended(true)
 		var free := _round.to_call(index) == 0
 		_round.act(index, Poker.Action.CALL if free else Poker.Action.FOLD)
 	_moved()
@@ -908,6 +906,8 @@ func _end_hand() -> void:
 			_stand(index, "Your hand was played out and you were paid for your chips.")
 		elif place.idle >= idle_limit:
 			_stand(index, "You were away from the game, so you were paid for your chips.")
+		elif place.slow_turns() >= slow_limit:
+			_stand(index, "Your time ran out too often, so you were paid for your chips.")
 		elif place.chips != place.banked:
 			_bills.append(_bill(place, place.chips, place.chips))
 			place.busy = true
@@ -946,6 +946,7 @@ func _send(only: int = 0) -> void:
 func public_state() -> Dictionary:
 	var hand := _round
 	var seats: Array[Dictionary] = []
+	var regulars := _seats.filter(func(place: Seat) -> bool: return place.regular()).size()
 	for index in _seats.size():
 		var place := _seats[index]
 		var entry := {
@@ -953,7 +954,9 @@ func public_state() -> Dictionary:
 			"chips": place.chips,
 			"state": SeatState.WAITING if place.taken() else SeatState.EMPTY,
 			"bet": 0,
-			"cards": PackedInt32Array()
+			"cards": PackedInt32Array(),
+			"house": place.user_id == HOUSE,
+			"waits": place.plays() and not place.joined and regulars >= 2
 		}
 		if hand != null and hand.dealt[index] and place.taken():
 			entry["state"] = SeatState.FOLDED if hand.folded[index] else SeatState.PLAYING

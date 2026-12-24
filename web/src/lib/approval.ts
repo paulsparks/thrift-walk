@@ -5,6 +5,10 @@ import { rate } from "./market/procedures";
 import { fail } from "./market/validation";
 import { randomInt } from "node:crypto";
 
+/**
+ * The session these headers belong to, read from the database. Never renews
+ * it: proxy.ts does that, and passes the new cookie on.
+ */
 export function currentSession(headers: Headers) {
     return auth.api.getSession({
         headers,
@@ -74,13 +78,16 @@ export async function issueCode(headers: Headers) {
 // wrong codes; after that every wrong code means a wait that doubles, from
 // one minute up to a day. The count is forgotten after a week without a wrong
 // code, so a steady attacker gets about one guess a day per account and per
-// address.
+// address. During a wait no code is checked, not even a right one: otherwise
+// guesses during the wait would still find codes.
 //
 // Many unrelated people can share one address (a phone carrier's shared
 // IPv4, an office, a venue's Wi-Fi at a sign-up event), so an address gets
 // more free wrong codes than an account, and a right code clears both the
-// account's count and its address's. During a wait no code is checked, not
-// even a right one: otherwise guesses during the wait would still find codes.
+// account's count and its address's. The address's count and wait are only for
+// six-digit codes. A code of ten characters cannot be guessed, so it works
+// whatever others on the same address have typed. (Once no six-digit codes are
+// left unused, that form and the address's count can both go.)
 //
 // The counts live in the rate limit table (MarketRate): `<scope>` holds the
 // number of wrong codes until it is forgotten, `<scope>:wait` holds when the
@@ -128,7 +135,9 @@ export async function redeemCode(headers: Headers, value: unknown) {
         );
     const accountKey = `invite-guess:user:${session.user.id}`;
     const networkKey = `invite-guess:ip:${guessNetwork(clientIp(headers))}`;
-    const scopes = [accountKey, networkKey].sort();
+    const scopes = (
+        /^\d{6}$/.test(code) ? [accountKey, networkKey] : [accountKey]
+    ).sort();
     const attempt = await db.$transaction(async (tx): Promise<Attempt> => {
         // Lock this account before consuming a code. Parallel submissions for
         // the same account can only spend one, even with two valid codes.
@@ -139,9 +148,9 @@ export async function redeemCode(headers: Headers, value: unknown) {
             .forUpdate()
             .executeTakeFirstOrThrow();
         if (user.approved) return { approved: true };
-        // Lock the account's and the address's counts too (always in the
-        // same order), so parallel guesses wait for each other and each sees
-        // the wrong codes before it.
+        // Lock the counts this code falls under too (always in the same
+        // order), so parallel guesses wait for each other and each sees the
+        // wrong codes before it.
         const now = new Date();
         for (const key of scopes)
             await tx.$qb
@@ -186,7 +195,10 @@ export async function redeemCode(headers: Headers, value: unknown) {
             await tx.marketRate.deleteMany({
                 where: {
                     key: {
-                        in: scopes.flatMap((key) => [key, `${key}:wait`]),
+                        in: [accountKey, networkKey].flatMap((key) => [
+                            key,
+                            `${key}:wait`,
+                        ]),
                     },
                 },
             });

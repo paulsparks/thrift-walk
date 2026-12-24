@@ -83,7 +83,7 @@ func _ready() -> void:
 	_nameplate.pixel_size = 0.005
 	_nameplate.outline_size = 8
 	_nameplate.modulate = Color("fff8e9")
-	_nameplate.text = display_name
+	_nameplate.text = ChatFilter.tidy(display_name)
 	_nameplate.visibility_range_end = 25.0
 	add_child(_nameplate)
 	_speech = Label3D.new()

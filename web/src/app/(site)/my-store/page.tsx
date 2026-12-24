@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 
 import { OwnerInventory } from "@/components/owner-inventory";
 import { StorePageHeader } from "@/components/store-page-header";
+import { ITEM_LIMIT } from "@/lib/market/validation";
 import { getSessionDb } from "@/lib/session-db";
 
 export const metadata = {
@@ -34,7 +35,9 @@ export default async function MyStore() {
                     3D scan help
                 </Link>
             </StorePageHeader>
-            <OwnerInventory name={session.user.name} />
+            {/* The limit is handed over because its module holds server code,
+                which the browser should not have to download. */}
+            <OwnerInventory name={session.user.name} itemLimit={ITEM_LIMIT} />
         </main>
     );
 }

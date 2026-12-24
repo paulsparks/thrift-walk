@@ -105,7 +105,13 @@ export function RequestRecoveryForm() {
                     </button>
                 </Done>
             ) : (
-                <form onSubmit={submit} className="flex flex-col gap-5">
+                <form
+                    // Without it, a form sent before the page's JavaScript is
+                    // ready puts what was typed in the address.
+                    method="post"
+                    onSubmit={submit}
+                    className="flex flex-col gap-5"
+                >
                     <TextField
                         id="recover-email"
                         label="Email"
@@ -205,7 +211,13 @@ export function ResetPasswordForm({
                     </Link>
                 </Done>
             ) : (
-                <form onSubmit={submit} className="flex flex-col gap-5">
+                <form
+                    // Without it, a form sent before the page's JavaScript is
+                    // ready puts what was typed in the address.
+                    method="post"
+                    onSubmit={submit}
+                    className="flex flex-col gap-5"
+                >
                     <PasswordField
                         id="reset-password"
                         label="New password"

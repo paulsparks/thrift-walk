@@ -1,8 +1,8 @@
 extends Node
 ## No backend needed: checks the game server's side of the poker table
-## (poker_game.gd), against the stand-in for the bank that casino_smoke.gd
-## has. (poker_smoke.gd checks the rules, and tables_smoke.gd how the table
-## is played on screen.)
+## (poker_game.gd), against the stand-in for the bank (casino_bank.gd).
+## (poker_smoke.gd checks the rules, seats_smoke.gd who is dealt in and when,
+## and tables_smoke.gd how the table is played on screen.)
 ##
 ## - Sitting down, buying chips and getting up: what is refused, and what
 ##   each costs and returns.
@@ -21,7 +21,7 @@ extends Node
 ##   is accounted for.
 ##
 ## Run with THRIFT_API_URL=http://127.0.0.1:1.
-const CasinoSmoke := preload("res://tests/casino_smoke.gd")
+const CasinoBank := preload("res://tests/casino_bank.gd")
 const RANKS: Array[String] = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K"]
 const SUITS := "shdc"
 const FOLD := Poker.Action.FOLD
@@ -31,7 +31,7 @@ const RAISE := Poker.Action.RAISE
 
 ## The bank, which can also refuse to take tokens.
 class Bank:
-	extends CasinoSmoke.Bank
+	extends CasinoBank
 	## This many debits are refused before one gets through.
 	var failing_debits := 0
 	## Hands with this account in them are refused for good.
@@ -110,20 +110,7 @@ var _users: Dictionary[String, int] = {"alice": 11, "bob": 12, "cat": 13}
 
 
 func _ready() -> void:
-	_bank = Bank.new()
-	_bank.tree = get_tree()
-	_bank.users = {11: "alice", 12: "bob", 13: "cat"}
-	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
-	Casino.bank = _bank
-	Casino.retry_ms = 40
-	Casino.void_ms = 60
-	# Nobody here is really in the mall, and the hands are between players.
-	PokerGame.watch_players = false
-	PokerGame.house_sits = false
-	PokerGame.turn_ms = 60000
-	PokerGame.pause_ms = 30
-	PokerGame.house_ms = 10
-	PokerGame.serve()
+	_set_up()
 	_check_tally()
 	await _check_sitting()
 	await _check_hands()
@@ -139,6 +126,26 @@ func _ready() -> void:
 	await _check_request()
 	print("HOLDEM_SMOKE_PASS" if not _failed else "HOLDEM_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
+
+
+## A table that three accounts can play at, on a clock short enough to test.
+func _set_up() -> void:
+	_bank = Bank.new()
+	_bank.tree = get_tree()
+	_bank.users = {11: "alice", 12: "bob", 13: "cat"}
+	_bank.balances = {"alice": 100, "bob": 100, "cat": 15}
+	Casino.bank = _bank
+	Casino.retry_ms = 40
+	Casino.void_ms = 60
+	# Nobody here is really in the mall, and the hands are between players.
+	PokerGame.watch_players = false
+	PokerGame.house_sits = false
+	PokerGame.turn_ms = 60000
+	PokerGame.pause_ms = 30
+	# With so short a pause, chips are sold right up to the deal.
+	PokerGame.closing_ms = -60000
+	PokerGame.house_ms = 10
+	PokerGame.serve()
 
 
 func check(ok: bool, description: String) -> void:
@@ -288,6 +295,19 @@ func _play(moves: String) -> bool:
 	return true
 
 
+## Characters nobody can see are taken out of a name, or somebody could pass for
+## the reader ("You") or the house.
+func _check_seat_names() -> void:
+	var held := _held("alice")
+	for player: String in ["You" + char(0x200b), char(0x200d) + "Yo" + char(0x2060) + "u"]:
+		var sat := await PokerGame.take_seat(11, "alice", player, 20)
+		check(sat.ok as bool, "she sits down under another name")
+		var said := PokerGame.called(PokerGame.public_state().seats as Array, sat.seat as int, -1)
+		check(said == '"You"', "others read it in quotation marks: " + said)
+		check(PokerGame.leave_seat("alice").ok as bool, "and gets up")
+		check(await _until(_settled) and _held("alice") == held, "with all her tokens")
+
+
 func _state_seat(index: int) -> Dictionary:
 	return (PokerGame.public_state().seats as Array)[index]
 
@@ -332,6 +352,7 @@ func _check_sitting() -> void:
 	check(await _until(_settled) and _held("alice") == 100, "and has her 40 tokens back")
 	check(not _place(0).taken(), "her seat is free at once")
 	check(_refused(PokerGame.leave_seat("alice"), "not at the table"), "nobody gets up twice")
+	await _check_seat_names()
 	check((_bank.earned.get("alice", 0) as int) == 0, "chips bought and returned earn nothing")
 
 
@@ -476,14 +497,14 @@ func _check_house() -> void:
 	check(not _place(1).taken(), "is without the house")
 	check(_round().dealt == ([true, false, true, false, false] as Array[bool]), "alice and bob")
 	check((_state_seat(1).state as int) == PokerGame.SeatState.EMPTY, "its seat is empty")
+	check(_round().button == 0, "and bob, who has just sat down, is the big blind")
 	check(PokerGame.leave_seat("bob").ok as bool and await _until(_paid_out), "bob gets up")
-	var blind := 20 - _held("bob") + 67
-	check(blind in [1, 2] and _open("bob") == 0, "for the cost of his blind: %d" % blind)
+	check(_held("bob") == 85 and _open("bob") == 0, "for the 2 it cost him")
 	# Alone again, alice loses everything to the house.
 	PokerGame.house_plays = func(hand: PokerRound, index: int) -> int:
 		return RAISE if hand.can_raise(index) else CALL
-	# Alice has the button now, so the house is dealt first: the aces.
-	PokerGame.stacked = _cards("As Ah Ks Kh 2d 7c 9h Jd 3s")
+	# The button has moved on to the house, so alice is dealt first: the kings.
+	PokerGame.stacked = _cards("Ks Kh As Ah 2d 7c 9h Jd 3s")
 	var before := _held("alice")
 	check(await _call_down(7), "the house is back for the next hand")
 	check(_round().dealt[1] or _round().dealt[2], "in a seat of its own")
@@ -672,7 +693,7 @@ func _check_all_in() -> void:
 	check(await _until(func() -> bool: return _banking() == 0 and _open("cat") == 0), "and is paid")
 	# (The big blind she left in the pot comes back with her buy-in, and cat
 	# won it too: what a bank that refuses costs.)
-	await _bank.refund_round()
+	await _bank.refund_older_runs("f".repeat(16), false)
 	check(_held("alice") + _held("bob") + _held("cat") == 301, "her tokens come back at a restart")
 	check(await _until(func() -> bool: return _seat("cat") == null), "and the table is empty")
 
@@ -898,7 +919,7 @@ func _check_stopped() -> void:
 	)
 	# Half way through the next, with bets on the table, the server stops.
 	check(await _until(_dealt(number + 1)) and _play("r r"), "and a second hand is under way")
-	await _bank.refund_round()
+	await _bank.refund_older_runs("f".repeat(16), false)
 	check(_held("alice") == 80 + alice, "alice has what she had after the first hand")
 	check(_held("bob") == 80 + bob, "and so has bob: the unfinished hand does not count")
 

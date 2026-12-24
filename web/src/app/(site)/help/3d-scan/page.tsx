@@ -17,6 +17,7 @@ import {
 import {
     SCAN_MAX_ACTIVE_PER_USER,
     SCAN_MAX_NAME_LENGTH,
+    SCAN_MAX_PER_DAY,
     SCAN_MAX_PHOTO_BYTES,
     SCAN_MAX_PHOTOS,
     SCAN_MAX_STORED_PER_USER,
@@ -153,6 +154,10 @@ const groups: { title: string; faqs: Faq[] }[] = [
                             ones you no longer need to make room.
                         </p>
                         <p>
+                            You can start {SCAN_MAX_PER_DAY} scans in 24 hours.
+                            Ones you delete still count.
+                        </p>
+                        <p>
                             The scanner is shared by everyone. When too many
                             scans are waiting, a new upload is turned away with
                             "The scanner is busy right now". Try again a little
@@ -270,8 +275,9 @@ const groups: { title: string; faqs: Faq[] }[] = [
                             fewer than {SCAN_MIN_PHOTOS} or more than{" "}
                             {SCAN_MAX_PHOTOS} photos, a file that isn't JPG, PNG
                             or HEIC, a photo over {MAX_MB} MB, or already having{" "}
-                            {SCAN_MAX_ACTIVE_PER_USER} scans building or{" "}
-                            {SCAN_MAX_STORED_PER_USER} kept.
+                            {SCAN_MAX_ACTIVE_PER_USER} scans building,{" "}
+                            {SCAN_MAX_STORED_PER_USER} kept or{" "}
+                            {SCAN_MAX_PER_DAY} started in 24 hours.
                         </p>
                     </>
                 ),

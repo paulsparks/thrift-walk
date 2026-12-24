@@ -11,7 +11,9 @@ import type { MarketReceipt } from "~/zenstack/models";
 import type { SchemaType } from "~/zenstack/schema";
 
 import {
+    description,
     fail,
+    ITEM_LIMIT,
     listingUrl,
     MarketError,
     overlaps,
@@ -21,6 +23,7 @@ import {
     surfaceKind,
     surfaceStall,
     text,
+    title,
     WORLD_ID,
 } from "./validation";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -84,6 +87,27 @@ export async function rate(
 ) {
     if ((await hits(client, key, windowMs)) > limit)
         fail(429, "RATE_LIMITED", "Too many requests. Try again shortly.");
+}
+
+// Reading a whole store or the whole world is the most work a member can ask
+// for. One member's reads take turns, so that many sent at the same moment
+// leave room for everyone else's requests in between. (The game and the
+// website wait for one answer before they ask again.)
+const reading = new Map<string, Promise<unknown>>();
+async function wholeRead<T>(
+    client: Client,
+    uid: string,
+    { name, limit }: { name: string; limit: number },
+    read: () => Promise<T>,
+): Promise<T> {
+    await rate(client, `${uid}:${name}`, limit);
+    const mine = Promise.resolve(reading.get(uid)).then(read, read);
+    reading.set(uid, mine);
+    try {
+        return await mine;
+    } finally {
+        if (reading.get(uid) === mine) reading.delete(uid);
+    }
 }
 
 async function write<T>(
@@ -328,7 +352,11 @@ export async function worldRevision(client: Client) {
 // A snapshot of the world: every placement, and which stalls are claimed.
 // `viewer` is the player asking, who learns which stall is their own. The
 // game server passes null and is the only caller told who holds each stall.
+// It has no use for descriptions and links, by far the largest part, and its
+// HTTP client takes no answer over 8 MiB (Api.request in api.gd), which a few
+// stalls full of long texts would pass.
 function world(client: Client, viewer: string | null) {
+    const forPlayer = viewer !== null;
     return client.$transaction(
         async (tx) => {
             const rev = await tx.worldRevision.findUniqueOrThrow({
@@ -339,7 +367,18 @@ function world(client: Client, viewer: string | null) {
                     worldId: WORLD_ID,
                     item: { storeId: { not: null } },
                 },
-                include: { item: { include: { store: true } } },
+                include: {
+                    item: {
+                        select: {
+                            name: true,
+                            details: forPlayer,
+                            externalUrl: forPlayer,
+                            imageAssetId: true,
+                            scanJobId: true,
+                            store: { select: { name: true } },
+                        },
+                    },
+                },
                 orderBy: { id: "asc" },
             });
             const claims = await tx.stallClaim.findMany({
@@ -348,20 +387,11 @@ function world(client: Client, viewer: string | null) {
             });
             return {
                 revision: String(rev.revision),
-                placements: frames.flatMap(({ item, ...frame }) =>
-                    item.store
-                        ? [
-                              {
-                                  ...frame,
-                                  name: item.name,
-                                  details: item.details,
-                                  externalUrl: item.externalUrl,
-                                  imageAssetId: item.imageAssetId,
-                                  scanJobId: item.scanJobId,
-                                  storeName: item.store.name,
-                              },
-                          ]
-                        : [],
+                placements: frames.flatMap(
+                    ({ item: { store, ...item }, ...frame }) =>
+                        store
+                            ? [{ ...frame, ...item, storeName: store.name }]
+                            : [],
                 ),
                 stalls: claims.map((claim) => {
                     const mine = claim.userId === viewer;
@@ -393,7 +423,7 @@ export const marketProcedures = {
     },
     marketCreateStore: async ({ client, args }) => {
         const uid = user(client),
-            name = text(args.name, "Store name");
+            name = title(args.name, "Store name");
         await rate(client, `${uid}:stores`);
         return write(client, uid, args.receipt, async (tx) => {
             if ((await tx.store.count({ where: { ownerId: uid } })) >= 3)
@@ -419,22 +449,26 @@ export const marketProcedures = {
     },
     marketInventory: async ({ client, args }) => {
         const uid = user(client);
-        return client.$transaction(async (tx) => {
-            await owner(tx, uid, args.storeId);
-            const items = await tx.item.findMany({
-                where: { storeId: args.storeId },
-                include: { placement: true },
-                orderBy: { createdAt: "desc" },
-            });
-            return json({
-                accountId: uid,
-                items: items.map(({ placement: frame, ...item }) => ({
-                    ...item,
-                    placementId: frame?.id ?? null,
-                    placementRevision: frame?.revision ?? null,
-                })),
-            });
-        });
+        // The game asks when the inventory opens and after each change to it.
+        const often = { name: "inventory", limit: 120 };
+        return wholeRead(client, uid, often, () =>
+            client.$transaction(async (tx) => {
+                await owner(tx, uid, args.storeId);
+                const items = await tx.item.findMany({
+                    where: { storeId: args.storeId },
+                    include: { placement: true },
+                    orderBy: { createdAt: "desc" },
+                });
+                return json({
+                    accountId: uid,
+                    items: items.map(({ placement: frame, ...item }) => ({
+                        ...item,
+                        placementId: frame?.id ?? null,
+                        placementRevision: frame?.revision ?? null,
+                    })),
+                });
+            }),
+        );
     },
     marketSaveItem: async ({ client, args }) => {
         const uid = user(client);
@@ -451,6 +485,18 @@ export const marketProcedures = {
                 }))
             )
                 fail(404, "NOT_FOUND", "Item not found.");
+            // This member's changes take turns (see write), so items added at
+            // the same moment cannot all count the same free place.
+            if (
+                !args.id &&
+                (await tx.item.count({ where: { storeId: args.storeId } })) >=
+                    ITEM_LIMIT
+            )
+                fail(
+                    409,
+                    "ITEM_LIMIT",
+                    `A store can hold ${ITEM_LIMIT} items. Delete some to add more.`,
+                );
             if (!!args.imageAssetId === !!args.scanJobId)
                 fail(
                     422,
@@ -458,8 +504,8 @@ export const marketProcedures = {
                     "Choose either an image or a completed 3D scan.",
                 );
             const data = {
-                name: text(args.name, "Title"),
-                details: text(args.details, "Description", 5000),
+                name: title(args.name, "Title"),
+                details: description(args.details),
                 externalUrl: listingUrl(args.externalUrl),
                 imageAssetId: args.imageAssetId
                     ? text(args.imageAssetId, "Image")
@@ -599,7 +645,14 @@ export const marketProcedures = {
             return { ticket };
         });
     },
-    marketWorld: async ({ client }) => world(client, user(client)),
+    marketWorld: async ({ client }) => {
+        const uid = user(client);
+        // The game asks once a minute, and when something in the mall changes:
+        // up to about 200 times a minute if it never stops changing (see
+        // world_changed in game/scripts/store/market.gd).
+        const often = { name: "world", limit: 300 };
+        return wholeRead(client, uid, often, () => world(client, uid));
+    },
     marketServerWorld: async ({ client }) => world(client, null),
     marketClaimStall: async ({ client, args }) => {
         const stall = stallId(args.stallId);

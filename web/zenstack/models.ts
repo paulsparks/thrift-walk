@@ -56,6 +56,7 @@ export type TokenChange = $TypeDefResult<$Schema, "TokenChange">;
 export type CasinoVoid = $TypeDefResult<$Schema, "CasinoVoid">;
 export type CasinoClosed = $TypeDefResult<$Schema, "CasinoClosed">;
 export type CasinoPlayerRefund = $TypeDefResult<$Schema, "CasinoPlayerRefund">;
+export type CasinoFailedRefund = $TypeDefResult<$Schema, "CasinoFailedRefund">;
 export type CasinoRefunds = $TypeDefResult<$Schema, "CasinoRefunds">;
 export type MarketFrame = $TypeDefResult<$Schema, "MarketFrame">;
 export const Role = $schema.enums.Role.values;

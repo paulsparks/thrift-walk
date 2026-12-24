@@ -1,7 +1,7 @@
 extends Node3D
 ## No backend needed: checks that chips put on the roulette and baccarat
 ## tables can be taken off again while bets are open, with the stand-in for
-## the bank that casino_smoke.gd has.
+## the bank (casino_bank.gd).
 ##
 ## - The last chips put on a bet come off first, and their tokens come back.
 ## - Nothing comes off once the bets have closed, and nobody takes another
@@ -9,15 +9,18 @@ extends Node3D
 ## - A table with no bets left goes back to waiting: nothing is spun or dealt.
 ## - What was taken off is neither paid nor lost when the round is settled,
 ##   even when the backend could not be reached at the time.
+## - What a player at a table hears back, over a real connection.
 ##
 ## Run with THRIFT_API_URL=http://127.0.0.1:1.
 const MALL := preload("res://scenes/maps/retro_mall.tscn")
-const CasinoSmoke := preload("res://tests/casino_smoke.gd")
+const Bank := preload("res://tests/casino_bank.gd")
+const PacketGuard := preload("res://scripts/server/packet_guard.gd")
 const RED := Roulette.Spot.RED
 const BLACK := Roulette.Spot.BLACK
+const PORT := 18298
 
 var _failed := false
-var _bank: CasinoSmoke.Bank
+var _bank: Bank
 var _mall: Node3D
 
 
@@ -27,7 +30,7 @@ func _ready() -> void:
 	await _mall.ready
 	get_tree().current_scene = _mall
 	await get_tree().physics_frame
-	_bank = CasinoSmoke.Bank.new()
+	_bank = Bank.new()
 	_bank.tree = get_tree()
 	_bank.users = {11: "alice", 12: "bob"}
 	_bank.balances = {"alice": 100, "bob": 100}
@@ -50,6 +53,7 @@ func _ready() -> void:
 	await _check_roulette_outage()
 	await _check_baccarat()
 	await _check_panels()
+	await _check_answers()
 	print("TAKEBACK_SMOKE_PASS" if not _failed else "TAKEBACK_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
 
@@ -339,5 +343,82 @@ func _check_panels() -> void:
 	check(said.contains("nothing on that bet"), "with no chips there, it says so: %s" % said)
 	(chips[2] as Button).pressed.emit()
 	check((panel.get("_chip") as int) == 2, "and a chip can be picked up again")
+	# Getting back less than was bet is not a win, and is not shown as one.
+	var message := panel.get("_message") as Label
+	var colors: Array[Color] = []
+	for payout: int in [0, 20, 30, 40]:
+		Casino.roulette_settled.emit({"number": 4, "staked": 30, "payout": payout})
+		colors.append(message.get_theme_color("font_color"))
+	check(message.text.contains("get 40 back"), "the outcome is said: %s" % message.text)
+	check(colors[0] == colors[1] and colors[1] == colors[2], "a loss is not in a win's color")
+	check(colors[3] != colors[2], "and a win is")
 	InputMode.set_mode(InputMode.Mode.PLAYING)
 	Tokens.clear()
+
+
+# --- Over a connection -------------------------------------------------------------
+
+
+## A bet that is taken is answered without a refusal in it, and one that is
+## not says why.
+func _check_answers() -> void:
+	check(Server.listen(PORT, "127.0.0.1") == OK, "the server listens")
+	var root := Node.new()
+	root.name = "Client"
+	get_tree().root.add_child(root)
+	var api := SceneMultiplayer.new()
+	get_tree().set_multiplayer(api, root.get_path())
+	var casino := (Casino.get_script() as GDScript).new() as Node
+	casino.name = "Casino"
+	root.add_child(casino)
+	var baccarat := (BaccaratGame.get_script() as GDScript).new() as Node
+	baccarat.name = "BaccaratGame"
+	root.add_child(baccarat)
+	var client := WebSocketMultiplayerPeer.new()
+	check(client.create_client("ws://127.0.0.1:%d" % PORT) == OK, "a client starts")
+	api.multiplayer_peer = client
+	var here := func() -> bool: return client.get_unique_id() in multiplayer.get_peers()
+	check(await _until(here), "and connects")
+	# (The server gives a client its ID as it connects.)
+	var id := client.get_unique_id()
+	# As if it had been let in, and its player stood between the tables.
+	(multiplayer.multiplayer_peer as PacketGuard).admit(id)
+	Server._identities[id] = {"userId": "alice", "ready": true, "checked": Time.get_ticks_msec()}
+	var controller := PlayerController.new()
+	Server._players[id] = controller
+	var player := Node3D.new()
+	player.name = "%s%s" % [Server.PLAYER_NODE_PREFIX, id]
+	_mall.add_child(player)
+	_bank.users[id] = "alice"
+	var replies: Array[Dictionary] = []
+	var hear := func(reply: Dictionary) -> void: replies.append(reply)
+	casino.connect("roulette_answered", hear)
+	casino.connect("slot_answered", hear)
+	baccarat.connect("answered", hear)
+	var asks: Array[Array] = [
+		["roulette_table", casino, "_roulette_bet", RED, 2],
+		["baccarat_table", baccarat, "_bet", Baccarat.Spot.TIE, 2],
+		["slot_machine", casino, "_slot_spin", 1, 1]
+	]
+	for ask in asks:
+		var table := get_tree().get_first_node_in_group(str(ask[0])) as Node3D
+		if table is SlotMachine:
+			ask[3] = (table as SlotMachine).number
+		player.global_position = table.global_position
+		replies.clear()
+		(ask[1] as Node).rpc_id(1, str(ask[2]), ask[3], ask[4])
+		check(await _until(func() -> bool: return replies.size() == 1), "%s answers" % ask[0])
+		check(replies[0].ok as bool and not replies[0].has("message"), "yes: %s" % replies[0])
+		player.global_position = table.global_position + Vector3(50, 0, 0)
+		(ask[1] as Node).rpc_id(1, str(ask[2]), ask[3], ask[4])
+		check(await _until(func() -> bool: return replies.size() == 2), "and again")
+		var no := not (replies[1].ok as bool) and str(replies[1].message).begins_with("Walk up to")
+		check(no, "no, and why: %s" % replies[1])
+	check(await _until(func() -> bool: return _bank.open.is_empty()), "every round is settled")
+	client.close()
+	Server._identities.erase(id)
+	Server._players.erase(id)
+	controller.free()
+	get_tree().set_multiplayer(null, root.get_path())
+	root.queue_free()
+	multiplayer.multiplayer_peer = null

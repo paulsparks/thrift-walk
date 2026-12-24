@@ -19,7 +19,7 @@ export const metadata: Metadata = {
         "What ThriftWalk collects when you sign up, scan items, run a stall, play in the casino and chat in the mall, and what we do with it.",
 };
 
-const LAST_UPDATED = { iso: "2026-12-18", label: "December 18, 2026" };
+const LAST_UPDATED = { iso: "2026-12-22", label: "December 22, 2026" };
 
 function retention(contact: ReactNode): { what: string; how: ReactNode }[] {
     return [
@@ -348,10 +348,13 @@ function sections(config: SiteConfig): LegalSection[] {
                             <strong>Visible to other members:</strong> your
                             display name (above your character, next to your
                             chat messages and on the leaderboards), your store
-                            names, the items you put on display (with their
-                            photos, 3D models, prices and links), your avatar in
-                            the mall, anything you say in chat, and what you
-                            play on a casino table.
+                            names, the items in your stores, on display or not
+                            (with their photos, 3D models, prices and links),
+                            your avatar in the mall, anything you say in chat,
+                            and what you play on a casino table. If you are
+                            among the top players on the leaderboards, they also
+                            show your level, how many 3D scans you have finished
+                            and how many tokens you hold.
                         </li>
                         <li>
                             <strong>Private to you:</strong> your email address,
@@ -563,8 +566,9 @@ export default async function Privacy() {
                     our servers.
                 </>,
                 <>
-                    Other members see your display name, your stall and items,
-                    and what you say in chat. Your email address stays private.
+                    Other members see your display name, your stores and the
+                    items in them, and what you say in chat. Your email address
+                    stays private.
                 </>,
                 <>
                     You can ask to see, correct or delete your information at

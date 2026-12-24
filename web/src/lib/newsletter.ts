@@ -1,7 +1,6 @@
-import { after } from "next/server";
-
+import { afterResponse } from "./after-response";
 import { currentSession } from "./approval";
-import { auth } from "./auth";
+import { auth, EMAIL_MAX_LENGTH } from "./auth";
 import { db } from "./db";
 import { emailRoute, type SendResult, sendEmail } from "./email";
 import { takeEmailSlot } from "./email-quota";
@@ -56,8 +55,6 @@ export const UNSUBSCRIBE_LIMIT_PER_IP = 30;
 /** Test welcome emails an administrator may send themselves each minute. */
 export const TEST_WELCOME_LIMIT_PER_ADMIN = 2;
 
-export const MAX_EMAIL_LENGTH = 254;
-
 // Deliberately plainer than RFC 5321: letters, digits and . _ % + - before the
 // @ (starting and ending with a letter or digit), and a domain of dot-separated
 // labels ending in a letters-only top-level domain. It turns away typos and
@@ -72,7 +69,7 @@ export function normalizeEmail(value: unknown): string {
         fail(422, "INVALID_EMAIL", "Enter an email address.");
     const email = value.trim().toLowerCase();
     if (!email) fail(422, "INVALID_EMAIL", "Enter an email address.");
-    if (email.length > MAX_EMAIL_LENGTH)
+    if (email.length > EMAIL_MAX_LENGTH)
         fail(422, "INVALID_EMAIL", "That email address is too long.");
     if (!EMAIL.test(email) || email.includes(".."))
         fail(
@@ -138,7 +135,7 @@ export async function subscribe(
         .onConflict((oc) => oc.column("email").doNothing())
         .execute();
     const contact = readSiteConfig();
-    afterResponse(async () => {
+    afterResponse("newsletter email", async () => {
         await sendWelcome(address, contact);
         if (own) await sendRejoin(address);
     });
@@ -147,30 +144,6 @@ export async function subscribe(
 }
 
 const NO_CONTACT: SiteConfig = { discordUrl: null, contactEmail: null };
-
-const pending = new Set<Promise<unknown>>();
-
-/**
- * Runs `task` once the response has been sent (Next's `after`). Outside a
- * request, where `after` can't be used, it starts the task right away
- * without waiting for it; welcomeEmailsSettled() waits for those.
- */
-function afterResponse(task: () => Promise<unknown>) {
-    const run = () => task().catch((e) => console.error("newsletter email", e));
-    try {
-        after(run);
-        return;
-    } catch {
-        // Not inside a request.
-    }
-    const promise = run().finally(() => pending.delete(promise));
-    pending.add(promise);
-}
-
-/** Waits for emails started outside a request (for tests). */
-export async function welcomeEmailsSettled() {
-    while (pending.size) await Promise.all([...pending]);
-}
 
 /**
  * Sends the welcome email to an address on the list, at most once ever.
@@ -341,7 +314,7 @@ export async function confirmRejoin(token: unknown): Promise<boolean> {
     if (!count) return false;
     // In case it unsubscribed before its welcome email could be sent.
     const contact = readSiteConfig();
-    afterResponse(() => sendWelcome(email, contact));
+    afterResponse("newsletter email", () => sendWelcome(email, contact));
     return true;
 }
 

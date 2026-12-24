@@ -81,6 +81,8 @@ var _poll_again := false
 var _wanted_revision := -1
 var _change_pending := false
 var _next_poll := 0
+# Dedicated server: why the last read of the world failed, or "" if it worked.
+var _read_problem := ""
 var _downloads := 0
 # The last frame in which media was decoded, and how long that took so far.
 var _decode_frame := -1
@@ -174,6 +176,8 @@ func poll_world() -> void:
 	var result := await Api.request(
 		path, "POST" if Server.is_dedicated() else "GET", body, Server.is_dedicated()
 	)
+	if Server.is_dedicated():
+		_log_read(result)
 	if (
 		world == get_tree().current_scene
 		and epoch == Api.generation
@@ -195,6 +199,31 @@ func poll_world() -> void:
 	_wanted_revision = -1
 	if again:
 		poll_world()
+
+
+## Dedicated server: says in its log when it can no longer read the world, and
+## when it can again. It asks every SERVER_POLL_MS, so only a change is logged.
+func _log_read(result: Dictionary) -> void:
+	var problem := ""
+	if (result.status as int) != 200:
+		problem = str(result.get("reason", "HTTP %d, %s" % [result.status, Api.message(result)]))
+	elif not (result.data as Dictionary).has("revision"):
+		problem = "the answer makes no sense"
+	if problem == _read_problem:
+		return
+	_read_problem = problem
+	if problem.is_empty():
+		print("Market: the items and stalls can be read again.")
+	else:
+		push_error(
+			(
+				(
+					"Market: can't read the items and stalls from the web app: %s. Until this works, "
+					+ "players see changes late, and absent players may keep their stalls."
+				)
+				% problem
+			)
+		)
 
 
 ## The game server says the world is now at revision `next`. Fetches it, unless
@@ -252,7 +281,7 @@ func apply_snapshot(data: Dictionary, latest: bool = false) -> bool:
 	var seen: Dictionary = {}
 	for entry: Dictionary in data.get("placements", []):
 		var id := str(entry.id)
-		seen[id] = entry
+		seen[id] = ChatFilter.tidy_entry(entry)
 		if not frames.has(id) or not is_instance_valid(frames[id]):
 			var frame := FRAME.instantiate() as ProductFrame
 			frame.name = "Frame_" + id
@@ -269,7 +298,7 @@ func apply_snapshot(data: Dictionary, latest: bool = false) -> bool:
 	placements = seen
 	var claimed: Dictionary = {}
 	for claim: Dictionary in data.get("stalls", []):
-		claimed[str(claim.stallId)] = claim
+		claimed[str(claim.stallId)] = ChatFilter.tidy_entry(claim)
 	stalls = claimed
 	refreshed.emit()
 	return true
@@ -290,7 +319,7 @@ func set_my_stall(claim: Dictionary) -> void:
 	if not previous.is_empty():
 		stalls.erase(previous)
 	if not claim.is_empty():
-		var own := claim.duplicate()
+		var own := ChatFilter.tidy_entry(claim.duplicate())
 		own["mine"] = true
 		stalls[str(own.stallId)] = own
 	refreshed.emit()
@@ -365,7 +394,11 @@ static func picture_texture(
 			image.fix_alpha_edges()
 	if maxi(image.get_width(), image.get_height()) > limit:
 		# Halve first: one big resampling step would skip most of the pixels.
-		while maxi(image.get_width(), image.get_height()) >= limit * 2:
+		# (A picture one pixel wide or high can't be halved, and stays as it is.)
+		while (
+			maxi(image.get_width(), image.get_height()) >= limit * 2
+			and mini(image.get_width(), image.get_height()) > 1
+		):
 			image.shrink_x2()
 		var factor := float(limit) / maxi(image.get_width(), image.get_height())
 		# Down to two thirds or less, bilinear is the closer one, and much faster.

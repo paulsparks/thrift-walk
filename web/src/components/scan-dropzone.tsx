@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
     type ChangeEvent,
     type DragEvent,
+    type ReactNode,
     type SubmitEvent,
     useEffect,
     useId,
@@ -13,6 +14,7 @@ import {
 } from "react";
 
 import { fetchScans } from "@/components/scan-list";
+import { SessionEnded } from "@/components/session-ended";
 import {
     isScanActive,
     SCAN_MAX_ACTIVE_PER_USER,
@@ -26,7 +28,6 @@ import {
 } from "@/lib/scan-config";
 
 const MAX_MB = SCAN_MAX_PHOTO_BYTES / 1024 / 1024;
-const SIGN_IN = "/sign-in?redirect=/my-store/upload";
 
 type Photo = {
     file: File;
@@ -92,7 +93,7 @@ export function ScanDropzone() {
     const [name, setName] = useState("");
     const [uploading, setUploading] = useState(false);
     const [progress, setProgress] = useState(0);
-    const [error, setError] = useState<string>();
+    const [error, setError] = useState<ReactNode>();
     const [notice, setNotice] = useState<string>();
     const [skipped, setSkipped] = useState<string[]>([]);
     const [dragging, setDragging] = useState(false);
@@ -205,7 +206,13 @@ export function ScanDropzone() {
         try {
             const res = await sendScan(body, xhr, setProgress);
             if (res.status === 401) {
-                window.location.assign(SIGN_IN);
+                // The chosen photos stay on the page.
+                setError(
+                    <SessionEnded
+                        back="/my-store/upload"
+                        task="start the scan"
+                    />,
+                );
                 return;
             }
             if (res.status < 200 || res.status >= 300) {
@@ -489,7 +496,7 @@ export function ScanDropzone() {
                         {uploading && (
                             <span className="loading loading-spinner loading-sm" />
                         )}
-                        Start 3D scan
+                        <span>Start 3D scan</span>
                     </button>
                     {!uploading && enough && !name.trim() && !blocked && (
                         <p className="self-center text-sm text-base-content/80">

@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { type SubmitEvent, useState } from "react";
 
 import { signIn } from "@/lib/auth-client";
 
+import { COOKIES_BLOCKED, enter } from "../_components/enter";
 import {
     FormError,
     PasswordField,
@@ -21,13 +21,16 @@ export function SignInForm({
     /** The forgot-password page, or null when recovery is unavailable. */
     recoveryHref: string | null;
 }) {
-    const router = useRouter();
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string>();
 
     async function onSubmit(e: SubmitEvent<HTMLFormElement>) {
         e.preventDefault();
         if (loading) return;
+        if (!navigator.cookieEnabled) {
+            setError(COOKIES_BLOCKED);
+            return;
+        }
         const data = new FormData(e.currentTarget);
 
         try {
@@ -42,9 +45,8 @@ export function SignInForm({
                         setLoading(true);
                     },
                     onSuccess: () => {
-                        // Leave `loading` on while navigating.
-                        router.replace(redirectTo);
-                        router.refresh();
+                        // Leave `loading` on until the next page is here.
+                        enter(redirectTo);
                     },
                     onError: (ctx) => {
                         setLoading(false);
@@ -66,7 +68,9 @@ export function SignInForm({
     }
 
     return (
-        <form onSubmit={onSubmit} className="flex flex-col gap-5">
+        // `post`: sent before the page's JavaScript is ready, a form would
+        // otherwise put what was typed in the address.
+        <form method="post" onSubmit={onSubmit} className="flex flex-col gap-5">
             <TextField
                 id="sign-in-email"
                 label="Email"

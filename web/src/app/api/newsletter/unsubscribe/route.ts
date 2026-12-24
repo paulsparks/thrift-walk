@@ -1,3 +1,4 @@
+import { escapeHtml } from "@/lib/email";
 import { boundedBody, MarketError } from "@/lib/market/validation";
 import {
     clientIp,
@@ -7,8 +8,7 @@ import {
     limitUnsubscribe,
     unsubscribe,
 } from "@/lib/newsletter";
-
-import { createHash } from "node:crypto";
+import { plainPage } from "@/lib/plain-page";
 
 export const runtime = "nodejs";
 
@@ -30,72 +30,8 @@ export const runtime = "nodejs";
 //   /api/newsletter/unsubscribe?rejoin=...
 // Its token is signed and expires (sendRejoin in lib/newsletter.ts). It lives
 // here because it needs the same signed-out access, page and rate limit.
-//
-// The page is plain HTML with its own small stylesheet in the site's two
-// themes, as it is not part of the app's layout.
 
 const MAX_BODY_BYTES = 4096;
-
-const STYLE = `
-:root{--paper:#f4f1de;--wall:#eae6cc;--ink:#1e222a;--shadow:#1e222a;--tile-a:#f4f1de;--tile-b:#457b9d;color-scheme:light}
-:root[data-theme=thriftwalk-night]{--paper:#1e222a;--wall:#272c37;--ink:#f4f1de;--shadow:#00a896;--tile-a:#272c37;color-scheme:dark}
-@media (prefers-color-scheme:dark){:root:not([data-theme]){--paper:#1e222a;--wall:#272c37;--ink:#f4f1de;--shadow:#00a896;--tile-a:#272c37;color-scheme:dark}}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:var(--paper);color:var(--ink);font:1.125rem/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{background:#14171c;padding:.875rem 1.5rem;border-bottom:4px solid #00a896;box-shadow:0 4px 0 #ff4b4b}
-.sign{display:inline-block;background:#14171c;color:#ff6b6b;font:700 .95rem/1.2 ui-monospace,"Courier New",monospace;letter-spacing:.14em;text-transform:uppercase;padding:.35rem .8rem;border:2px solid #00a896;border-radius:.375rem;text-shadow:0 0 10px rgb(255 75 75/.55)}
-header a.sign{font-size:1.125rem;text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
-.tiles{height:1.5rem;background-color:var(--tile-a);background-image:conic-gradient(var(--tile-b) 25%,transparent 0 50%,var(--tile-b) 0 75%,transparent 0);background-size:1.5rem 1.5rem;border-bottom:2px solid var(--ink)}
-main{flex:1;display:grid;place-items:center;padding:3rem 1.5rem}
-.card{width:100%;max-width:34rem;background:var(--wall);border:2px solid var(--ink);border-radius:1.25rem;box-shadow:6px 6px 0 var(--shadow);padding:2rem}
-h1{font:800 clamp(1.75rem,5vw,2.25rem)/1.15 "Arial Black",Impact,system-ui,sans-serif;margin:1rem 0 .75rem}
-p{margin:0 0 1rem}
-form{margin-top:1.5rem}
-button,.button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:.5rem 1.5rem;border-radius:2rem;border:2px solid var(--ink);background:var(--ink);color:var(--paper);font:inherit;font-weight:700;text-decoration:none;cursor:pointer;box-shadow:3px 3px 0 var(--shadow)}
-button:hover,.button:hover{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--shadow)}
-a{color:inherit;text-underline-offset:3px}
-:focus-visible{outline:3px solid #00a896;outline-offset:2px}
-.rails{height:.75rem;background:linear-gradient(#00a896 0 50%,#ff4b4b 0)}
-@media (prefers-reduced-motion:reduce){button:hover,.button:hover{transform:none}}
-`;
-
-// Picks the same theme as the rest of the site (the toggle saves it in
-// localStorage, which this page shares), before anything is painted.
-const SCRIPT = `try{var t=localStorage.getItem("tw-theme");if(t==="thriftwalk"||t==="thriftwalk-night")document.documentElement.dataset.theme=t}catch(e){}`;
-
-const hash = (text: string) =>
-    `'sha256-${createHash("sha256").update(text).digest("base64")}'`;
-
-const HEADERS = {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
-    // The token is in the URL: never send it on to another site.
-    "Referrer-Policy": "no-referrer",
-    "X-Robots-Tag": "noindex",
-    "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": [
-        "default-src 'none'",
-        `style-src ${hash(STYLE)}`,
-        `script-src ${hash(SCRIPT)}`,
-        "form-action 'self'",
-        "base-uri 'none'",
-        // No one can frame the button and trick a click on it.
-        "frame-ancestors 'none'",
-    ].join("; "),
-};
-
-const escapeHtml = (text: string) =>
-    text.replace(
-        /[&<>"']/g,
-        (c) =>
-            ({
-                "&": "&amp;",
-                "<": "&lt;",
-                ">": "&gt;",
-                '"': "&quot;",
-                "'": "&#39;",
-            })[c] as string,
-    );
 
 type Page = {
     title: string;
@@ -106,39 +42,13 @@ type Page = {
 };
 
 function page({ title, body, action }: Page, status = 200) {
-    const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<meta name="color-scheme" content="light dark">
-<title>${escapeHtml(title)} | ThriftWalk</title>
-<script>${SCRIPT}</script>
-<style>${STYLE}</style>
-</head>
-<body>
-<header><a class="sign" href="/">ThriftWalk</a></header>
-<div class="tiles" aria-hidden="true"></div>
-<main>
-<div class="card">
-<p class="sign">Mailing list</p>
-<h1>${escapeHtml(title)}</h1>
-${body.map((p) => `<p>${escapeHtml(p)}</p>`).join("\n")}
-${
-    action
+    const button = action
         ? `<form method="post" action="/api/newsletter/unsubscribe">
 <input type="hidden" name="${action.name}" value="${escapeHtml(action.token)}">
 <button type="submit">${escapeHtml(action.button)}</button>
 </form>`
-        : `<p><a class="button" href="/">Go to ThriftWalk</a></p>`
-}
-</div>
-</main>
-<div class="rails" aria-hidden="true"></div>
-</body>
-</html>`;
-    return new Response(html, { status, headers: HEADERS });
+        : `<p><a class="button" href="/">Go to ThriftWalk</a></p>`;
+    return plainPage({ sign: "Mailing list", title, body, button }, status);
 }
 
 const INVALID: Page = {

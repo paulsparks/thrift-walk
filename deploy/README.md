@@ -42,10 +42,12 @@ Add the following to the private `.env.production` using an editor. Supply real 
 # /opt/thriftwalk/.env.production
 COMPOSE_FILE=docker-compose.yaml:thrift-walk/deploy/runpod/compose.yaml
 RUNPOD_ENDPOINT_ID=rzkm43jcdkixzj
-RUNPOD_API_KEY=<key with access to invoke and poll this endpoint>
+RUNPOD_API_KEY='<key with access to invoke and poll this endpoint>'
 PUBLIC_ORIGIN=https://market.example.com
-SCAN_TRANSFER_SECRET=<output of openssl rand -hex 32>
+SCAN_TRANSFER_SECRET='<output of openssl rand -hex 32>'
 ```
+
+**Put every password and key in `.env.production` between single quotes**, as here. Without them Compose reads a dollar sign as the start of a variable's name and quietly passes on something else: `ab$cd` becomes `ab`. The only sign is a warning such as `The "cd" variable is not set`. Write a single quote inside the value as `\'`. On a server that already runs, leave `POSTGRES_PASSWORD` exactly as it is, without adding quotes: the database keeps the password it was created with.
 
 For the in-checkout layout, use `COMPOSE_FILE=docker-compose.yaml:deploy/runpod/compose.yaml`. Keeping the file list in the env file applies the same services to startup, updates, backups, and maintenance. Set `PUBLIC_ORIGIN` to the **production HTTPS origin** for the dispatcher. The GPU handler uses the signed URLs supplied in each job and needs no origin environment variable. Runpod must be able to reach the signed transfer URLs through your ingress without an interactive login. See the [worker deployment guide](runpod/README.md) for GPU image updates. A website deployment does not require publishing a GPU image.
 
@@ -72,7 +74,7 @@ To send through the team's Gmail account, thriftwalkcap@gmail.com:
    SMTP_HOST=smtp.gmail.com
    SMTP_PORT=587
    SMTP_USER=thriftwalkcap@gmail.com
-   SMTP_PASS=<the 16-letter app password>
+   SMTP_PASS='<the 16-letter app password>'
    EMAIL_FROM='ThriftWalk <thriftwalkcap@gmail.com>'
    ```
 
@@ -80,6 +82,21 @@ To send through the team's Gmail account, thriftwalkcap@gmail.com:
 5. Check it: an administrator opens **/admin/newsletter** and presses **Send me a test**, which emails the welcome email to their own account's address. If it fails, the web log (`docker compose --env-file .env.production logs web`) has a line starting `email: sending by smtp failed` with the error code.
 
 Gmail sends as the account itself, so `EMAIL_FROM` must use the same address (or an alias added to that Gmail account). A personal Gmail account can send only a few hundred messages a day: plenty for welcome emails and password resets, not for emailing a large list at once. For that, use a mail service with its own SMTP settings. Revoking the app password in the Google account stops the site's email at once.
+
+### Memory ceilings
+
+Every service has a ceiling for memory, so that one running wild cannot take the whole server down. The one that reaches its ceiling is stopped and started again by itself; the others keep running. The defaults suit a server with 4 GB of memory. They are ceilings, not reservations: an idle site uses well under 1 GB. On a server with more or less memory, set your own in `.env.production` and run `dc up -d` (`dc` is defined under **Start and check** below):
+
+| Setting | Default | What for |
+| --- | --- | --- |
+| `WEB_MEMORY` | `2g` | The website and its API. It holds each scan's photos in memory while they arrive: about 100 MB when idle, and up to 750 MB more for one scan at the largest size (20 photos of 10 MB). It lets in only as many uploads at once as fit: one of the largest size at `1g`, two at `2g`, five at `4g`. On a 2 GB server use `1g`. |
+| `POSTGRES_MEMORY` | `1g` | The database |
+| `GAME_MEMORY` | `512m` | The game server |
+| `CADDY_MEMORY` | `512m` | Caddy |
+| `TOOLS_MEMORY` | `1g` | `migrate` and `cleanup`, which run only for a moment |
+| `DISPATCHER_MEMORY` | `256m` | The Runpod dispatcher |
+
+`0` means no ceiling. To see what each service uses now, run `docker stats --no-stream`. If one keeps restarting, `sudo journalctl -k | grep -i 'out of memory'` shows whether it reached its ceiling. Building the images is not covered by these ceilings.
 
 ### Start and check
 
@@ -124,8 +141,15 @@ For cloud scans, upload 3–20 photos as an approved user. Check that the job co
 
 1. Record the running source revision and image IDs (`dc images`), the Compose files, bind paths, and project name. Preserve any locally customized Caddyfile or Compose settings. For older in-checkout deployments add `THRIFT_SOURCE_DIR=.` to the existing env file. Keep existing credentials, especially the database password. Changing its env value alone does not change the PostgreSQL role password.
 2. Drain pending and processing scans before maintenance. Pause new uploads and check the queue in PostgreSQL with `SELECT status, count(*) FROM scan_job GROUP BY status;`. When moving from a local worker or another host, copy the entire previous scan root to the configured scan bind path, preserving per-job directories. Stop the old worker before starting the dispatcher. If old data lives in named volumes, restore it into the target bind paths first.
-3. Take a consistent backup as described below. Fetch the desired release in the source checkout and run `git lfs pull`. In a separate deployment directory, merge the release’s `thrift-walk/docker-compose.yaml` into the active parent `docker-compose.yaml`. Compare the checkout’s `deploy/Caddyfile` with your active `config/Caddyfile`, and carry over its security `header` block (HSTS, `nosniff`, frame protection) and the two `request_body` limits at the top of the last `handle` block (215MB for the scan and stall image uploads, 1MiB for every other request to the web app); `configure.sh` never replaces an existing copy. Carry over its `@game_assets` block too: with the old one Caddy marks the game's files `no-cache`, and returning players ask for each of them again. Without the limits Caddy passes request bodies of any size to the web app. After editing it, run `dc restart caddy`, not `caddy reload`: Compose mounts that one file, and many editors (and `sed -i`) save by writing a new file in its place, which a running container never sees, so a reload would quietly load the old settings. Check `dc logs --tail=20 caddy` for errors after the restart. In particular, the web health probe must send its service credential. Add the overlay/env settings above when enabling Runpod. Create the scan directory and set ownership and permissions as in the fresh install.
-4. Run `dc config -q`, check `dc config --services`, then `dc build`. A failed build leaves the running containers in place. For cutover, stop the app services as in the backup procedure, take a final consistent backup if writes resumed, then run `dc up -d --wait --wait-timeout 300` and repeat the acceptance checks. PostgreSQL migrations run automatically. Existing non-admin users need approval after this upgrade.
+3. Take a consistent backup as described below. Fetch the desired release in the source checkout and run `git lfs pull`. In a separate deployment directory, merge the release’s `thrift-walk/docker-compose.yaml` into the active parent `docker-compose.yaml`. Its `x-limits` and `x-app` blocks, with the `<<:`, `mem_limit`, `cap_drop` and `cap_add` lines of each service, set the memory and process limits (see **Memory ceilings** above). Then update your active `config/Caddyfile`; `configure.sh` never replaces an existing copy. If you never changed it, keep a backup of it and copy the checkout’s `deploy/Caddyfile` over it. If you did, compare the two files and carry over every one of these blocks:
+   - `(log_without_tokens)` at the very top, and the two `log` blocks in the global options under it. Without them Caddy's log shows the secret links for password resets and scan files whenever a request fails.
+   - `(security_headers)` and the line `import security_headers` at the top of the site block. They replace the older `header` block with HSTS, `nosniff` and frame protection.
+   - `@game_assets`. With the old one Caddy marks the game's files `no-cache`, and returning players ask for each of them again.
+   - `@uploads`, `@stall_image` and `@other_requests` with their `request_body` limits in the last `handle` block: 215MB for a scan's photos and results, 11MB for a stall image, 1MiB for every other request to the web app. Without them Caddy passes request bodies of any size to the web app.
+   - `handle_errors` at the end of the site block: what visitors see while the web app or the game server is down.
+
+   After editing it, check it with `dc run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile`, then run `dc restart caddy`, not `caddy reload`: Compose mounts that one file, and many editors (and `sed -i`) save by writing a new file in its place, which a running container never sees, so a reload would quietly load the old settings. Check `dc logs --tail=20 caddy` for errors after the restart. In particular, the web health probe must send its service credential. Add the overlay/env settings above when enabling Runpod. Create the scan directory and set ownership and permissions as in the fresh install.
+4. Run `dc config -q`, check `dc config --services`, then `dc build` and `dc pull postgres caddy` (their newest fixes; PostgreSQL stays on version 18). A failed build leaves the running containers in place. For cutover, stop the app services as in the backup procedure, take a final consistent backup if writes resumed, then run `dc up -d --wait --wait-timeout 300` and repeat the acceptance checks. PostgreSQL migrations run automatically. Existing non-admin users need approval after this upgrade.
 5. If startup fails, inspect `dc ps -a` and `dc logs --tail=100 migrate web game caddy` plus dispatcher logs. Preserve failed migration details. For rollback use the matching previous source/configuration and images. If the old app is incompatible with a migrated schema, restore the pre-upgrade database and files to fresh paths before restarting it. Retain the original paths through verification.
 
 Ordinary `dc down` and recreation preserve host data and named volumes. `down -v` removes Caddy’s certificate/config volumes. Keep PostgreSQL on major version 18 until a planned major upgrade. Run `dc run --rm cleanup` periodically to remove old unattached marketplace images, expired rate-limit buckets, expired sessions, and request receipts and called-off bet markers older than a day. The deployment does not schedule it: add it to the host's cron or a systemd timer. Every service keeps at most 5 log files of 20 MB (the `x-logging` block in `docker-compose.yaml`); containers created before that block existed only take it up after `dc up -d --force-recreate`. Keep one game server and one dispatcher per database.

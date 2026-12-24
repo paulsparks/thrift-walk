@@ -24,6 +24,11 @@ services:
           create_host_path: false
 
   scan-dispatcher:
+    # The same limits as the services in the main Compose file.
+    mem_limit: ${DISPATCHER_MEMORY:-256m}
+    pids_limit: 256
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     logging:
       driver: local
       options:

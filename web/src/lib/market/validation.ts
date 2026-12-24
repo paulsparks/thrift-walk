@@ -1,3 +1,5 @@
+import { textProblem } from "../text-rules";
+
 export class MarketError extends Error {
     constructor(
         public status: number,
@@ -37,8 +39,45 @@ export function text(value: unknown, field: string, max = 120): string {
         );
     return trimmed;
 }
+/** `value`, unless others could not read it as it is (see textProblem). */
+function readable(value: string, field: string, prose = false): string {
+    const problem = textProblem(value, prose);
+    if (problem) fail(422, "INVALID_INPUT", `${field} ${problem}`);
+    return value;
+}
+/**
+ * The name of a store or an item: text for others to read, on one line. Tabs
+ * and line breaks come along when a name is pasted, so they become spaces.
+ */
+export function title(value: unknown, field: string): string {
+    const line =
+        typeof value === "string"
+            ? value.replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/g, " ")
+            : value;
+    return readable(text(line, field), field);
+}
+/**
+ * An item's description: text for others to read, which may have line breaks.
+ * The rarer kinds, which some programs paste, become ordinary ones.
+ */
+export function description(value: unknown): string {
+    const lines =
+        typeof value === "string"
+            ? value.replace(/[\v\f\u0085\u2028\u2029]/g, "\n")
+            : value;
+    return readable(text(lines, "Description", 5000), "Description", true);
+}
+/**
+ * Whether `id`, taken from an address, could be one of ours (they are UUIDs
+ * and cuids). Look up only those: the database refuses a NUL character with
+ * an error, where the answer should be "not found".
+ */
+export function validId(id: string): boolean {
+    return /^[A-Za-z0-9_-]{1,64}$/.test(id);
+}
+const LISTING_URL_LIMIT = 2048;
 export function listingUrl(value: unknown): string {
-    const raw = text(value, "Listing URL", 2048);
+    const raw = text(value, "Listing URL", LISTING_URL_LIMIT);
     let url: URL;
     try {
         url = new URL(raw);
@@ -47,8 +86,20 @@ export function listingUrl(value: unknown): string {
     }
     if (url.protocol !== "https:" || url.username || url.password)
         fail(422, "INVALID_URL", "Use HTTPS without embedded credentials.");
+    // This form is what is stored, and sent back when the item is edited. It
+    // can be many times longer than what was typed: "é" becomes "%C3%A9".
+    if (url.href.length > LISTING_URL_LIMIT)
+        fail(
+            422,
+            "INVALID_URL",
+            `This link is too long. Links can have ${LISTING_URL_LIMIT} characters, and accented or non-Latin letters count as several.`,
+        );
     return url.href;
 }
+
+// The most items one store may hold. A full stall shows about half as many,
+// and lists of a store's items are sent whole, so their size needs a limit.
+export const ITEM_LIMIT = 200;
 // The only world. Its WorldRevision row is created by migrations, and
 // WORLD_ID in game/scripts/server/server.gd must match.
 export const WORLD_ID = "retro_mall";
@@ -200,23 +251,38 @@ export function sameOrigin(req: Request) {
         fail(403, "INVALID_ORIGIN", "Request origin was rejected.");
 }
 
+/**
+ * A request's body, refused if it is over `limit` bytes or if `fits`, which
+ * sees every chunk as it arrives, says no to one.
+ *
+ * A refused body is never left half read. The proxy shares its connections to
+ * this server between all visitors, and one with the rest of a body stuck in
+ * it makes the next visitor wait several seconds, or fail.
+ */
 export async function boundedBody(
     req: Request,
     limit: number,
+    fits: (chunk: Uint8Array) => boolean = () => true,
 ): Promise<Uint8Array> {
+    const refuse = () =>
+        fail(422, "REQUEST_TOO_LARGE", "Request exceeds the allowed size.");
+    // Node clears away a body that nobody has started to read.
+    if (Number(req.headers.get("content-length")) > limit) refuse();
     const reader = req.body?.getReader();
     if (!reader) return new Uint8Array();
-    const chunks: Uint8Array[] = [];
+    let chunks: Uint8Array[] = [];
     let size = 0;
+    let refused = false;
     while (true) {
         const next = await reader.read();
         if (next.done) break;
+        // Once refused, read on to the end, but keep nothing.
+        if (refused) continue;
         size += next.value.length;
-        if (size > limit) {
-            await reader.cancel();
-            fail(422, "REQUEST_TOO_LARGE", "Request exceeds the allowed size.");
-        }
-        chunks.push(next.value);
+        refused = size > limit || !fits(next.value);
+        if (refused) chunks = [];
+        else chunks.push(next.value);
     }
+    if (refused) refuse();
     return Buffer.concat(chunks);
 }

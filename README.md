@@ -192,8 +192,10 @@ an item uses it.
   on a server, see "Turn an older scan" in `deploy/README.md`.
 - A picture over 1024 pixels also gets a 1024-pixel copy (`<id>.frame.webp`) for the
   game (`?frame=1`). Older uploads have none, and the game gets the original.
-- An account can upload 200 images in 24 hours (`DAILY_UPLOAD_LIMIT` in
-  `web/src/lib/market/media.ts`).
+- An account can upload 200 images in 24 hours, two at a time (`DAILY_UPLOAD_LIMIT` and
+  `UPLOADS_AT_ONCE` in `web/src/lib/market/media.ts`). A store holds 200 items
+  (`ITEM_LIMIT` in `web/src/lib/market/validation.ts`).
+- The limits on scans, such as 30 in 24 hours, are in `web/src/lib/scan-config.ts`.
 - The cleanup job (`pnpm media:cleanup` in `web/`, `dc run --rm cleanup` in a
   deployment) removes old unattached images, expired rate limits and sessions, and
   request receipts older than a day. Nothing runs it by itself; schedule it.
@@ -408,9 +410,11 @@ the cloth, with buttons on it; close the prompt or press Escape to get up.
   cards, split once; no insurance or surrender.
 - **Poker** seats five. The blinds are 1 and 2; bets are 2, then 4 from the turn, at
   most four a round. The house keeps 1 chip in 20 of a pot that saw the flop, 3 at
-  most. A player has 30 seconds a move, then checks or folds; twice running and they
-  are stood up. Getting up folds the hand (unless all in) and pays out the chips left.
-  The pause menu keeps the seat.
+  most. A player has 30 seconds a move, then checks or folds; twice running, or three
+  times in their last ten turns, and they are stood up. Whoever sits down starts as the
+  big blind, so with two or more others playing they wait until it reaches their seat.
+  Getting up folds the hand (unless all in) and pays out the chips left. The pause menu
+  keeps the seat.
 - **The house's player** joins someone alone at the poker table (`poker_house.gd`). A
   good player beats it over time. `house_sits` in `poker_game.gd` turns it off.
 - **Chips:** each chip on a table is one token. At roulette and baccarat, choose
@@ -428,8 +432,11 @@ changing one, run the tests: they work out the new returns.
   player has left. Every request has an ID that is applied once.
 - **If the game server stops in the middle of a round**, the next start refunds every
   bet still open. Poker players get the chips they had after the last finished hand,
-  because a hand is settled for the whole table in one request (`casino-hand`). This
-  needs exactly one game server per database.
+  because a hand is settled for the whole table in one request (`casino-hand`). The
+  refund is repeated a minute after the start and then every five minutes, because a
+  bet the last run sent can still arrive late. Bets of the run that is on are left
+  alone: every start makes an ID that is part of its rounds' names. This needs exactly
+  one game server per database.
 - If the backend can't be reached, new bets are refused (and returned if they were
   taken after all), and wins and take-backs are repeated until they go through. If it
   refuses to take a bet back, the chips go back on the table.
@@ -485,14 +492,14 @@ THRIFT_API_URL=http://127.0.0.1:1 godot --headless --path game res://tests/<name
 | Movement and server | `crouch_smoke`, `snapshot_smoke`, `server_smoke`, `guard_smoke` |
 | Screens and controls | `menu_smoke`, `ui_flow_smoke`, `chat_smoke`, `touch_smoke`, `touch_fingers_smoke` |
 | Tokens and casino | `tokens_smoke`, `casino_smoke`, `wheel_smoke`, `takeback_smoke`, `tables_smoke` |
-| Cards | `cards_smoke` (baccarat, blackjack), `poker_smoke` (rules), `holdem_smoke` (table) |
+| Cards | `cards_smoke` (baccarat, blackjack), `poker_smoke` (rules), `holdem_smoke` and `seats_smoke` (table) |
 
 `native_smoke` plays as a signed-in player against a real backend and game server;
 `TEST_CASINO=play` or `cards` adds casino games.
 
 **Web:** `test:market`, `test:tokens`, `test:newsletter`, `test:leaderboards`,
 `test:account` and `test:auth` need a **disposable** Postgres on a 554xx port, where
-they create and drop their own database (`test:level` needs none):
+they create and drop their own database (`test:level` and `test:pages` need none):
 
 ```sh
 cd web
@@ -500,3 +507,7 @@ DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?schema=public" pnpm
 ```
 
 **Worker:** from `worker/`, run `python -m unittest discover -p "test_*.py"`.
+
+**Deployment files:** `node --test scripts/deploy.test.mjs` from the repository
+root. It starts no containers, and skips the parts that need Docker Compose or
+Caddy when they are missing (`CADDY=/path/to/caddy` if it is not on the PATH).

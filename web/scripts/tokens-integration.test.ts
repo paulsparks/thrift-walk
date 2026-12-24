@@ -11,6 +11,7 @@ import {
 } from "@/lib/tokens/procedures";
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -248,6 +249,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
     type Refunds = {
         bets: number;
         refunded: (Held & { playerId: string; amount: number })[];
+        failed: { playerId: string; code: string }[];
     };
     const openBets = async () =>
         (
@@ -271,6 +273,10 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             "casino-refund",
             body,
         ) as Promise<Refunds>;
+    const refundOlder = (run: unknown) =>
+        serverOperation(serverRequest(), "casino-refund-older", {
+            run,
+        }) as Promise<Refunds>;
     // The ledger's refunds of one bet: there must never be two.
     const refundsOf = async (userId: string, requestId: string) =>
         (
@@ -451,6 +457,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 "casino-void",
                 "casino-close",
                 "casino-refund",
+                "casino-refund-older",
                 "casino-hand",
             ]) {
                 const body = {
@@ -953,7 +960,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 scanRoute.DELETE(
                     new NextRequest(`${origin}/api/scan/${id}`, {
                         method: "DELETE",
-                        headers: { cookie },
+                        headers: { cookie, origin },
                     }),
                     { params: Promise.resolve({ id }) },
                 );
@@ -1041,7 +1048,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                                 `${origin}/api/scan/${cancelled.id}`,
                                 {
                                     method: "POST",
-                                    headers: { cookie: b.cookie },
+                                    headers: { cookie: b.cookie, origin },
                                 },
                             ),
                             { params: Promise.resolve({ id: cancelled.id }) },
@@ -1942,6 +1949,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.deepEqual(await refundBets({ round }), {
             bets: 3,
             refunded: expected,
+            failed: [],
         });
         // Every bet has a refund of its own in the ledger, and a refund is
         // the player's own tokens: nothing was earned.
@@ -1958,6 +1966,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
         assert.deepEqual(await refundBets({ round }), {
             bets: 0,
             refunded: [],
+            failed: [],
         });
         // A round that was refunded cannot be paid as well, or closed.
         await rejects(() => credit(a.id, 10, { round }), 409, "BET_NOT_OPEN");
@@ -2253,7 +2262,11 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
                 [b.id, bobKey],
             ])
                 assert.equal((await refundsOf(userId, requestId)).length, 1);
-            assert.deepEqual(await refundBets(), { bets: 0, refunded: [] });
+            assert.deepEqual(await refundBets(), {
+                bets: 0,
+                refunded: [],
+                failed: [],
+            });
             assert.deepEqual(await getTokenSummary(a.id), {
                 balance: before.balance + 2,
                 lifetimeEarned: before.lifetimeEarned,
@@ -2333,7 +2346,7 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             );
             assert.deepEqual(await post("casino-refund", {}), {
                 status: 200,
-                data: { bets: 0, refunded: [] },
+                data: { bets: 0, refunded: [], failed: [] },
             });
             // A player who is deleted takes their open bets with them.
             await debit(b.sessionId, 1, { round: spin });
@@ -2345,6 +2358,472 @@ test("tokens: daily grant, spending, winning and races", async (t) => {
             assert.deepEqual(await openBets(), []);
             await consistent(a.id);
             await consistent(b.id);
+        },
+    );
+
+    // Dee's session was ended above.
+    {
+        const again = await auth.api.signInEmail({
+            body: { email: "dee@example.test", password: "TestPassword123!" },
+            asResponse: true,
+        });
+        assert.equal(again.status, 200);
+        d.cookie = again.headers
+            .getSetCookie()
+            .map((h) => h.split(";")[0])
+            .join("; ");
+        const s = await auth.api.getSession({
+            headers: new Headers({ cookie: d.cookie }),
+        });
+        assert.ok(s);
+        d.sessionId = s.session.id;
+    }
+
+    await t.test(
+        "a late start-up refund leaves the present run's bets alone",
+        async () => {
+            // A game server names its rounds "<game>-<run>-<rest>".
+            const run = "0123456789abcdef";
+            const older = "0123456789abcdee";
+            const newer = "0123456789abcdf0";
+            const round = (of: string, game = "slot") =>
+                `${game}-${of}-${randomUUID()}`;
+            const present = round(run);
+            const table = round(run, "round");
+            const before = {
+                a: await getTokenSummary(a.id),
+                b: await getTokenSummary(b.id),
+            };
+            // Alice has a bet left over from an earlier run and one of this
+            // run, Bob only one of this run. Dee's round was named by a game
+            // server from before runs had names, and only looks like this one.
+            const dee = await getTokenSummary(d.id);
+            await debit(a.sessionId, 1, { round: round(older) });
+            await debit(a.sessionId, 2, { round: present });
+            await debit(b.sessionId, 3, { round: table });
+            await credit(d.id, 4, { earned: 0 });
+            await debit(d.sessionId, 4, { round: `sl-x-${run}` });
+            assert.deepEqual(await refundBets({ run }), {
+                bets: 2,
+                refunded: [
+                    {
+                        playerId: a.id,
+                        amount: 1,
+                        balance: before.a.balance - 2,
+                        lifetimeEarned: before.a.lifetimeEarned,
+                    },
+                    {
+                        playerId: d.id,
+                        amount: 4,
+                        ...dee,
+                        balance: dee.balance + 4,
+                    },
+                ].sort((x, y) => (x.playerId < y.playerId ? -1 : 1)),
+                failed: [],
+            });
+            assert.deepEqual(
+                (await openBets()).map((bet) => bet.round),
+                [present, table],
+            );
+            assert.equal((await refundBets({ run })).bets, 0);
+            // Nor does a request of an older run that arrives this late.
+            assert.equal((await refundBets({ run: older })).bets, 0);
+            assert.equal((await refundOlder(run)).bets, 0);
+            // The bets it left alone are still settled as usual.
+            await credit(a.id, 5, { earned: 0, round: present });
+            // A round that is named is refunded, whichever run it is from.
+            assert.equal((await refundBets({ round: table, run })).bets, 1);
+            for (const bad of ["", "x", run.toUpperCase(), `${run}0`, 7, [run]])
+                await rejects(() => refundBets({ run: bad }), 422);
+            assert.deepEqual(await openBets(), []);
+            // The next run gives back what this one leaves. Asked the way an
+            // open game server does, it must say which run it is.
+            await debit(b.sessionId, 3, { round: round(run) });
+            await rejects(() => refundOlder(undefined), 422);
+            assert.equal((await refundOlder(newer)).bets, 1);
+            assert.equal(
+                (await getTokenSummary(a.id)).balance,
+                before.a.balance + 3,
+            );
+            assert.deepEqual(await getTokenSummary(b.id), before.b);
+            for (const player of [a, b, d]) await consistent(player.id);
+        },
+    );
+
+    await t.test(
+        "a refund that is refused does not hold up the others",
+        async () => {
+            const players = [a, b, d].sort((x, y) => (x.id < y.id ? -1 : 1));
+            const before: Held[] = [];
+            for (const player of players) {
+                await credit(player.id, 5, { earned: 0 });
+                before.push(await getTokenSummary(player.id));
+                await debit(player.sessionId, 2, {
+                    round: `sl-${randomUUID()}`,
+                });
+            }
+            // The first cannot hold its own refund: a balance has a limit.
+            const [stuck, ...others] = players;
+            const setBalance = (balance: number) =>
+                pool.query(
+                    `UPDATE token_account SET balance=$1 WHERE "userId"=$2`,
+                    [balance, stuck.id],
+                );
+            await setBalance(2_147_483_646);
+            const failed = [{ playerId: stuck.id, code: "TOKEN_LIMIT" }];
+            assert.deepEqual(await refundBets(), {
+                bets: 2,
+                refunded: others.map(({ id }, i) => ({
+                    playerId: id,
+                    amount: 2,
+                    ...before[i + 1],
+                })),
+                failed,
+            });
+            // Its bet stays open, for when it can be given back.
+            assert.deepEqual(await refundBets(), {
+                bets: 0,
+                refunded: [],
+                failed,
+            });
+            await setBalance(before[0].balance - 2);
+            assert.equal((await refundBets()).bets, 1);
+            for (const [i, player] of players.entries()) {
+                assert.deepEqual(await getTokenSummary(player.id), before[i]);
+                await consistent(player.id);
+            }
+        },
+    );
+
+    await t.test("scans are limited to so many a day", async () => {
+        const uploads = await import("@/app/api/scan/route");
+        const one = await import("@/app/api/scan/[id]/route");
+        const { SCAN_MAX_PER_DAY } = await import("@/lib/scan-config");
+        const storage = await mkdtemp(path.join(tmpdir(), "thrift-scan-day-"));
+        const saved = {
+            SCAN_STORAGE_DIR: process.env.SCAN_STORAGE_DIR,
+            SCAN_BACKEND: process.env.SCAN_BACKEND,
+        };
+        process.env.SCAN_STORAGE_DIR = storage;
+        // Rows only: nothing is pushed to a Redis queue.
+        process.env.SCAN_BACKEND = "runpod";
+        // The limit for each minute is not what is tested here.
+        const forgetMinute = () =>
+            pool.query(`DELETE FROM market_rate WHERE key = $1`, [
+                `${d.id}:scan-upload`,
+            ]);
+        const start = async (photo = "0.jpg") => {
+            const form = new FormData();
+            for (const name of [photo, "1.jpg", "2.jpg"])
+                form.append("photos", new File(["x"], name));
+            const answer = await uploads.POST(
+                new NextRequest(`${origin}/api/scan`, {
+                    method: "POST",
+                    headers: { cookie: d.cookie, origin },
+                    body: form,
+                }),
+            );
+            return { status: answer.status, data: await answer.json() };
+        };
+        const remove = async (id: string) => {
+            const answer = await one.DELETE(
+                new NextRequest(`${origin}/api/scan/${id}`, {
+                    method: "DELETE",
+                    headers: { cookie: d.cookie, origin },
+                }),
+                { params: Promise.resolve({ id }) },
+            );
+            assert.equal(answer.status, 204);
+        };
+        try {
+            // Deleting each scan makes room for the next, but not in the day.
+            for (let i = 0; i < SCAN_MAX_PER_DAY; i++) {
+                await forgetMinute();
+                const { status, data } = await start();
+                assert.equal(status, 201, JSON.stringify(data));
+                await remove(data.id);
+                // An upload that becomes no scan is not counted.
+                if (i === 0) assert.equal((await start("0.gif")).status, 400);
+            }
+            await forgetMinute();
+            const refused = await start();
+            assert.equal(refused.status, 429);
+            assert.match(refused.data.error, /30 scans in 24 hours/);
+            // The first of them is a day old: one place, however many ask.
+            await pool.query(
+                `UPDATE market_rate SET "expiresAt" = timezone('utc', now()) - interval '1 second'
+                 WHERE key = (SELECT min(key) FROM market_rate WHERE key LIKE $1)`,
+                [`${d.id}:scan-started:%`],
+            );
+            await forgetMinute();
+            const rush = await Promise.all(
+                Array.from({ length: 5 }, () => start()),
+            );
+            assert.deepEqual(
+                rush.map(({ status }) => status).sort(),
+                [201, 429, 429, 429, 429],
+            );
+            // Another member has a day of their own.
+            assert.equal(
+                await db.scanJob.count({ where: { ownerId: d.id } }),
+                1,
+            );
+        } finally {
+            for (const [key, value] of Object.entries(saved))
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            await rm(storage, { recursive: true, force: true });
+            await db.scanJob.deleteMany({ where: { ownerId: d.id } });
+        }
+    });
+
+    await t.test(
+        "the scan addresses refuse other sites, bad ids and crowded forms",
+        async () => {
+            const uploads = await import("@/app/api/scan/route");
+            const one = await import("@/app/api/scan/[id]/route");
+            const model = await import("@/app/api/scan/[id]/model/route");
+            const { SCAN_MAX_PHOTOS, SCAN_MAX_UPLOADS_PER_MINUTE } =
+                await import("@/lib/scan-config");
+            const count = () => db.scanJob.count({ where: { ownerId: d.id } });
+            const call = async (
+                handler: (
+                    req: NextRequest,
+                    context: { params: Promise<{ id: string }> },
+                ) => Promise<Response>,
+                method: string,
+                id: string,
+                from?: string,
+            ) => {
+                const answer = await handler(
+                    new NextRequest(`${origin}/api/scan/x`, {
+                        method,
+                        headers: {
+                            cookie: d.cookie,
+                            ...(from ? { origin: from } : {}),
+                        },
+                    }),
+                    { params: Promise.resolve({ id }) },
+                );
+                const data = answer.status === 204 ? null : await answer.json();
+                return { status: answer.status, data };
+            };
+            const forbidden = {
+                status: 403,
+                data: { error: "Request origin was rejected." },
+            };
+            const { id } = await db.scanJob.create({
+                data: { name: "Mine", ownerId: d.id, status: "Processing" },
+            });
+            for (const from of [undefined, "null", "https://evil.example"]) {
+                for (const [handler, method] of [
+                    [one.POST, "POST"],
+                    [one.DELETE, "DELETE"],
+                ] as const)
+                    assert.deepEqual(
+                        await call(handler, method, id, from),
+                        forbidden,
+                    );
+                const answer = await uploads.POST(
+                    new NextRequest(`${origin}/api/scan`, {
+                        method: "POST",
+                        headers: {
+                            cookie: d.cookie,
+                            ...(from ? { origin: from } : {}),
+                        },
+                        body: new FormData(),
+                    }),
+                );
+                assert.equal(answer.status, 403);
+                assert.deepEqual(await answer.json(), forbidden.data);
+            }
+            assert.equal(
+                (await db.scanJob.findUniqueOrThrow({ where: { id } })).status,
+                "Processing",
+            );
+            // The database cannot even be asked for some ids.
+            for (const bad of [
+                "\0",
+                `${id}\0`,
+                "a b",
+                "../x",
+                "x".repeat(65),
+            ]) {
+                const missing = { status: 404, data: { error: "Not found" } };
+                assert.deepEqual(
+                    await call(one.POST, "POST", bad, origin),
+                    missing,
+                );
+                assert.deepEqual(
+                    await call(one.DELETE, "DELETE", bad, origin),
+                    missing,
+                );
+                assert.deepEqual(
+                    await call(model.GET, "GET", bad, origin),
+                    missing,
+                );
+            }
+            assert.equal(
+                (await call(one.POST, "POST", id, origin)).status,
+                204,
+            );
+            assert.equal(
+                (await call(one.DELETE, "DELETE", id, origin)).status,
+                204,
+            );
+
+            // Uploads. What is sent is taken in to the end even when it is
+            // refused early on, so that the connection stays usable.
+            const head = (name: string, extra = "") =>
+                `--x\r\nContent-Disposition: form-data; name="${name}"; filename="a.jpg"\r\n${extra}\r\n\r\n`;
+            const crowd = Buffer.from(
+                `${head("photos").repeat(100_000)}--x--\r\n`,
+            );
+            const send = async (
+                body: Uint8Array | string,
+                type = "multipart/form-data; boundary=x",
+            ) => {
+                let sent = 0;
+                const bytes = Buffer.from(body);
+                const answer = await uploads.POST(
+                    new NextRequest(`${origin}/api/scan`, {
+                        method: "POST",
+                        headers: {
+                            cookie: d.cookie,
+                            origin,
+                            "content-type": type,
+                        },
+                        body: new ReadableStream<Uint8Array>(
+                            {
+                                pull(controller) {
+                                    const chunk = bytes.subarray(
+                                        sent,
+                                        sent + 65536,
+                                    );
+                                    sent += chunk.length;
+                                    if (chunk.length) controller.enqueue(chunk);
+                                    else controller.close();
+                                },
+                            },
+                            { highWaterMark: 0 },
+                        ),
+                        duplex: "half",
+                    } as ConstructorParameters<typeof NextRequest>[1]),
+                );
+                const { error } = await answer.json();
+                return { status: answer.status, error, read: sent };
+            };
+            await pool.query(`DELETE FROM market_rate`);
+            const wrong = "Upload between 3 and 20 photos.";
+            // The parser takes seconds over some small bodies, and everyone
+            // else waits: none of these may get through it.
+            let parsed = 0;
+            const parse = Request.prototype.formData;
+            const parsing = t.mock.method(
+                Request.prototype,
+                "formData",
+                async function (this: Request) {
+                    const form = await parse.call(this);
+                    parsed++;
+                    return form;
+                },
+            );
+            try {
+                assert.deepEqual(await send(crowd), {
+                    status: 400,
+                    error: wrong,
+                    read: crowd.length,
+                });
+                assert.equal(
+                    (await send(head("photos", "a: b\r\n".repeat(50_000))))
+                        .error,
+                    wrong,
+                );
+                assert.deepEqual(
+                    await send(
+                        "a=b&".repeat(1000),
+                        "application/x-www-form-urlencoded",
+                    ),
+                    {
+                        status: 400,
+                        error: "Could not read the upload.",
+                        read: 0,
+                    },
+                );
+                assert.equal(parsed, 0);
+            } finally {
+                parsing.mock.restore();
+            }
+            // One photo too many is told as such.
+            const over = await send(
+                `${head("photos").repeat(SCAN_MAX_PHOTOS + 1)}--x--\r\n`,
+            );
+            assert.equal(over.error, wrong);
+            // Whatever came of them, a member's uploads count each minute.
+            for (let i = 4; i < SCAN_MAX_UPLOADS_PER_MINUTE; i++)
+                assert.equal((await send("--x--\r\n")).status, 400);
+            const often = await send("--x--\r\n");
+            assert.equal(often.status, 429);
+            assert.match(often.error, /Too many requests/);
+            assert.equal(await count(), 0);
+        },
+    );
+
+    await t.test(
+        "deleting an account goes on after a deadlock with a bet",
+        async () => {
+            const user = await db.user.create({
+                data: { name: "Eve", email: "eve@example.test" },
+            });
+            await credit(user.id, 5, { earned: 0 });
+            const bet = await pool.connect();
+            const media = await mkdtemp(path.join(tmpdir(), "thrift-delete-"));
+            try {
+                // As settling a bet does: the tokens first, the account next.
+                // This side never gives way, so the deletion has to.
+                await bet.query("BEGIN; SET LOCAL deadlock_timeout = '60s'");
+                await bet.query(
+                    `SELECT 1 FROM token_account WHERE "userId"=$1 FOR UPDATE`,
+                    [user.id],
+                );
+                const script = spawn(
+                    "node_modules/.bin/tsx",
+                    ["scripts/delete-account.ts", "--id", user.id, "--confirm"],
+                    { env: { ...process.env, MEDIA_ROOT: media } },
+                );
+                let output = "";
+                for (const stream of [script.stdout, script.stderr])
+                    stream.on("data", (chunk) => {
+                        output += chunk;
+                    });
+                const ended = new Promise((resolve) =>
+                    script.on("close", resolve),
+                );
+                const waiting = async () =>
+                    (
+                        await pool.query(
+                            `SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+                        )
+                    ).rowCount;
+                for (let i = 0; i < 300 && !(await waiting()); i++)
+                    await new Promise((r) => setTimeout(r, 50));
+                assert.equal(await waiting(), 1, output);
+                await bet.query(
+                    `SELECT 1 FROM "user" WHERE id=$1 FOR KEY SHARE`,
+                    [user.id],
+                );
+                await bet.query("COMMIT");
+                assert.equal(await ended, 0, output);
+                assert.match(output, /Deleted account/);
+                assert.equal(
+                    await db.user.count({ where: { id: user.id } }),
+                    0,
+                );
+            } finally {
+                bet.release(true);
+                await rm(media, { recursive: true, force: true });
+            }
         },
     );
 });

@@ -114,6 +114,7 @@ func _spend_allowance(id: int, now: int = Time.get_ticks_msec()) -> bool:
 func _message(peer_id: int, chat_id: String, speaker: String, text: String) -> void:
 	if muted.has(chat_id):
 		return
+	speaker = ChatFilter.tidy(speaker)
 	var mine := multiplayer.has_multiplayer_peer() and peer_id == multiplayer.get_unique_id()
 	if not mine:
 		_heard.erase(chat_id)

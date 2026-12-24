@@ -3,18 +3,35 @@
 import { IconCheck, IconCopy, IconPlus, IconTrash } from "@tabler/icons-react";
 import { useActionState, useState } from "react";
 
+import { enter } from "@/app/(auth)/_components/enter";
 import { FormError, SubmitButton } from "@/app/(auth)/_components/fields";
 import {
     deleteApprovalCode,
     generateApprovalCode,
     submitApprovalCode,
 } from "@/lib/approval-actions";
+import { callAction } from "@/lib/call-action";
 
 /** The invite code form on /approval, for a signed-in, unapproved account. */
 export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
-    const [error, action, pending] = useActionState(
-        submitApprovalCode.bind(null, redirectTo),
-        "",
+    const [last, action, pending] = useActionState(
+        async (_last: { code: string; error: string }, data: FormData) => {
+            const code = String(data.get("code") ?? "");
+            try {
+                const error = await callAction(
+                    () => submitApprovalCode(redirectTo, "", data),
+                    (message) => message,
+                );
+                return { code, error };
+            } catch {
+                // Only a redirect gets here: the code was right. The router
+                // still holds pages made for someone who isn't a member yet,
+                // with "Sign in" in place of the menu, so load afresh.
+                enter(redirectTo);
+                return { code, error: "" };
+            }
+        },
+        { code: "", error: "" },
     );
     return (
         <form action={action} className="flex flex-col gap-5">
@@ -27,6 +44,9 @@ export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
                     name="code"
                     type="text"
                     inputMode="text"
+                    // React empties a form once its action is done. This
+                    // keeps a code that didn't work, to correct or resend.
+                    defaultValue={last.code}
                     // Spaces, dashes and lower case are fine: the server
                     // tidies the code (lib/approval.ts, normalizeCode).
                     pattern="[A-Za-z0-9\s\p{Pd}]{6,30}"
@@ -46,7 +66,7 @@ export function ApprovalForm({ redirectTo }: { redirectTo: string }) {
                     spaces and dashes don&apos;t matter.
                 </p>
             </div>
-            <FormError message={error} />
+            <FormError message={last.error} />
             <SubmitButton
                 busy={pending}
                 label="Approve my account"
@@ -103,7 +123,11 @@ function CopyButton({ code }: { code: string }) {
 
 function ApprovalCodeRow({ code, isNew }: { code: string; isNew: boolean }) {
     const [error, remove, pending] = useActionState(
-        deleteApprovalCode.bind(null, code),
+        () =>
+            callAction(
+                () => deleteApprovalCode(code),
+                (message) => message,
+            ),
         "",
     );
     return (
@@ -146,10 +170,11 @@ function ApprovalCodeRow({ code, isNew }: { code: string; isNew: boolean }) {
 
 /** Admin tool on the profile page: issue, copy and delete unused codes. */
 export function ApprovalCodes({ codes }: { codes: string[] }) {
-    const [result, action, pending] = useActionState(generateApprovalCode, {
-        code: "",
-        error: "",
-    });
+    const [result, action, pending] = useActionState(
+        () =>
+            callAction(generateApprovalCode, (error) => ({ code: "", error })),
+        { code: "", error: "" },
+    );
     return (
         <section
             aria-labelledby="approval-codes-title"
@@ -185,7 +210,7 @@ export function ApprovalCodes({ codes }: { codes: string[] }) {
                         ) : (
                             <IconPlus size={18} aria-hidden="true" />
                         )}
-                        Generate a code
+                        <span>Generate a code</span>
                     </button>
                 </form>
                 <FormError message={result.error} />

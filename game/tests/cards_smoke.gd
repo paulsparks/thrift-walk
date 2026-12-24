@@ -6,7 +6,7 @@ extends Node3D
 ## - Blackjack: hands are scored and paid as the rules say, and the return of
 ##   the game played as well as it can be is worked out from those rules.
 ## - The game server's side (baccarat_game.gd, blackjack_game.gd) is run
-##   against the stand-in for the bank that casino_smoke.gd has: whole rounds
+##   against the stand-in for the bank (casino_bank.gd): whole rounds
 ##   and hands dealt from known cards, the limits, doubles and splits, a
 ##   player who cannot pay or does not act, and a backend out of reach.
 ## - The two tables in the map. (tables_smoke.gd checks how they are played
@@ -14,13 +14,13 @@ extends Node3D
 ##
 ## Run with THRIFT_API_URL=http://127.0.0.1:1.
 const MALL := preload("res://scenes/maps/retro_mall.tscn")
-const CasinoSmoke := preload("res://tests/casino_smoke.gd")
+const Bank := preload("res://tests/casino_bank.gd")
 const RANKS: Array[String] = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
 # Every way six cards can fall, counted in thirteenths: 13 to the sixth.
 const WAYS := 4826809
 
 var _failed := false
-var _bank: CasinoSmoke.Bank
+var _bank: Bank
 var _mall: Node3D
 # For the best return at blackjack: what is already worked out.
 var _memo: Dictionary[String, float] = {}
@@ -425,7 +425,7 @@ func _playing(user_id: String) -> BlackjackGame.Deal:
 
 
 func _check_opening() -> void:
-	_bank = CasinoSmoke.Bank.new()
+	_bank = Bank.new()
 	_bank.tree = get_tree()
 	_bank.users = {11: "alice", 12: "bob", 13: "cara"}
 	_bank.balances = {"alice": 100, "bob": 3, "cara": 60}

@@ -3475,6 +3475,19 @@ export class SchemaType implements SchemaDef {
                 },
             },
         },
+        CasinoFailedRefund: {
+            name: "CasinoFailedRefund",
+            fields: {
+                playerId: {
+                    name: "playerId",
+                    type: "String",
+                },
+                code: {
+                    name: "code",
+                    type: "String",
+                },
+            },
+        },
         CasinoRefunds: {
             name: "CasinoRefunds",
             fields: {
@@ -3485,6 +3498,11 @@ export class SchemaType implements SchemaDef {
                 refunded: {
                     name: "refunded",
                     type: "CasinoPlayerRefund",
+                    array: true,
+                },
+                failed: {
+                    name: "failed",
+                    type: "CasinoFailedRefund",
                     array: true,
                 },
             },
@@ -3543,6 +3561,7 @@ export class SchemaType implements SchemaDef {
                 details: {
                     name: "details",
                     type: "String",
+                    optional: true,
                 },
                 externalUrl: {
                     name: "externalUrl",
@@ -3791,6 +3810,7 @@ export class SchemaType implements SchemaDef {
         casinoRefund: {
             params: {
                 round: { name: "round", optional: true, type: "String" },
+                run: { name: "run", optional: true, type: "String" },
             },
             returnType: "CasinoRefunds",
             mutation: true,

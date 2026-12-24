@@ -21,6 +21,7 @@ var _caption := ""
 var _cards := PackedInt32Array()
 var _face_down := 0
 var _marked := false
+var _plate := false
 
 
 func _ready() -> void:
@@ -29,17 +30,24 @@ func _ready() -> void:
 
 
 ## Shows `cards` face up, then `face_down` more cards face down, under
-## `caption`. `marked` underlines the hand: the one being played.
+## `caption`. `marked` underlines the hand: the one being played. `plate` puts
+## the caption on a plate, in dark letters: the house's player, whose name
+## anybody could take.
 func lay(
-	caption: String, cards: PackedInt32Array, face_down: int = 0, marked: bool = false
+	caption: String,
+	cards: PackedInt32Array,
+	face_down: int = 0,
+	marked: bool = false,
+	plate: bool = false
 ) -> void:
-	if caption == _caption and cards == _cards and face_down == _face_down and marked == _marked:
-		return
+	var was := showing()
 	_caption = caption
 	_cards = cards.duplicate()
 	_face_down = face_down
 	_marked = marked
-	queue_redraw()
+	_plate = plate
+	if showing() != was:
+		queue_redraw()
 
 
 ## Whether there is nothing in the row at all.
@@ -49,7 +57,7 @@ func is_empty() -> bool:
 
 ## What the row is showing, in a line: for telling whether it has changed.
 func showing() -> String:
-	return "%s %s %d %s" % [_caption, str(_cards), _face_down, _marked]
+	return "%s %s %d %s %s" % [_caption, str(_cards), _face_down, _marked, _plate]
 
 
 func _letters() -> int:
@@ -66,14 +74,18 @@ func _draw() -> void:
 	var font := get_theme_default_font()
 	var letters := _letters()
 	var wide := font.get_string_size(_caption, HORIZONTAL_ALIGNMENT_LEFT, -1, letters).x
+	var from := (size.x - wide) / 2.0
+	if _plate:
+		var edge := letters * 0.4
+		draw_rect(Rect2(from - edge, 0, wide + edge * 2.0, letters * 1.3), ink)
 	draw_string(
 		font,
-		Vector2((size.x - wide) / 2.0, letters),
+		Vector2(from, letters),
 		_caption,
 		HORIZONTAL_ALIGNMENT_LEFT,
 		-1,
 		letters,
-		ink
+		CardArt.INK if _plate else ink
 	)
 	var count := _cards.size() + _face_down
 	if count == 0:

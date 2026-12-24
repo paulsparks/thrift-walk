@@ -13,7 +13,7 @@ export default async function EditProfile() {
     if (!session) redirect("/sign-in?redirect=/profile/edit");
     const user = await session.db.user.findUniqueOrThrow({
         where: { id: session.user.id },
-        select: { name: true, image: true, bio: true },
+        select: { id: true, name: true, image: true, bio: true },
     });
     return (
         <main className="relative overflow-hidden bg-base-200">

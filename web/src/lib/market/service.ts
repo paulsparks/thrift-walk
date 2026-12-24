@@ -5,16 +5,19 @@ import {
     betKey,
     casinoHand,
     casinoRound,
+    casinoRun,
     tokenAmount,
     tokenEarned,
 } from "../tokens/procedures";
 import { digest, rate as enforceRate, worldRevision } from "./procedures";
 import {
+    description,
     fail,
     placement,
     requireGameProtocol,
     stallId,
     text,
+    title,
 } from "./validation";
 import { timingSafeEqual } from "node:crypto";
 
@@ -85,7 +88,7 @@ export async function clientOperation(
                     },
                 });
             }
-            const name = text(b.name, "Store name");
+            const name = title(b.name, "Store name");
             return procs.marketCreateStore({
                 args: { name, receipt: receipt(b.requestId, { op, name }) },
             });
@@ -107,8 +110,8 @@ export async function clientOperation(
                 args: {
                     ...common,
                     ...(b.id ? { id: text(b.id, "Item ID") } : {}),
-                    name: text(b.name, "Title"),
-                    details: text(b.details, "Description", 5000),
+                    name: title(b.name, "Title"),
+                    details: description(b.details),
                     imageAssetId:
                         b.imageAssetId == null
                             ? undefined
@@ -295,7 +298,8 @@ export async function serverOperation(
         // called off, a round's losing bets closed, and the bets of a round
         // that will not be played out given back. casino-refund with no
         // round gives back every open bet: the game server asks that when it
-        // starts, for the rounds it was in the middle of when it stopped.
+        // starts, for the rounds it was in the middle of when it stopped. Its
+        // own `run` keeps this from touching bets made since it started.
         case "casino-void":
             return procs.casinoVoid({
                 args: {
@@ -309,8 +313,16 @@ export async function serverOperation(
             });
         case "casino-refund":
             return procs.casinoRefund({
-                args: b.round == null ? {} : { round: casinoRound(b.round) },
+                args: {
+                    ...(b.round == null ? {} : { round: casinoRound(b.round) }),
+                    ...(b.run == null ? {} : { run: casinoRun(b.run) }),
+                },
             });
+        // The same for a game server that is already open, which asks now and
+        // then. It has a name of its own so that a web app from before runs
+        // had IDs refuses it, instead of refunding the bets being played.
+        case "casino-refund-older":
+            return procs.casinoRefund({ args: { run: casinoRun(b.run) } });
         // A whole poker hand, every seat or none.
         case "casino-hand":
             return casinoHand(db, { requestId: b.requestId, seats: b.seats });

@@ -43,7 +43,7 @@ func _init(
 	if held > 0:
 		open.erase(user_id)
 		tally.spent(user_id, held, open)
-		_new_round = "poker-" + Api.request_id()
+		_new_round = Casino.round_name("poker")
 		seat.round_id = _new_round
 
 

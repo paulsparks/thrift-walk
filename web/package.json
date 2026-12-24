@@ -20,6 +20,7 @@
         "test:newsletter": "tsx --test scripts/newsletter.test.ts",
         "test:leaderboards": "tsx --test scripts/leaderboards.test.ts",
         "test:auth": "tsx --test scripts/auth-security.test.ts",
+        "test:pages": "tsx --test scripts/pages.test.ts",
         "test:account": "tsx --test scripts/account-deletion.test.ts",
         "media:cleanup": "tsx scripts/cleanup-media.ts",
         "account:delete": "tsx scripts/delete-account.ts"
@@ -31,19 +32,17 @@
         "@zenstackhq/orm": "^3.9.7",
         "@zenstackhq/plugin-policy": "^3.9.7",
         "@zenstackhq/schema": "^3.9.7",
-        "@zenstackhq/server": "^3.9.7",
         "@zenstackhq/tanstack-query": "^3.9.7",
-        "better-auth": "^1.7.7",
+        "better-auth": "^1.7.31",
         "ioredis": "^5.4.1",
-        "next": "16.3.8",
+        "next": "16.5.3",
         "nodemailer": "^10.6.7",
         "pg": "^8.23.1",
         "react": "19.2.8",
         "react-dom": "19.2.8",
-        "sharp": "0.35.5"
+        "sharp": "0.35.6"
     },
     "devDependencies": {
-        "@better-auth/cli": "^1.4.21",
         "@biomejs/biome": "2.5.13",
         "@tailwindcss/postcss": "^4.3.3",
         "@types/node": "^20",
