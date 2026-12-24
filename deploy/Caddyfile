@@ -1,20 +1,53 @@
-{
-	email {$ACME_EMAIL}
+# Links to reset a password, to leave or rejoin the mailing list and to hand
+# over a scan's files carry a secret token in their address. Caddy logs the address
+# of every request that fails, so the token is blacked out first.
+(log_without_tokens) {
+	format filter {
+		wrap json
+		fields {
+			request>uri regexp "(token=|rejoin=|/reset-password/)[^&?]+" "${1}REDACTED"
+			request>headers>Referer regexp "(token=|rejoin=|/reset-password/)[^&?]+" "${1}REDACTED"
+		}
+	}
 }
 
-{$SITE_ADDRESS} {
-	# Browser hardening for every response: HTTPS only, no MIME sniffing, and
-	# no other site may frame these pages. The Godot web export is built
-	# without thread support, so it needs no cross-origin isolation (COOP/COEP)
-	# headers. "?" only fills in a header the app did not set, so stricter
-	# per-route policies stay intact.
+{
+	email {$ACME_EMAIL}
+	log {
+		exclude http.log.error
+		import log_without_tokens
+	}
+	# Failed requests. Caddy counts one that handle_errors (below) answered as
+	# a debug message, so without this they would not show up at all.
+	log failed_requests {
+		include http.log.error
+		level DEBUG
+		import log_without_tokens
+	}
+}
+
+# Browser hardening for every response: HTTPS only, no MIME sniffing, no other
+# site may frame these pages, no plugins, and no <base> pointing elsewhere.
+# Other sites learn only this site's name from a link, not the page. The site
+# and the game use none of the devices switched off here; what they do use
+# (fullscreen, gamepad, clipboard, the camera for photos) is left alone. The
+# Godot web export is built without thread support, so it needs no
+# cross-origin isolation (COOP/COEP) headers. "?" only fills in a header the
+# app did not set, so stricter per-route policies stay intact.
+(security_headers) {
 	header {
 		?Strict-Transport-Security "max-age=31536000"
 		?X-Content-Type-Options "nosniff"
 		?X-Frame-Options "SAMEORIGIN"
-		?Content-Security-Policy "frame-ancestors 'self'"
+		?Content-Security-Policy "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?Permissions-Policy "geolocation=(), microphone=(), payment=(), usb=(), serial=(), hid=(), midi=(), display-capture=()"
 		defer
 	}
+}
+
+{$SITE_ADDRESS} {
+	import security_headers
 
 	# Do not cache old game exports across deployments. Files with a hash of
 	# their contents in their name never change; the web app has browsers keep
@@ -29,9 +62,33 @@
 	handle /api/health {
 		respond 404
 	}
+	# Only what opens a WebSocket gets through to the game server, with the
+	# few headers it needs: its engine logs an error for anything else, and
+	# hundreds of them for a request over 4 KB.
 	handle /game-socket {
-		rewrite * /
-		reverse_proxy game:8080
+		@socket {
+			method GET
+			header Upgrade websocket
+			header Sec-WebSocket-Version 13
+			header_regexp Sec-WebSocket-Key ^[A-Za-z0-9+/]{22}==$
+		}
+		handle @socket {
+			rewrite * /?
+			reverse_proxy game:8080 {
+				header_up -*
+				header_up Connection Upgrade
+				header_up Upgrade websocket
+				header_up Sec-WebSocket-Version 13
+				header_up Sec-WebSocket-Key {http.request.header.Sec-WebSocket-Key}
+			}
+		}
+		# How browsers ask over HTTP/2, should a later Caddy offer that.
+		@http2_socket method CONNECT
+		handle @http2_socket {
+			rewrite * /?
+			reverse_proxy game:8080
+		}
+		respond 400
 	}
 	handle {
 		# Request body limits, so nobody can make the web app hold a large
@@ -41,15 +98,54 @@
 		# /api/market/upload). These routes check who is asking before they
 		# read the body. Everything else gets 1 MiB, the same as
 		# proxyClientMaxBodySize in web/next.config.ts.
-		@uploads path /api/scan /api/scan-transfer/* /api/market/upload
+		#
+		# These match the address exactly as it was sent. Caddy's "path" and
+		# "path_regexp" also take /API/SCAN and /api//scan, which the web app
+		# does not treat as uploads.
+		@uploads vars_regexp {http.request.uri} ^/api/(scan|scan-transfer/[\w-]+/[\w.-]+)(\?|$)
 		request_body @uploads {
 			max_size 215MB
 		}
-		@other_requests not path /api/scan /api/scan-transfer/* /api/market/upload
+		@stall_image vars_regexp {http.request.uri} ^/api/market/upload(\?|$)
+		request_body @stall_image {
+			max_size 11MB
+		}
+		@other_requests not vars_regexp {http.request.uri} ^/api/(scan|scan-transfer/[\w-]+/[\w.-]+|market/upload)(\?|$)
 		request_body @other_requests {
 			max_size 1MiB
 		}
 		encode zstd gzip
 		reverse_proxy web:3000
+	}
+
+	# What Caddy answers itself when the web app or the game server can't,
+	# for example during an update. Only a browser opening a page gets text.
+	handle_errors {
+		import security_headers
+		header Cache-Control "no-store"
+		@page {
+			header Accept *text/html*
+			expression {err.status_code} >= 500
+		}
+		header @page Content-Type "text/html; charset=utf-8"
+		header @page Retry-After "30"
+		respond @page <<HTML
+			<!doctype html>
+			<html lang="en">
+			<meta charset="utf-8">
+			<meta name="viewport" content="width=device-width, initial-scale=1">
+			<title>We’ll be right back | ThriftWalk</title>
+			<style>
+			body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1e222a; color: #f4f1de; font: 1.125rem/1.6 system-ui, sans-serif }
+			main { max-width: 30rem; margin: 1.5rem; padding: 2rem; background: #272c37; border: 2px solid #f4f1de; border-radius: 1.25rem; box-shadow: 6px 6px 0 #00a896 }
+			h1 { margin: 0 0 1rem; line-height: 1.15 }
+			a { color: inherit; font-weight: 700 }
+			</style>
+			<main>
+			<h1>We’ll be right back</h1>
+			<p>ThriftWalk can’t open this page right now. Nothing you saved is lost. Wait a moment, then try again.</p>
+			<a href="">Try again</a>
+			</main>
+			HTML
 	}
 }

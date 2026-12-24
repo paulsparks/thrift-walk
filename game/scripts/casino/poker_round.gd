@@ -93,6 +93,29 @@ static func pack_size(players: int) -> int:
 	return players * Poker.HOLE + Poker.BOARD
 
 
+## The seats to deal a hand to, the one with the dealer button first.
+## `players` are the seats with somebody to play it, in the order the play
+## goes, starting after the last hand's button, and `regulars` the ones among
+## them who have been dealt a hand since they sat down.
+##
+## Whoever has just sat down starts as the big blind. While two or more
+## others are playing, they wait until it comes round to their seat; with one
+## other, that one has the button. When a game starts afresh there is nobody
+## to be fair to, and everyone is dealt in at once.
+static func line_up(players: Array[int], regulars: Array[int]) -> Array[int]:
+	if regulars.is_empty() or (regulars.size() == 1 and players.size() > 2):
+		return players
+	var order := regulars.duplicate()
+	# After the button comes the small blind, and whoever sits next to that,
+	# on the side the play goes, is the big blind. (With two players the
+	# button has the small blind.)
+	var small := regulars[mini(1, regulars.size() - 1)]
+	var big := players[(players.find(small) + 1) % players.size()]
+	if big not in regulars:
+		order.append(big)
+	return order
+
+
 ## The seats dealt in, in the order the play goes, starting with the one
 ## after `seat` and ending with `seat` itself if it was dealt in.
 func after(seat: int) -> PackedInt32Array:

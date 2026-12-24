@@ -3,13 +3,16 @@
 import io
 import os
 import shutil
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
+import diagnostics
 import photo_texture
 import pipeline
 import texture
@@ -566,6 +569,79 @@ class UploadFormatTests(unittest.TestCase):
                 self.assertEqual(
                     photo_texture._upright_photo(path).shape, (height, width, 3)
                 )
+
+    def test_large_photos_are_read_at_a_fraction_of_their_size(self):
+        second = Image.new("RGB", (64, 48))
+        for name, data in (
+            ("photo.jpg", self.encoded("JPEG", quality=95)),
+            ("phone.jpg", self.encoded("MPO", save_all=True, append_images=[second])),
+            ("photo.png", self.encoded("PNG")),
+            ("photo.heic", self.encoded("HEIF")),
+        ):
+            with self.subTest(name):
+                path = self.folder / name
+                path.write_bytes(data)
+                whole = Image.fromarray(photo_texture._upright_photo(path))
+                with patch.object(photo_texture, "LARGE_PHOTO", 800):
+                    with photo_texture.open_upload(path) as source:
+                        # A JPEG is never decoded at its full size.
+                        self.assertEqual(
+                            source.size, (32, 24) if name.endswith("jpg") else (64, 48)
+                        )
+                    _, (prepared,) = self.prepare(name, data)
+                    photo = photo_texture._upright_photo(path)
+                    # Colours are looked up in the photo by this size.
+                    self.assertEqual(
+                        photo_texture._upright_size(path), photo.shape[1::-1]
+                    )
+                half = np.asarray(whole.reduce(2), dtype=float)
+                self.assertEqual(photo.shape, half.shape)
+                self.assertLess(np.abs(photo - half).mean(), 4)
+                with Image.open(prepared) as image:
+                    self.assertEqual(
+                        image.width > image.height, photo.shape[1] > photo.shape[0]
+                    )
+
+    def test_photos_with_too_many_pixels_are_refused(self):
+        def assert_too_large(name, data):
+            with self.assertLogs("pipeline", level="WARNING"):
+                with self.assertRaisesRegex(
+                    diagnostics.ScanError, "^Photo 1 has too many pixels"
+                ):
+                    self.prepare(name, data)
+
+        with patch.object(photo_texture, "MAX_PIXELS", 3000):
+            for name, data in (
+                ("photo.png", self.encoded("PNG")),
+                ("photo.heic", self.encoded("HEIF")),
+                # Decoded small, this kind still takes the memory of a big one.
+                ("photo.jpg", self.encoded("JPEG", progressive=True)),
+            ):
+                with self.subTest(name):
+                    assert_too_large(name, data)
+            self.prepare("photo.jpg", self.encoded("JPEG"))
+            with patch.object(photo_texture, "MAX_JPEG_PIXELS", 3000):
+                assert_too_large("photo.jpg", self.encoded("JPEG"))
+
+    def test_the_largest_phone_photos_are_accepted(self):
+        # The header of a small JPEG, saying that it is a big one: opening it
+        # decodes nothing yet.
+        data = self.encoded("JPEG")
+        at = data.index(b"\xff\xc0") + 5
+        self.assertEqual(data[at : at + 4], struct.pack(">HH", 48, 64))
+        for size, opened in (
+            ((5712, 4284), (5712, 4284)),
+            ((8064, 6048), (4032, 3024)),
+            ((12000, 9000), (6000, 4500)),
+            ((16320, 12240), (4080, 3060)),
+        ):
+            with self.subTest(size):
+                path = self.folder / "big.jpg"
+                path.write_bytes(
+                    data[:at] + struct.pack(">HH", *size[::-1]) + data[at + 4 :]
+                )
+                with photo_texture.open_upload(path) as source:
+                    self.assertEqual(source.size, opened)
 
     def test_other_formats_named_jpg_are_refused(self):
         for kind in ("JPEG2000", "TIFF"):

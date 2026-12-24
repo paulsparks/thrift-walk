@@ -18,6 +18,7 @@ import {
     Sticker,
     Zigzag,
 } from "@/components/mall";
+import { ITEM_LIMIT } from "@/lib/market/validation";
 import { getSiteConfig } from "@/lib/site-config";
 
 export const metadata: Metadata = {
@@ -187,7 +188,7 @@ const stallSteps: { title: string; body: ReactNode }[] = [
                 . A photo hangs in a frame on the stall&apos;s walls. A 3D scan
                 stands on its tables. Items missing a photo, scan or link show{" "}
                 <strong>Finish setup</strong> in the game until you complete
-                them.
+                them. A store can hold {ITEM_LIMIT} items.
             </>
         ),
     },
@@ -416,7 +417,9 @@ function GuideHeading({
             <div className="min-w-0 flex-1">
                 <h2
                     id={`${id}-title`}
-                    className="font-display text-4xl font-extrabold tracking-tight sm:text-5xl"
+                    // Smaller on the narrowest phones, where "Troubleshooting"
+                    // is wider than the page.
+                    className="font-display text-3xl font-extrabold tracking-tight min-[360px]:text-4xl sm:text-5xl"
                 >
                     {title}
                 </h2>

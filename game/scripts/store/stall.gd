@@ -69,13 +69,14 @@ func refresh() -> void:
 		_interaction.tooltip = "Claim stall %d" % number
 	else:
 		var store := str(current.get("storeName", ""))
+		var short := _clip(store, 40)
 		_store_name.text = _clip(store, NAME_LIMIT)
 		_store_name.font_size = _name_font_size(_store_name.text)
 		_store_name.modulate = TAKEN
 		var mine := current.get("mine", false) as bool
-		_status.text = "Your stall" if mine else _clip(store, 40)
+		_status.text = "Your stall" if mine else short
 		_status.modulate = PAPER
-		_interaction.tooltip = "Manage your stall" if mine else "Stall %d · %s" % [number, store]
+		_interaction.tooltip = "Manage your stall" if mine else "Stall %d · %s" % [number, short]
 	if Context.object == sign_body:
 		Context.tooltip = _interaction.tooltip
 

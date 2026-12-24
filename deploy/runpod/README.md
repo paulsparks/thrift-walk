@@ -90,7 +90,8 @@ The dispatcher reads `PUBLIC_ORIGIN` at startup; restart it after changing the
 value. Compose reads it from `.env.production`; direct Python execution needs it
 exported in the shell (Python does not load `.env` files automatically).
 Transfer URLs expire after the one-hour queue/execution TTL plus a minute. Do
-not log query strings for this route in a proxy or observability service.
+not log query strings for this route in a proxy or observability service. The
+supplied Caddyfile blacks out the token in its own log.
 The normal job execution limit is 5 minutes, including downloads and previews.
 The signed upload route streams bounded files to a temporary name, then renames
 atomically. The worker uploads a checksum receipt last; the dispatcher verifies

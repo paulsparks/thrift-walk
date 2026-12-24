@@ -483,14 +483,22 @@ type CasinoPlayerRefund {
     balance Int
     lifetimeEarned Int
 }
+// A player whose open bets could not be given back, and the error's code.
+type CasinoFailedRefund {
+    playerId String
+    code String
+}
 type CasinoRefunds {
     bets Int
     refunded CasinoPlayerRefund[]
+    failed CasinoFailedRefund[]
 }
 mutation procedure casinoVoid(userId: String, requestKey: String): CasinoVoid
 mutation procedure casinoClose(round: String): CasinoClosed
-mutation procedure casinoRefund(round: String?): CasinoRefunds
+mutation procedure casinoRefund(round: String?, run: String?): CasinoRefunds
 
+// An item on display. `details` and `externalUrl` are for players only: the
+// game server is not sent them.
 type MarketFrame {
     id String
     itemId String
@@ -504,7 +512,7 @@ type MarketFrame {
     createdAt DateTime
     updatedAt DateTime
     name String
-    details String
+    details String?
     externalUrl String?
     imageAssetId String?
     scanJobId String?

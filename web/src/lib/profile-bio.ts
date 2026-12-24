@@ -15,6 +15,17 @@ export const bioSchema = {
                     ],
                 };
             }
+            // The database cannot store this character. Line breaks are fine.
+            if (value.includes("\0")) {
+                return {
+                    issues: [
+                        {
+                            message:
+                                "Remove the hidden characters from your bio.",
+                        },
+                    ],
+                };
+            }
             return { value: value.trim() };
         },
     },

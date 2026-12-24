@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 
-import { DAY, NIGHT, THEME_KEY, ThemeScript } from "@/components/theme-script";
+import { restoreTheme, ThemeScript } from "@/components/theme-script";
 import "./globals.css";
 
 /**
@@ -19,13 +19,7 @@ export default function GlobalError({
 }) {
     useEffect(() => {
         console.error(error);
-        // When this renders in the browser the theme script does not run,
-        // so put the saved theme back on <html> here.
-        try {
-            const saved = localStorage.getItem(THEME_KEY);
-            if (saved === DAY || saved === NIGHT)
-                document.documentElement.dataset.theme = saved;
-        } catch {}
+        restoreTheme();
     }, [error]);
 
     return (

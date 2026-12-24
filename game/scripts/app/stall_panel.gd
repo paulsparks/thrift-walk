@@ -240,7 +240,7 @@ func _load_stores() -> void:
 		return
 	_stores_loading = false
 	if (result.status as int) == 200:
-		_stores = result.data.stores
+		_stores = ChatFilter.tidy_entries(result.data.stores as Array)
 		_stores_known = true
 	else:
 		_stores_failed = true

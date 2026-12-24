@@ -47,6 +47,7 @@ func _ready() -> void:
 	_check_random_hands()
 	_check_house()
 	_check_state()
+	_check_names()
 	_check_chips()
 	_check_room()
 	print("POKER_SMOKE_PASS" if not _failed else "POKER_SMOKE_FAIL")
@@ -662,9 +663,9 @@ func _table_state() -> Dictionary:
 		[
 			{"name": "Ann", "chips": 18, "state": 2, "bet": 2, "cards": none},
 			{"name": "Dee", "chips": 34, "state": 2, "bet": 4, "cards": none},
-			{"name": "House", "chips": 396, "state": 3, "bet": 0, "cards": none},
+			{"name": "House", "chips": 396, "state": 3, "bet": 0, "cards": none, "house": true},
 			{"name": "", "chips": 0, "state": 0, "bet": 0, "cards": none},
-			{"name": "Bo", "chips": 7, "state": 1, "bet": 0, "cards": none}
+			{"name": "Bo", "chips": 7, "state": 1, "bet": 0, "cards": none, "waits": true}
 		],
 		"hand": 3,
 		"button": 0,
@@ -701,6 +702,12 @@ func _check_state() -> void:
 	)
 	check((shown.board as PackedInt32Array) == _cards("As 8s 9h"), "with its cards")
 	check(str(shown.seats[0].name) == "Ann" and (shown.seats[0].chips as int) == 18, "and players")
+	for index in Poker.SEATS:
+		var place: Dictionary = shown.seats[index]
+		check((place.house as bool) == (index == 2), "seat %d: which is the house's player" % index)
+		check(
+			(place.waits as bool) == (index == 4), "seat %d: and who waits to be dealt in" % index
+		)
 	PokerGame._state(state)
 	check(PokerGame.seated() and PokerGame.seat == 1 and PokerGame.my_turn(), "this player's turn")
 	check(PokerGame.hole == _cards("Ah Ad") and PokerGame.turn_left() > 20000, "and cards")
@@ -772,6 +779,33 @@ func _check_state() -> void:
 	state["results"] = []
 	check(PokerGame.result_text(state, 1) == "The hand is over.", "a hand with no pot is only over")
 	PokerGame._forget()
+
+
+## Members choose their own names, so one may be called what the table calls
+## the reader, or the house's player.
+func _check_names() -> void:
+	var state := _table_state()
+	state["results"] = [{"amount": 9, "seats": PackedInt32Array([2]), "score": 0}]
+	var said := PokerGame.result_text(state, 1)
+	check(said == "The house wins 9.", said)
+	state["results"] = [{"amount": 9, "seats": PackedInt32Array([0]), "score": 0}]
+	var names: Dictionary[String, String] = {
+		"You": '"You"',
+		"you ": '"you "',
+		"House": '"House"',
+		"THE HOUSE": '"THE HOUSE"',
+		"Yousef": "Yousef"
+	}
+	for player in names:
+		state["seats"][0]["name"] = player
+		said = PokerGame.result_text(state, 1)
+		check(said == names[player] + " wins 9.", said)
+		said = PokerGame.result_text(state, 0)
+		check(said == "You win 9.", "said to themselves: " + said)
+	state["seats"][0]["name"] = "You"
+	state["results"] = [{"amount": 9, "seats": PackedInt32Array([0, 1]), "score": 0}]
+	said = PokerGame.result_text(state, 1)
+	check(said == '"You" and You share 9.', said)
 
 
 func _check_pack() -> void:

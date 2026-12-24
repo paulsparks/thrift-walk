@@ -386,7 +386,10 @@ func _attempt_sign_in(email: String, password: String) -> void:
 	elif (result.status as int) in [400, 401, 403]:
 		_login_status("Invalid email or password.")
 	elif (result.status as int) == 429:
-		_login_status("Too many sign-in attempts. Wait a few seconds, then try again.")
+		# After many wrong passwords the wait is minutes, and the backend's own words say so.
+		var wrong := str((result.data as Dictionary).get("code", "")) == "TOO_MANY_WRONG_PASSWORDS"
+		var wait := "Too many sign-in attempts. Wait a few seconds, then try again."
+		_login_status(Api.message(result) if wrong else wait)
 	else:
 		_login_status("Connection failed. Please retry signing in.")
 
@@ -519,7 +522,7 @@ func refresh_inventory() -> void:
 		_error = Api.message(result)
 		_render_inventory(true)
 		return
-	_stores = result.data.stores
+	_stores = ChatFilter.tidy_entries(result.data.stores as Array)
 	if not _stores.any(func(store: Dictionary) -> bool: return str(store.id) == _selected):
 		_selected = "" if _stores.is_empty() else str(_stores[0].id)
 	if not _selected.is_empty():
@@ -534,7 +537,7 @@ func refresh_inventory() -> void:
 			_error = Api.message(result)
 			_render_inventory(true)
 			return
-		_inventory = result.data.items
+		_inventory = ChatFilter.tidy_entries(result.data.items as Array)
 	_render_inventory()
 
 
@@ -904,14 +907,11 @@ func _render_details() -> void:
 	if not _detail_error.is_empty():
 		_status.text = _detail_error
 	var url := str(_details.get("externalUrl", ""))
-	if url.begins_with("https://") and not url.get_slice("/", 2).contains("@"):
-		button(
-			"View listing on " + url.get_slice("/", 2),
-			func() -> void: Api.open_browser(url),
-			null,
-			false,
-			true
-		)
+	var site := url.get_slice("/", 2)
+	if url.begins_with("https://") and not site.contains("@"):
+		# All of a long one would stretch the menu off screen. Its end says whose site it is.
+		site = site if site.length() <= 40 else "…" + site.right(40)
+		button("View listing on " + site, Api.open_browser.bind(url), null, false, true)
 	button(
 		"Remove from wishlist" if _wishlist_saved else "Add to wishlist",
 		_toggle_wishlist,

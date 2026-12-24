@@ -20,7 +20,15 @@ import { tokenProcedures } from "./tokens/procedures";
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     options: "-c timezone=UTC",
+    // The website gives up on a statement after 15 seconds, so that no single
+    // request can keep the database busy for long: its slowest pages need well
+    // under one, and the game stops waiting after 12. Only the website: the
+    // maintenance scripts, which Next.js does not run, may take their time.
+    statement_timeout: process.env.NEXT_RUNTIME ? 15_000 : false,
 });
+// The database closes idle connections when it restarts. The pool replaces
+// them, but Node counts an error nobody listens to as a crash.
+pool.on("error", (e) => console.error("Database connection lost:", e.message));
 
 export const db: ClientContract<SchemaType> = new ZenStackClient(schema, {
     procedures: { ...marketProcedures, ...tokenProcedures },

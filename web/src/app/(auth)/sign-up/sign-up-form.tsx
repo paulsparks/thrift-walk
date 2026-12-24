@@ -1,10 +1,10 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { type SubmitEvent, useState } from "react";
 
 import { signUp } from "@/lib/auth-client";
 
+import { COOKIES_BLOCKED, enter } from "../_components/enter";
 import {
     FormError,
     PasswordField,
@@ -13,9 +13,9 @@ import {
 } from "../_components/fields";
 
 const MIN_PASSWORD = 8;
+const MAX_PASSWORD = 128;
 
 export function SignUpForm({ redirectTo }: { redirectTo: string }) {
-    const router = useRouter();
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string>();
 
@@ -25,16 +25,21 @@ export function SignUpForm({ redirectTo }: { redirectTo: string }) {
         const data = new FormData(e.currentTarget);
         const password = String(data.get("password"));
 
-        // The browser checks this box too (it is `required`); this covers
-        // browsers that skip form validation.
-        if (!data.get("agree")) {
-            setError(
+        // Everything that is wrong, at once: the server names one problem at
+        // a time. The browser checks the box too (it is `required`), but some
+        // skip form validation, and a name of only spaces gets past it.
+        const problems = [
+            !String(data.get("name")).trim() && "Enter a name.",
+            password.length > MAX_PASSWORD &&
+                `Use a password of ${MAX_PASSWORD} characters or fewer.`,
+            password !== String(data.get("confirmPassword")) &&
+                "Passwords do not match.",
+            !data.get("agree") &&
                 "Please confirm you are 18 or older and agree to the Terms of service and Privacy policy.",
-            );
-            return;
-        }
-        if (password !== String(data.get("confirmPassword"))) {
-            setError("Passwords do not match.");
+            !navigator.cookieEnabled && COOKIES_BLOCKED,
+        ].filter(Boolean);
+        if (problems.length) {
+            setError(problems.join(" "));
             return;
         }
 
@@ -52,8 +57,7 @@ export function SignUpForm({ redirectTo }: { redirectTo: string }) {
                     },
                     onSuccess: () => {
                         // better-auth signs the user in after sign-up by default.
-                        router.replace(redirectTo);
-                        router.refresh();
+                        enter(redirectTo);
                     },
                     onError: (ctx) => {
                         setLoading(false);
@@ -75,7 +79,9 @@ export function SignUpForm({ redirectTo }: { redirectTo: string }) {
     }
 
     return (
-        <form onSubmit={onSubmit} className="flex flex-col gap-5">
+        // `post`: sent before the page's JavaScript is ready, a form would
+        // otherwise put what was typed in the address.
+        <form method="post" onSubmit={onSubmit} className="flex flex-col gap-5">
             <TextField
                 id="sign-up-name"
                 label="Name"

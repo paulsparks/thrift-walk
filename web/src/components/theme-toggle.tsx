@@ -1,9 +1,9 @@
 "use client";
 
 import { IconMoon, IconSun } from "@tabler/icons-react";
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
-import { DAY, NIGHT, THEME_KEY } from "./theme-script";
+import { DAY, NIGHT, restoreTheme, THEME_KEY } from "./theme-script";
 
 /** Whether the page shows the night colors now. */
 function showingNight() {
@@ -25,7 +25,11 @@ function showingNight() {
  */
 export function ThemeToggle({ className = "" }: { className?: string }) {
     const [night, setNight] = useState<boolean | null>(null);
-    useEffect(() => setNight(showingNight()), []);
+    // Before the first paint, so a restored theme doesn't flash.
+    useLayoutEffect(() => {
+        restoreTheme();
+        setNight(showingNight());
+    }, []);
 
     function toggle() {
         const next = showingNight() ? DAY : NIGHT;

@@ -7,6 +7,8 @@ signal cleared
 signal client_outdated(message: String)
 # Must match GAME_PROTOCOL in web/src/lib/market/validation.ts.
 const PROTOCOL := 10
+# The biggest answer taken outside a browser, which is where the game server runs.
+const MAX_ANSWER := 8 * 1024 * 1024
 var user: Dictionary = {}
 var generation := 0
 var cookies: Dictionary = {}
@@ -81,7 +83,7 @@ func request(
 		var http := HTTPRequest.new()
 		http.timeout = 12.0
 		http.max_redirects = 0
-		http.body_size_limit = 8 * 1024 * 1024
+		http.body_size_limit = MAX_ANSWER
 		add_child(http)
 		var headers := PackedStringArray(
 			[
@@ -126,6 +128,8 @@ func request(
 			(response[1] as int) if (response[0] as int) == HTTPRequest.RESULT_SUCCESS else 0,
 			"data": _parse_json(bytes.get_string_from_utf8())
 		}
+		if (response[0] as int) != HTTPRequest.RESULT_SUCCESS:
+			result["reason"] = _failure(response[0] as int)
 	if epoch != generation and not server:
 		return {"status": 0, "data": {"message": "Session changed."}}
 	if not server and (result.data as Dictionary).has("accountId"):
@@ -156,12 +160,24 @@ func is_outage(status: int) -> bool:
 	return status == 0 or status == 408 or status == 429 or status >= 500
 
 
+## Why a request did not get an answer (an HTTPRequest result), for a log.
+static func _failure(code: int) -> String:
+	match code:
+		HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED:
+			return "the answer is bigger than %s" % String.humanize_size(MAX_ANSWER)
+		HTTPRequest.RESULT_TIMEOUT:
+			return "it did not answer in time"
+		HTTPRequest.RESULT_CANT_CONNECT, HTTPRequest.RESULT_CANT_RESOLVE:
+			return "it can't be reached"
+	return "the connection failed (HTTPRequest result %d)" % code
+
+
 func validate() -> Dictionary:
 	var result := await request("/api/market/session")
 	if (result.status as int) == 200:
 		if not accept_account(str(result.data.user.id)):
 			return _account_changed_result()
-		user = result.data.user
+		user = ChatFilter.tidy_entry(result.data.user as Dictionary)
 	return result
 
 

@@ -8,6 +8,7 @@ var _added: Array[Dictionary] = []
 func _ready() -> void:
 	await get_tree().process_frame
 	_check_cleaning()
+	_check_tidy()
 	_check_filter()
 	_check_allowance()
 	_check_speaker()
@@ -46,6 +47,51 @@ func _check_cleaning() -> void:
 	check(ChatFilter.clean("x".repeat(500), 200).length() == 200, "long messages are cut")
 	check(ChatFilter.clean("héllo 你好 🙂", 200) == "héllo 你好 🙂", "other alphabets survive")
 	check(ChatFilter.clean("ab   cd", 4) == "ab c", "cut after tidying")
+
+
+## The longest run of accents (combining marks) in `text`.
+func _longest_run(text: String) -> int:
+	var marks := RegEx.create_from_string("\\p{M}+")
+	var most := 0
+	for found in marks.search_all(text):
+		most = maxi(most, found.get_string().length())
+	return most
+
+
+## ChatFilter.tidy makes texts other people typed safe to draw, without
+## freezing on a tower of accents and without changing ordinary text.
+func _check_tidy() -> void:
+	var piled := "Z" + char(0x301).repeat(4999)
+	var started := Time.get_ticks_msec()
+	var calm := ChatFilter.tidy(piled)
+	check(Time.get_ticks_msec() - started < 500, "a tower of accents is cut down quickly")
+	check(_longest_run(calm) <= ChatFilter.MAX_ACCENTS, "to at most MAX_ACCENTS in a row")
+	check(calm.begins_with("Z") and calm.length() < 20, "keeping the letter and a few marks")
+	var hidden := "Bob\n\t" + char(0x202e) + "evil" + char(0x200b)
+	var fixed := ChatFilter.tidy(hidden)
+	check(
+		not fixed.contains("\n") and not fixed.contains(char(0x202e)),
+		"a name loses breaks and bidi"
+	)
+	check(fixed.contains("Bob") and fixed.contains("evil"), "but keeps its letters")
+	check(ChatFilter.tidy("Alice’s Store") == "Alice’s Store", "ordinary text is left alone")
+	var family := "👨" + char(0x200d) + "👩" + char(0x200d) + "👧"
+	check(ChatFilter.tidy(family) == family, "a family emoji is kept whole")
+	var prose := ChatFilter.tidy("Line one\nLine two\ttabbed", true)
+	check(prose == "Line one\nLine two\ttabbed", "a description keeps its breaks and tabs")
+	var prose_marks := ChatFilter.tidy("A\nZ" + char(0x301).repeat(400), true)
+	check(
+		prose_marks.contains("\n") and _longest_run(prose_marks) <= ChatFilter.MAX_ACCENTS,
+		"and still caps accents"
+	)
+	var entry := ChatFilter.tidy_entry(
+		{"name": "N\nN", "storeName": "S\tS", "details": "D\nD", "other": "o\no"}
+	)
+	check(
+		str(entry.name) == "N N" and str(entry.storeName) == "S S", "names on a sign are one line"
+	)
+	check(str(entry.details) == "D\nD", "a description's break stays")
+	check(str(entry.other) == "o\no", "fields that are not shown are left alone")
 
 
 func _check_filter() -> void:

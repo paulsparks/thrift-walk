@@ -357,7 +357,7 @@ func _poker_state() -> Dictionary:
 		[
 			{"name": "Ann", "chips": 18, "state": 2, "bet": 2, "cards": none},
 			{"name": "Dee", "chips": 34, "state": 2, "bet": 4, "cards": none},
-			{"name": "House", "chips": 396, "state": 3, "bet": 0, "cards": none},
+			{"name": "House", "chips": 396, "state": 3, "bet": 0, "cards": none, "house": true},
 			{"name": "", "chips": 0, "state": 0, "bet": 0, "cards": none},
 			{"name": "Bo", "chips": 7, "state": 1, "bet": 0, "cards": none}
 		],
@@ -393,6 +393,11 @@ func _check_poker() -> void:
 	check(not moves[0].visible, "watching: no moves")
 	check(sit.text == "Sit down with 20 chips" and not sit.disabled, "the prompt offers a seat")
 	check(not leave.visible, "and nothing to get up from")
+	# A new member's first tokens do not buy 20 chips: it offers what they do.
+	Tokens._update(10, 10, 0)
+	check(sit.text == "Sit down with 10 chips" and not sit.disabled, "one for 10 tokens too")
+	Tokens._update(25, 25, 0)
+	check(sit.text == "Sit down with 20 chips" and not sit.disabled, "and the usual with more")
 	(choices[40] as Button).pressed.emit()
 	check(sit.text == "Sit down with 40 chips", "the chips are picked in the prompt")
 	Tokens._update(14, 40, 0)
@@ -445,6 +450,7 @@ func _check_poker() -> void:
 	check(moves[0].visible and not moves[0].enabled, "the buttons are dark out of turn")
 	said = (panel.get("_status") as Label).text
 	check(said == "Ann to move.", said)
+	_check_poker_words(panel, table, state)
 	# The hand ends: this player's aces win.
 	var seats: Array = state.seats
 	(seats[0] as Dictionary)["cards"] = _cards("Ks Kh")
@@ -489,3 +495,44 @@ func _check_poker() -> void:
 	check(places.size() == Poker.SEATS, "every seat has a place of its own")
 	PokerGame._forget()
 	Tokens.clear()
+
+
+## Names at the table, what a newcomer waits for, and what the table tells a
+## player on its own account. It is Ann's turn.
+func _check_poker_words(panel: PokerPanel, table: Node3D, state: Dictionary) -> void:
+	var status := panel.get("_status") as Label
+	var clock := panel.get("_clock") as Label
+	var seats: Array = state.seats
+	# Anybody can call themselves House, but only the house's player has its
+	# name on a plate.
+	(seats[0] as Dictionary)["name"] = "House"
+	PokerGame._state(state)
+	check(status.text == '"House" to move.', status.text)
+	var hands: Array[CardRow] = []
+	hands.assign(table.get("_hands") as Array)
+	for seat in Poker.SEATS:
+		var plate := hands[PokerTable.place_of(seat, 1)].get("_plate") as bool
+		check(plate == (seat == 2), "seat %d: the house's name is on a plate" % seat)
+	(seats[0] as Dictionary)["name"] = "You"
+	PokerGame._state(state)
+	check(status.text == '"You" to move.', status.text)
+	(seats[0] as Dictionary)["name"] = "Ann"
+	(seats[1] as Dictionary)["waits"] = true
+	PokerGame._state(state)
+	check(clock.text == "You are in when the big blind reaches you.", "what they wait for is said")
+	(seats[1] as Dictionary)["waits"] = false
+	PokerGame._state(state)
+	check(clock.text == "", "until they are in")
+	# Why somebody was stood up stays up while the others play on, until they
+	# do something themselves.
+	var why := "You were away from the game, so you were paid for your chips."
+	state["you"] = -1
+	PokerGame._state(state)
+	PokerGame._tell(why)
+	check(status.text == why, "why the player was stood up is said: %s" % status.text)
+	PokerGame._state(state)
+	check(status.text == why, "and still is when the table changes")
+	((panel.get("_choices") as Dictionary)[10] as Button).pressed.emit()
+	check(status.text == "Ann to move.", "until they pick their chips: %s" % status.text)
+	state["you"] = 1
+	PokerGame._state(state)

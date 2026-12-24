@@ -1,22 +1,29 @@
 import { zenstackAdapter } from "@zenstackhq/better-auth";
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware, isAPIError } from "better-auth/api";
 
+import { afterResponse } from "./after-response";
 import { clientIp, guessNetwork } from "./client-ip";
 import { db } from "./db";
 import { emailRoute, passwordResetEmail, sendEmail } from "./email";
 import { type EmailSlot, takeEmailSlot, takeResetSlot } from "./email-quota";
 import { bioSchema } from "./profile-bio";
+import {
+    countWrongPassword,
+    forgetWrongPasswords,
+    forgetWrongPasswordsEverywhere,
+    mustWaitToSignIn,
+    WRONG_PASSWORDS_MESSAGE,
+} from "./sign-in-limit";
+import { HIDDEN_CHARACTERS, MAX_ACCENTS, textProblem } from "./text-rules";
 
 // The same limits as the profile form (components/profile-editor.tsx). The
 // browser checks them for a friendly message; the server enforces them,
 // because /api/auth/sign-up/email and /api/auth/update-user take any JSON.
 export const NAME_MAX_LENGTH = 120;
 export const IMAGE_MAX_LENGTH = 2048;
-// Control characters, line and paragraph separators, and the invisible marks
-// that reverse or isolate the direction of text (they can make a name read
-// differently from what it is).
-const HIDDEN_CHARACTERS = /[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]/u;
+// The longest address email can be delivered to.
+export const EMAIL_MAX_LENGTH = 254;
 
 /** Why `value` cannot be a display name, or undefined if it can. */
 export function displayNameError(value: unknown) {
@@ -25,9 +32,20 @@ export function displayNameError(value: unknown) {
     if (!name) return "Enter a display name.";
     if (name.length > NAME_MAX_LENGTH)
         return `Use a display name of ${NAME_MAX_LENGTH} characters or fewer.`;
-    if (HIDDEN_CHARACTERS.test(name))
-        return "Remove line breaks and other hidden characters from your display name.";
-    return undefined;
+    const problem = textProblem(name);
+    return problem && `Your display name ${problem}`;
+}
+
+/** A name from an identity provider, changed as little as makes it one. */
+function tidyName(value: unknown, fallback = "") {
+    const tidied = String(value ?? "")
+        .replace(new RegExp(HIDDEN_CHARACTERS, "gu"), " ")
+        .replace(new RegExp(`(\\p{M}{${MAX_ACCENTS}})\\p{M}+`, "gu"), "$1");
+    for (const candidate of [tidied, fallback]) {
+        const name = candidate.trim().slice(0, NAME_MAX_LENGTH).trim();
+        if (!displayNameError(name)) return name;
+    }
+    return "Member";
 }
 
 /**
@@ -41,6 +59,8 @@ export function photoUrlError(value: unknown) {
     if (!link) return undefined;
     if (link.length > IMAGE_MAX_LENGTH)
         return `Use a photo link of ${IMAGE_MAX_LENGTH} characters or fewer.`;
+    if (HIDDEN_CHARACTERS.test(link))
+        return "Remove the hidden characters from your photo link.";
     let url: URL;
     try {
         url = new URL(link);
@@ -72,15 +92,7 @@ function checkProfile(
         if (!error) changes.name = (data.name as string).trim();
         else if (!fromProvider)
             throw APIError.fromStatus("BAD_REQUEST", { message: error });
-        else {
-            const tidied = String(data.name ?? "")
-                .replace(new RegExp(HIDDEN_CHARACTERS, "gu"), " ")
-                .trim()
-                .slice(0, NAME_MAX_LENGTH)
-                .trim();
-            changes.name =
-                tidied || fallbackName?.slice(0, NAME_MAX_LENGTH) || "Member";
-        }
+        else changes.name = tidyName(data.name, fallbackName);
     }
     if (data.image !== undefined) {
         const error = photoUrlError(data.image);
@@ -151,19 +163,109 @@ async function deliverReset(
     return true;
 }
 
+/**
+ * Whether any value sent with a request holds a NUL character. The database
+ * refuses text with one, even to look something up by, which would end in a
+ * server error. Nothing the site sends has one.
+ */
+function hasNul(...parts: unknown[]) {
+    return parts
+        .flatMap((part) => Object.values(part ?? {}))
+        .some((value) => typeof value === "string" && value.includes("\0"));
+}
+
 export const auth = betterAuth({
     baseURL: process.env.BETTER_AUTH_URL,
     database: zenstackAdapter(db, {
         provider: "postgresql",
     }),
-    rateLimit: { enabled: true, window: 60, max: 30 },
+    // A session lasts 7 days and is renewed, at most once a day, when its
+    // owner visits. Only a check that asks for it (method: "POST") renews it.
+    // proxy.ts is the only one that does, because a renewal is worth nothing
+    // unless the browser also gets the new cookie, and most other checks have
+    // no way to send it.
+    session: { deferSessionRefresh: true },
+    // The site has no use for these, and they would check any number of
+    // guesses at the password of a session somebody left open.
+    disabledPaths: ["/verify-password", "/change-password"],
+    rateLimit: {
+        enabled: true,
+        window: 60,
+        max: 30,
+        // Per network. Many people can share one (an office, a phone
+        // carrier), so there is room for several signing in at once. Guessing
+        // one member's password is slowed further in lib/sign-in-limit.ts.
+        customRules: {
+            "/sign-in/email": { window: 10, max: 10 },
+            "/sign-up/email": { window: 10, max: 10 },
+        },
+    },
+    advanced: {
+        // Only the password reset email uses this. Its request is answered
+        // without waiting for the mail server, or the time the answer takes
+        // would tell whether the address has an account.
+        backgroundTasks: {
+            handler: (task) => afterResponse("background task", () => task),
+        },
+    },
+    hooks: {
+        before: createAuthMiddleware(async (ctx) => {
+            if (hasNul(ctx.body, ctx.query, ctx.params))
+                throw APIError.fromStatus("BAD_REQUEST", {
+                    message: "Remove the hidden characters and try again.",
+                    code: "INVALID_CHARACTER",
+                });
+            const email = ctx.body?.email;
+            if (typeof email !== "string") return;
+            if (
+                ctx.path === "/sign-up/email" &&
+                email.length > EMAIL_MAX_LENGTH
+            )
+                throw APIError.fromStatus("BAD_REQUEST", {
+                    message: `Use an email address of ${EMAIL_MAX_LENGTH} characters or fewer.`,
+                    code: "INVALID_EMAIL",
+                });
+            if (
+                ctx.path === "/sign-in/email" &&
+                ctx.headers &&
+                (await mustWaitToSignIn(email, ctx.headers))
+            )
+                throw APIError.fromStatus("TOO_MANY_REQUESTS", {
+                    message: WRONG_PASSWORDS_MESSAGE,
+                    code: "TOO_MANY_WRONG_PASSWORDS",
+                });
+        }),
+        after: createAuthMiddleware(async (ctx) => {
+            if (ctx.path !== "/sign-in/email" || !ctx.headers) return;
+            const { newSession, returned } = ctx.context;
+            if (newSession)
+                await forgetWrongPasswords(ctx.body.email, ctx.headers);
+            else if (isAPIError(returned) && returned.status === "UNAUTHORIZED")
+                await countWrongPassword(ctx.body.email, ctx.headers);
+        }),
+    },
     emailAndPassword: {
         enabled: true,
         // A password reset signs the account out everywhere. Whoever knew
         // the old password, or signed up with this address before its owner
         // did, loses the sessions they hold.
         revokeSessionsOnPasswordReset: true,
+        onPasswordReset: async ({ user }) => {
+            // The other links sent to this account stop working too, or
+            // someone with an older one could change the password again.
+            await db.verification.deleteMany({
+                where: {
+                    identifier: { startsWith: "reset-password:" },
+                    value: user.id,
+                },
+            });
+            await forgetWrongPasswordsEverywhere(user.email);
+        },
         sendResetPassword: async ({ user, url }, request) => {
+            // Whoever asks for a reset may name any page of the site for the
+            // link to end on, and anyone can ask for any address. Only the
+            // page with the new password form is of any use to its owner.
+            const link = `${url.split("?")[0]}?callbackURL=%2Freset-password`;
             // A few an hour per account, and a few a day per client network
             // (lib/email-quota.ts). Past that the request is quietly
             // dropped: the answer looks the same as ever, and the inbox is
@@ -181,7 +283,7 @@ export const auth = betterAuth({
             const slots: EmailSlot[] = [slot];
             let sent = false;
             try {
-                sent = await deliverReset(user, url, slots);
+                sent = await deliverReset(user, link, slots);
             } finally {
                 if (!sent) await Promise.all(slots.map((s) => s.giveBack()));
             }

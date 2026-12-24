@@ -2,6 +2,7 @@ import sharp from "sharp";
 
 import { db } from "@/lib/db";
 import { fileResponse } from "@/lib/file-response";
+import { multipartLimit } from "@/lib/multipart-limit";
 
 import { boundedBody, fail } from "./validation";
 import { randomUUID } from "node:crypto";
@@ -23,8 +24,34 @@ const pathOf = (id: string, copy: Copy) =>
 // (MAX_TEXTURE_SIZE in game/scripts/store/market.gd), and shrinking a photo in
 // the browser holds the game up for a tenth of a second or more.
 const FRAME_PIXELS = 1024;
-export async function upload(req: Request, ownerId: string) {
-    const recent = await db.imageAsset.count({
+const THUMB_PIXELS = 256;
+// Uploads one account may have under way. The site sends one at a time; each
+// holds up to 10 MB until it is done, and may take minutes to arrive.
+export const UPLOADS_AT_ONCE = 2;
+const underWay = new Map<string, number>();
+// Pictures the whole server works on at once; the rest wait their turn. They
+// are processed on the same four threads that read files and check passwords
+// (Node's pool), so more at once makes every visitor wait.
+const PICTURES_AT_ONCE = 2;
+let processing = 0;
+const waiting: (() => void)[] = [];
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
+    if (processing < PICTURES_AT_ONCE) processing++;
+    // Whoever finishes hands over their place, so the count stays the same.
+    else await new Promise<void>((go) => waiting.push(go));
+    try {
+        return await work();
+    } finally {
+        const next = waiting.shift();
+        if (next) next();
+        else processing--;
+    }
+}
+async function checkDailyLimit(
+    client: Pick<typeof db, "imageAsset">,
+    ownerId: string,
+) {
+    const recent = await client.imageAsset.count({
         where: { ownerId, createdAt: { gt: new Date(Date.now() - 86400000) } },
     });
     if (recent >= DAILY_UPLOAD_LIMIT)
@@ -33,11 +60,37 @@ export async function upload(req: Request, ownerId: string) {
             "UPLOAD_LIMIT",
             `You can upload ${DAILY_UPLOAD_LIMIT} images in 24 hours. Try again later.`,
         );
-    const bytes = await boundedBody(req, 10 * 1024 * 1024 + 65536);
+}
+export async function upload(req: Request, ownerId: string) {
+    const mine = underWay.get(ownerId) ?? 0;
+    if (mine >= UPLOADS_AT_ONCE)
+        fail(
+            429,
+            "UPLOADS_BUSY",
+            "Your last pictures are still uploading. Wait a moment and try again.",
+        );
+    underWay.set(ownerId, mine + 1);
+    try {
+        return await store(await receive(req, ownerId), ownerId);
+    } finally {
+        const left = (underWay.get(ownerId) ?? 1) - 1;
+        if (left) underWay.set(ownerId, left);
+        else underWay.delete(ownerId);
+    }
+}
+/** The picture in an upload form, as it was sent. */
+async function receive(req: Request, ownerId: string): Promise<Buffer> {
+    // Checked again once the picture is ready (store): others may be on their
+    // way at the same time. This saves reading one that is refused anyway.
+    await checkDailyLimit(db, ownerId);
+    const type = req.headers.get("content-type") || "";
+    const fits = multipartLimit(type, 1);
+    if (!fits) fail(422, "INVALID_IMAGE", "Choose a valid image upload.");
+    const bytes = await boundedBody(req, 10 * 1024 * 1024 + 65536, fits);
     let data: FormData;
     try {
         data = await new Response(new Uint8Array(bytes), {
-            headers: { "content-type": req.headers.get("content-type") || "" },
+            headers: { "content-type": type },
         }).formData();
     } catch {
         return fail(422, "INVALID_IMAGE", "Choose a valid image upload.");
@@ -49,11 +102,12 @@ export async function upload(req: Request, ownerId: string) {
             "INVALID_IMAGE",
             "Choose a JPEG, PNG, or WebP image up to 10 MB.",
         );
-    let normalized: Buffer;
-    let width: number;
-    let height: number;
+    return Buffer.from(await file.arrayBuffer());
+}
+/** The upload as WebP. Refuses anything but a still picture of a fair size. */
+async function normalize(sent: Buffer) {
     try {
-        const image = sharp(Buffer.from(await file.arrayBuffer()), {
+        const image = sharp(sent, {
             limitInputPixels: 4096 * 4096,
             failOn: "warning",
         });
@@ -67,15 +121,13 @@ export async function upload(req: Request, ownerId: string) {
             (metadata.pages || 1) > 1
         )
             throw new Error("Unsupported image");
-        const result = await image
+        const { data, info } = await image
             .rotate()
             .webp({ quality: 85 })
             .toBuffer({ resolveWithObject: true });
-        normalized = result.data;
-        if (normalized.length > 10 * 1024 * 1024)
+        if (data.length > 10 * 1024 * 1024)
             throw new Error("Normalized image exceeds size limit");
-        width = result.info.width;
-        height = result.info.height;
+        return { full: data, width: info.width, height: info.height };
     } catch {
         return fail(
             422,
@@ -83,38 +135,56 @@ export async function upload(req: Request, ownerId: string) {
             "Use a valid, still JPEG, PNG, or WebP, at most 4096 pixels per side.",
         );
     }
+}
+type Normalized = Awaited<ReturnType<typeof normalize>>;
+/**
+ * The picture made to fit a square of `pixels`. A very long, thin one stays at
+ * least 2 pixels wide: the game cannot halve a picture of 1 pixel (it froze on
+ * one), and a line that thin would hardly show anyway.
+ */
+function shrunk({ full, width, height }: Normalized, pixels: number) {
+    const scale = Math.min(1, pixels / Math.max(width, height));
+    const side = (length: number) => Math.max(2, Math.round(length * scale));
+    return sharp(full).resize(side(width), side(height), { fit: "fill" });
+}
+async function store(sent: Buffer, ownerId: string) {
+    const { width, height, ...copies } = await inTurn(async () => {
+        const picture = await normalize(sent);
+        const large = Math.max(picture.width, picture.height) > FRAME_PIXELS;
+        return {
+            ...picture,
+            frame: large
+                ? await shrunk(picture, FRAME_PIXELS)
+                      // Looks as good as the full one shrunk by the game.
+                      .webp({ quality: 90 })
+                      .toBuffer()
+                : null,
+            thumb: await shrunk(picture, THUMB_PIXELS).webp().toBuffer(),
+        };
+    });
     const id = randomUUID();
     await mkdir(root(), { recursive: true });
     try {
-        await writeFile(pathOf(id, "full"), normalized, { flag: "wx" });
-        if (Math.max(width, height) > FRAME_PIXELS)
-            await writeFile(
-                pathOf(id, "frame"),
-                await sharp(normalized)
-                    .resize(FRAME_PIXELS, FRAME_PIXELS, { fit: "inside" })
-                    // Looks as good as the full one shrunk by the game.
-                    .webp({ quality: 90 })
-                    .toBuffer(),
-                { flag: "wx" },
-            );
-        await writeFile(
-            pathOf(id, "thumb"),
-            await sharp(normalized)
-                .resize(256, 256, { fit: "inside", withoutEnlargement: true })
-                .webp()
-                .toBuffer(),
-            { flag: "wx" },
-        );
-        await db.imageAsset.create({
-            data: {
-                id,
-                ownerId,
-                storageKey: id,
-                mediaType: "image/webp",
-                width,
-                height,
-                size: normalized.length,
-            },
+        for (const copy of Object.keys(COPIES) as Copy[]) {
+            const bytes = copies[copy];
+            if (bytes) await writeFile(pathOf(id, copy), bytes, { flag: "wx" });
+        }
+        await db.$transaction(async (tx) => {
+            // One at a time for each account, so that uploads finishing
+            // together cannot all count the same free place.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`image-upload:${ownerId}`}))`;
+            await checkDailyLimit(tx, ownerId);
+            await tx.imageAsset.create({
+                data: {
+                    id,
+                    ownerId,
+                    storageKey: id,
+                    mediaType: "image/webp",
+                    width,
+                    height,
+                    size: copies.full.length,
+                },
+            });
         });
     } catch (e) {
         await Promise.allSettled(
@@ -148,6 +218,9 @@ export async function media(req: Request, id: string, copy: Copy) {
         return answer("full");
     });
 }
+// Pictures the cleanup job deletes at a time. A statement can name at most
+// 65,535 of them, and each batch holds up anyone saving an item with one.
+const CLEANUP_BATCH = 1000;
 /**
  * The cleanup job: prunes the tables first, then removes unattached images. A
  * file that cannot be removed is passed over, and reported by throwing once
@@ -166,38 +239,43 @@ export async function cleanupMedia() {
     });
     // better-auth deletes an expired session only if its cookie comes back.
     await db.session.deleteMany({ where: { expiresAt: { lt: new Date() } } });
-    await db.$transaction(async (tx) => {
-        // Attachment takes a SHARE lock. Skip in-flight saves, then recheck
-        // references in a fresh statement while holding the candidate locks.
-        const candidates = await tx.$qb
-            .selectFrom("ImageAsset")
-            .select("ImageAsset.id")
-            .where("ImageAsset.createdAt", "<", cutoff.toISOString())
-            .where((eb) =>
-                eb.not(
-                    eb.exists(
-                        eb
-                            .selectFrom("Item")
-                            .select("Item.id")
-                            .whereRef(
-                                "Item.imageAssetId",
-                                "=",
-                                "ImageAsset.id",
-                            ),
+    const removeBatch = () =>
+        db.$transaction(async (tx) => {
+            // Attachment takes a SHARE lock. Skip in-flight saves, then recheck
+            // references in a fresh statement while holding the candidate locks.
+            const candidates = await tx.$qb
+                .selectFrom("ImageAsset")
+                .select("ImageAsset.id")
+                .where("ImageAsset.createdAt", "<", cutoff.toISOString())
+                .where((eb) =>
+                    eb.not(
+                        eb.exists(
+                            eb
+                                .selectFrom("Item")
+                                .select("Item.id")
+                                .whereRef(
+                                    "Item.imageAssetId",
+                                    "=",
+                                    "ImageAsset.id",
+                                ),
+                        ),
                     ),
-                ),
-            )
-            .forUpdate("ImageAsset")
-            .skipLocked()
-            .execute();
-        if (candidates.length)
-            await tx.imageAsset.deleteMany({
+                )
+                .limit(CLEANUP_BATCH)
+                .forUpdate("ImageAsset")
+                .skipLocked()
+                .execute();
+            if (!candidates.length) return 0;
+            const { count } = await tx.imageAsset.deleteMany({
                 where: {
                     id: { in: candidates.map(({ id }) => id) },
                     items: { none: {} },
                 },
             });
-    });
+            return count;
+        });
+    // Ends when none are left, or when the only ones left are in use after all.
+    while (await removeBatch());
     await mkdir(root(), { recursive: true });
     const failures: unknown[] = [];
     const attempt = <T>(work: Promise<T>) =>

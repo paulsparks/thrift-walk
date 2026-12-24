@@ -6,170 +6,39 @@ extends Node3D
 ## - Roulette: every bet, on every number, must pay what European roulette
 ##   pays, which returns 36/37 of what is staked.
 ## - The game server's side (casino.gd) is run against a stand-in for the
-##   bank (the Bank class below, which behaves as the backend does): a whole
-##   round, the betting window, the limits, a player who cannot pay, a round
-##   that is called off, bets left open by a game server that stopped, and a
-##   backend that is out of reach.
+##   bank (casino_bank.gd, which behaves as the backend does): a whole round,
+##   the betting window, the limits, a player who cannot pay, a round that is
+##   called off, bets left open by a game server that stopped, and a backend
+##   that is out of reach.
 ## - The casino room in the map: the machines, the table, the way in and out.
 ##
 ## Run with THRIFT_API_URL=http://127.0.0.1:1.
 const MALL := preload("res://scenes/maps/retro_mall.tscn")
+const Bank := preload("res://tests/casino_bank.gd")
 const LAYOUT := "../tools/mall/layout.py"
+
+
+## Keeps what is reported as an error.
+class Complaints:
+	extends Logger
+	var said: Array[String] = []
+
+	func _log_error(
+		_function: String,
+		_file: String,
+		_line: int,
+		code: String,
+		rationale: String,
+		_editor_notify: bool,
+		_error_type: int,
+		_script_backtraces: Array[ScriptBacktrace]
+	) -> void:
+		said.append(code + rationale)
+
 
 var _failed := false
 var _bank: Bank
 var _mall: Node3D
-
-
-## The backend's token calls, kept in memory. It follows the same rules: a
-## bet is open from the moment it is paid until its round is settled, called
-## off or refunded, and a request sent twice counts once.
-class Bank:
-	extends RefCounted
-	var tree: SceneTree
-	## Connection -> account, and what each account holds.
-	var users: Dictionary[int, String] = {}
-	var balances: Dictionary[String, int] = {}
-	var earned: Dictionary[String, int] = {}
-	## Open bets: request id -> {"user", "amount", "round"}.
-	var open: Dictionary[String, Dictionary] = {}
-	## Requests already applied: "account request-id" -> its answer. (An ID
-	## counts once for each account, as on the backend.)
-	var applied: Dictionary[String, Dictionary] = {}
-	## Every call made, as "name request-or-round".
-	var calls: Array[String] = []
-	var credits: Array[Dictionary] = []
-	## Seconds each call takes.
-	var delay := 0.0
-	## Nothing reaches the backend.
-	var down := false
-	## The backend does the work, but its answer is lost on the way back.
-	var lose_reply := false
-	## This many credits fail before one gets through.
-	var failing_credits := 0
-	## This many voids are refused for good.
-	var refused_voids := 0
-
-	func _answer(user_id: String, extra: Dictionary = {}) -> Dictionary:
-		var answer := {
-			"ok": true,
-			"status": 200,
-			"code": "",
-			"message": "",
-			"balance": balances.get(user_id, 0),
-			"lifetimeEarned": earned.get(user_id, 0),
-			"replayed": false
-		}
-		answer.merge(extra, true)
-		return answer
-
-	func _refusal(status: int, code: String) -> Dictionary:
-		return {
-			"ok": false,
-			"status": status,
-			"code": code,
-			"message": code,
-			"balance": 0,
-			"lifetimeEarned": 0,
-			"replayed": false
-		}
-
-	func _work(call_name: String) -> bool:
-		calls.append(call_name)
-		var reaches := not down
-		if delay > 0.0:
-			await tree.create_timer(delay).timeout
-		return reaches
-
-	func _reply(answer: Dictionary) -> Dictionary:
-		return _refusal(0, "UNREACHABLE") if lose_reply else answer
-
-	func _give_back(request_id: String) -> int:
-		var bet: Dictionary = open[request_id]
-		open.erase(request_id)
-		balances[bet.user] = (balances[bet.user] as int) + (bet.amount as int)
-		return bet.amount as int
-
-	func debit(
-		id: int, amount: int, _reason: String, request_id: String, round_id: String = ""
-	) -> Dictionary:
-		if not await _work("debit " + request_id):
-			return _refusal(0, "UNREACHABLE")
-		var user_id: String = users.get(id, "")
-		if user_id == "":
-			return _refusal(401, "NOT_IN_GAME")
-		if applied.has(user_id + " " + request_id):
-			return _reply(_answer(user_id, {"replayed": true}))
-		if (balances[user_id] as int) < amount:
-			return _refusal(409, "INSUFFICIENT_TOKENS")
-		balances[user_id] = (balances[user_id] as int) - amount
-		if round_id != "":
-			open[request_id] = {"user": user_id, "amount": amount, "round": round_id}
-		applied[user_id + " " + request_id] = _answer(user_id)
-		return _reply(applied[user_id + " " + request_id])
-
-	func credit(
-		user_id: String,
-		amount: int,
-		_reason: String,
-		request_id: String,
-		counted: int = -1,
-		round_id: String = ""
-	) -> Dictionary:
-		if not await _work("credit " + request_id):
-			return _refusal(0, "UNREACHABLE")
-		if failing_credits > 0:
-			failing_credits -= 1
-			return _refusal(503, "UNAVAILABLE")
-		if applied.has(user_id + " " + request_id):
-			return _reply(_answer(user_id, {"replayed": true}))
-		if round_id != "":
-			var settled := 0
-			for bet_id: String in open.keys():
-				if open[bet_id].user == user_id and open[bet_id].round == round_id:
-					open.erase(bet_id)
-					settled += 1
-			if settled == 0:
-				return _refusal(409, "BET_NOT_OPEN")
-		balances[user_id] = (balances.get(user_id, 0) as int) + amount
-		earned[user_id] = (earned.get(user_id, 0) as int) + (amount if counted < 0 else counted)
-		credits.append({"user": user_id, "amount": amount, "earned": counted, "key": request_id})
-		applied[user_id + " " + request_id] = _answer(user_id)
-		return _reply(applied[user_id + " " + request_id])
-
-	func void_bet(user_id: String, request_id: String) -> Dictionary:
-		if not await _work("void " + request_id):
-			return _refusal(0, "UNREACHABLE")
-		if refused_voids > 0:
-			refused_voids -= 1
-			return _refusal(422, "INVALID")
-		var refunded := 0
-		if open.has(request_id) and open[request_id].user == user_id:
-			refunded = _give_back(request_id)
-		return _answer(user_id, {"refunded": refunded})
-
-	func close_round(round_id: String) -> Dictionary:
-		if not await _work("close " + round_id):
-			return _refusal(0, "UNREACHABLE")
-		var closed := 0
-		for bet_id: String in open.keys():
-			if open[bet_id].round == round_id:
-				open.erase(bet_id)
-				closed += 1
-		return _answer("", {"closed": closed})
-
-	func refund_round(round_id: String = "") -> Dictionary:
-		if not await _work("refund " + round_id):
-			return _refusal(0, "UNREACHABLE")
-		var bets := 0
-		for bet_id: String in open.keys():
-			if round_id == "" or open[bet_id].round == round_id:
-				_give_back(bet_id)
-				bets += 1
-		return _answer("", {"bets": bets, "refunded": []})
-
-	func count(prefix: String) -> int:
-		return calls.filter(func(entry: String) -> bool: return entry.begins_with(prefix)).size()
 
 
 func _ready() -> void:
@@ -187,6 +56,7 @@ func _ready() -> void:
 	_check_room()
 	await _check_panels()
 	await _check_opening()
+	await _check_left_over()
 	await _check_slot_play()
 	await _check_round()
 	await _check_late_bet()
@@ -635,7 +505,7 @@ func _check_opening() -> void:
 		not (early.ok as bool) and str(early.message) == Casino.NOT_OPEN, "no spins before opening"
 	)
 	check(_bank.count("debit") == 0, "and nothing is taken")
-	check(_bank.count("refund") >= 2, "the refund is asked for until it gets through")
+	check(_bank.count("sweep") >= 2, "the refund is asked for until it gets through")
 	_bank.down = false
 	check(await _until(func() -> bool: return Casino.is_open()), "the casino opens")
 	check(_held("alice") == 100 and _bank.open.is_empty(), "left-over bets were refunded first")
@@ -646,6 +516,52 @@ func _check_opening() -> void:
 		Casino.phase == Casino.Phase.OPEN and Casino.round_number == round_was,
 		"the wheel does not spin for nobody"
 	)
+
+
+## Bets an earlier run left open are given back even when they turn up after the
+## casino has opened, and a refund never takes a bet out of a round of this run.
+func _check_left_over() -> void:
+	check(
+		Casino.run.length() == 16 and Casino.run.is_valid_hex_number(), "a run has an ID: 16 digits"
+	)
+	var now := "%012x" % int(Time.get_unix_time_from_system() * 1000.0)
+	check(Casino.run < now, "an older run than any that starts from now on")
+	check(Casino.run > "%012x" % (now.hex_to_int() - 600000), "and it started just now")
+	check((await Casino.place_bet(11, "alice", 17, 5)).ok as bool, "alice bets")
+	# The request sent at the start was held up, and arrives only now.
+	await _bank.refund_older_runs(Casino.run, false)
+	await _bank.refund_older_runs("0123456789abcdef", true)
+	check(_held("alice") == 95 and _bank.open.size() == 1, "a late refund leaves her bet alone")
+	# So was a bet of the last run.
+	_bank.balances["bob"] = 1
+	_bank.open["bet-late"] = {"user": "bob", "amount": 2, "round": "round-0123456789abcdef-1"}
+	_bank.failed = [{"playerId": "cara", "code": "TOKEN_LIMIT"}]
+	var complaints := Complaints.new()
+	OS.add_logger(complaints)
+	Casino.first_sweep_ms = 60
+	Casino.sweep_ms = 40
+	Casino.serve()
+	await _until(func() -> bool: return Casino.is_open())
+	_bank.open["bet-later"] = {"user": "bob", "amount": 1, "round": "slot-0123456789abcdef-2"}
+	var asked := _bank.count("look")
+	var started := _bank.count("sweep")
+	check(await _until(func() -> bool: return _held("bob") == 4), "both come back by themselves")
+	check(await _until(func() -> bool: return _bank.count("look") > asked + 3), "again and again")
+	check(_bank.count("sweep") == started, "in the way that an older backend refuses")
+	OS.remove_logger(complaints)
+	check(
+		complaints.said.size() == 1, "what cannot be refunded is logged once: %s" % complaints.said
+	)
+	check(str(complaints.said).contains("cara"), "with the player's account")
+	check(_held("alice") == 95 and _bank.open.size() == 1, "and alice's bet is still on")
+	# (serve() began a round of its own: hers is of the round before.)
+	await _bank.refund_older_runs("f".repeat(16), false)
+	check(_held("alice") == 100, "until the next run gives it back")
+	# These loops go on: they are given nothing more to do in this test.
+	_bank.failed = []
+	Casino.sweep_ms = 3600000
+	await _wait(0.1)
+	_bank.balances["bob"] = 3
 
 
 func _check_slot_play() -> void:

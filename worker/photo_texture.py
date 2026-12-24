@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
+from PIL.JpegImagePlugin import JpegImageFile
 
 from diagnostics import timed
 
@@ -102,38 +103,93 @@ COMPARE_SIDE = 160
 CHUNK = 1 << 18
 
 
+# Phones take photos of 12 or 24 million pixels, and some of 48, 108 or 200
+# million. One with more than this is made smaller as it is read: the texture is
+# far coarser, and at full size a single photo takes gigabytes.
+LARGE_PHOTO = 40_000_000
+# The most pixels a photo may have, or a small file could still fill the memory.
+# This many can be decoded in full, at 4 bytes each and as many again to turn
+# the picture upright.
+MAX_PIXELS = 90_000_000
+# A JPEG can be decoded straight to a half, a quarter or an eighth of its size,
+# so it may be as big as the biggest phone cameras make them.
+MAX_JPEG_PIXELS = 210_000_000
+# Pillow has a limit of its own, for every format alike, which refuses some of
+# those JPEGs. open_upload is what opens the files other people send.
+Image.MAX_IMAGE_PIXELS = None
+
+
+def _reduction(size: tuple[int, int]) -> int:
+    """How many times smaller to make each side of a picture of this size."""
+    width, height = size
+    factor = 1
+    while factor < 8 and width * height > LARGE_PHOTO * factor**2:
+        factor *= 2
+    return factor
+
+
 def open_upload(path) -> Image.Image:
     """Open an uploaded photo with the decoders for the accepted formats only.
 
     Pillow otherwise picks any of its decoders from the file's content, whatever
     the file is called. A phone's multi-picture JPEG (MPO) opens as "JPEG"; "MPO"
     is not a name Image.open knows. HEIF is there once pillow-heif is registered.
+
+    Raises DecompressionBombError if the photo has too many pixels to decode. A
+    large JPEG opens at a fraction of its size, which is then its `size`.
     """
     formats = ["JPEG", "PNG"]
     if "HEIF" in Image.OPEN:
         formats.append("HEIF")
-    return Image.open(path, formats=formats)
+    source = Image.open(path, formats=formats)
+    pixels = source.width * source.height
+    # A progressive JPEG is held in memory whole, however small it is decoded.
+    shrinks = isinstance(source, JpegImageFile) and "progressive" not in source.info
+    if pixels > (MAX_JPEG_PIXELS if shrinks else MAX_PIXELS):
+        source.close()
+        raise Image.DecompressionBombError(f"The photo has {pixels} pixels")
+    factor = _reduction(source.size)
+    if factor > 1:
+        # Does nothing to a PNG or a HEIC.
+        source.draft(None, (source.width // factor, source.height // factor))
+    return source
+
+
+def upright_rgb(source: Image.Image) -> Image.Image:
+    """The opened photo as RGB, with its EXIF rotation applied.
+
+    Works on `source` itself where it can: each copy of a large photo takes
+    hundreds of megabytes.
+    """
+    ImageOps.exif_transpose(source, in_place=True)
+    return source if source.mode == "RGB" else source.convert("RGB")
 
 
 def _upright_photo(path, side: int | None = None) -> np.ndarray:
-    """RGB pixels with the EXIF rotation applied, at full resolution or, with
-    `side`, shrunk to that many pixels along the long side.
+    """RGB pixels with the EXIF rotation applied, at full resolution (a large
+    photo: at a fraction of it) or, with `side`, shrunk to that many pixels
+    along the long side.
 
     prepare_images already registered pillow-heif if the upload needs it.
     """
     with open_upload(path) as source:
         if side is not None:
             source.draft("RGB", (2 * side, 2 * side))  # JPEG: decode it small
-            small = ImageOps.exif_transpose(source).convert("RGB")
-            small.thumbnail((side, side), Image.Resampling.BOX)
-            return np.asarray(small).copy()
-        return np.asarray(ImageOps.exif_transpose(source).convert("RGB")).copy()
+            photo = upright_rgb(source)
+            photo.thumbnail((side, side), Image.Resampling.BOX)
+        else:
+            factor = _reduction(source.size)  # 1 for a JPEG: it opens small
+            photo = upright_rgb(source)
+            if factor > 1:
+                photo = photo.reduce(factor)
+        return np.asarray(photo).copy()
 
 
 def _upright_size(path) -> tuple[int, int]:
     """(width, height) of _upright_photo(path), without decoding the pixels."""
     with open_upload(path) as source:
-        width, height = source.size
+        factor = _reduction(source.size)
+        width, height = (-(-side // factor) for side in source.size)
         orientation = source.getexif().get(0x0112, 1)
     return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
 

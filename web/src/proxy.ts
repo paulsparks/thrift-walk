@@ -1,8 +1,10 @@
+import { ORMError } from "@zenstackhq/orm";
+import { isAPIError } from "better-auth/api";
 import { getSessionCookie } from "better-auth/cookies";
 import { type NextRequest, NextResponse } from "next/server";
 
-import { currentSession } from "@/lib/approval";
 import { auth } from "@/lib/auth";
+import { plainPage } from "@/lib/plain-page";
 
 /** Pages reachable without a session. Everything else is gated by default. */
 const PUBLIC_PAGES = new Set([
@@ -112,8 +114,84 @@ async function signOut(request: NextRequest) {
     return response;
 }
 
+type Session = typeof auth.$Infer.Session | null;
+
+// The new cookies of sessions renewed in the last minute, by the cookie the
+// request had. An answer can get lost: leaving a page cancels whatever it was
+// still loading. So for a minute every answer carries the new cookie, not
+// only the one to the request that renewed the session.
+const RESEND_MS = 60_000;
+const renewedCookies = new Map<string, string[]>();
+
+/**
+ * The session a request belongs to, read from the database, and the cookies
+ * its answer has to carry. A session over a day old is renewed here, and only
+ * here (see `session` in lib/auth.ts): the browser drops its cookie 7 days
+ * after it last got one, so every renewal must reach it. Throws when the
+ * database can't be asked.
+ */
+async function checkSession(request: NextRequest, cookie: string | null) {
+    // Files (a name with a dot, such as the game's, and Next's own, such as
+    // resized images) may be kept in a cache, which must never hold
+    // somebody's cookie. They don't renew the session.
+    const { pathname } = request.nextUrl;
+    const file = pathname.startsWith("/_next/") || /\.[^/]*$/.test(pathname);
+    try {
+        const { response: session, headers } = await auth.api.getSession({
+            headers: request.headers,
+            method: file ? "GET" : "POST",
+            query: { disableCookieCache: true },
+            returnHeaders: true,
+        });
+        if (!session || !cookie || file) return { session, cookies: [] };
+        const renewed = headers.getSetCookie();
+        if (renewed.length) {
+            renewedCookies.set(cookie, renewed);
+            setTimeout(() => renewedCookies.delete(cookie), RESEND_MS).unref();
+        }
+        return { session, cookies: renewedCookies.get(cookie) ?? [] };
+    } catch (error) {
+        // The session ended just as it was being renewed, for example with a
+        // sign-out in another tab.
+        const cause = isAPIError(error) && error.cause;
+        if (cause instanceof ORMError && cause.reason === "not-found")
+            return { session: null, cookies: [] };
+        throw error;
+    }
+}
+
+/**
+ * The answer while the database can't be reached: nobody gets in, since
+ * nobody can be checked, but it says so and that trying again will help.
+ */
+function unavailable(pathname: string) {
+    const headers = { "Retry-After": "30", "Cache-Control": "no-store" };
+    if (isGameAsset(pathname))
+        return new NextResponse(null, { status: 503, headers });
+    if (pathname.startsWith("/api/")) {
+        const message = "ThriftWalk isn’t answering. Try again in a moment.";
+        return NextResponse.json(
+            { error: message, message, code: "UNAVAILABLE" },
+            { status: 503, headers },
+        );
+    }
+    return plainPage(
+        {
+            sign: "Back soon",
+            title: "We’ll be right back",
+            body: [
+                "ThriftWalk can’t open this page right now. Nothing you saved is lost. Wait a moment, then try again.",
+            ],
+            // An empty link opens the same address again.
+            button: '<p><a class="button" href="">Try again</a></p>',
+        },
+        503,
+        headers,
+    );
+}
+
 export default async function proxy(request: NextRequest) {
-    const { pathname, search } = request.nextUrl;
+    const { pathname } = request.nextUrl;
     const cookie = getSessionCookie(request);
 
     if (pathname === "/api/auth/sign-out" && cookie)
@@ -154,23 +232,36 @@ export default async function proxy(request: NextRequest) {
         return NextResponse.next();
     }
 
-    const gameAsset = isGameAsset(pathname);
-    if (gameAsset && cookie && isVerified(cookie)) {
+    if (isGameAsset(pathname) && cookie && isVerified(cookie)) {
         return NextResponse.next();
     }
 
-    const session = await currentSession(request.headers);
+    let checked: Awaited<ReturnType<typeof checkSession>>;
+    try {
+        checked = await checkSession(request, cookie);
+    } catch {
+        // better-auth has logged what went wrong.
+        return unavailable(pathname);
+    }
+    if (cookie) {
+        if (checked.session?.user.approved) rememberVerified(cookie);
+        else verifiedSessions.delete(cookie);
+    }
+    const response = admit(request, checked.session);
+    for (const renewed of checked.cookies)
+        response.headers.append("set-cookie", renewed);
+    return response;
+}
 
-    if (session?.user.approved) {
-        if (cookie) rememberVerified(cookie);
+/** Lets a request through, or says why not, given whose session it has. */
+function admit(request: NextRequest, session: Session) {
+    const { pathname, search } = request.nextUrl;
+
+    if (session?.user.approved || (session && pathname === "/approval")) {
         return NextResponse.next();
     }
-    if (cookie) verifiedSessions.delete(cookie);
-    if (session && pathname === "/approval") {
-        return NextResponse.next();
-    }
 
-    if (gameAsset) {
+    if (isGameAsset(pathname)) {
         return new NextResponse(null, {
             status: session ? 403 : 401,
             headers: { "Cache-Control": "no-store" },

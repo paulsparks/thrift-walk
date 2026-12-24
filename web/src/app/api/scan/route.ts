@@ -2,20 +2,32 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { rate } from "@/lib/market/procedures";
+import { sameOrigin } from "@/lib/market/validation";
+import { multipartLimit } from "@/lib/multipart-limit";
 import { redis } from "@/lib/redis";
 import {
     SCAN_ACTIVE_STATUSES,
     SCAN_MAX_ACTIVE_PER_USER,
+    SCAN_MAX_PER_DAY,
     SCAN_MAX_PHOTO_BYTES,
     SCAN_MAX_PHOTOS,
     SCAN_MAX_QUEUED_TOTAL,
     SCAN_MAX_STORED_PER_USER,
     SCAN_MAX_UPLOAD_BYTES,
+    SCAN_MAX_UPLOADS_PER_MINUTE,
     SCAN_MIN_PHOTOS,
     SCAN_QUEUE,
     scanName,
 } from "@/lib/scan-config";
 import { expireScans } from "@/lib/scan-lifecycle";
+import {
+    countStarted,
+    refusal,
+    uncountStarted,
+    uploadRoom,
+    usedUpDay,
+} from "@/lib/scan-request";
 import { removeScanFiles, resolveScanPath } from "@/lib/scan-storage";
 
 import { mkdir, writeFile } from "node:fs/promises";
@@ -57,6 +69,27 @@ const tooManyStored = () =>
         `You can keep ${SCAN_MAX_STORED_PER_USER} scans. Delete some to add more.`,
         409,
     );
+const tooManyToday = () =>
+    error(
+        `You can start ${SCAN_MAX_PER_DAY} scans in 24 hours. Try again later.`,
+        429,
+    );
+const stillUploading = () =>
+    error(
+        "Your last photos are still uploading. Wait for them to finish and try again.",
+        429,
+    );
+const tooManyUploading = () =>
+    error(
+        "Many scans are being uploaded right now. Try again in a minute.",
+        503,
+    );
+const unreadable = () => error("Could not read the upload.", 400);
+const wrongPhotoCount = () =>
+    error(
+        `Upload between ${SCAN_MIN_PHOTOS} and ${SCAN_MAX_PHOTOS} photos.`,
+        400,
+    );
 const canceledDuringUpload = () =>
     error("This scan was canceled or deleted during upload.", 409);
 const tooLarge = () =>
@@ -69,21 +102,33 @@ const tooLarge = () =>
 const approvalRequired = () => error("Account approval required.", 403);
 
 /**
- * The request with its body cut off with an error past `limit` bytes, so
- * reading the form never holds more than that. `state.tooLarge` says whether
- * that happened.
+ * The request with its body checked as it arrives: reading the form fails if
+ * the body is over `limit` bytes or if `fits`, which sees every chunk, says no
+ * to one. `state.refused` says which.
+ *
+ * A refused body is still taken in to its end, and thrown away. The proxy
+ * shares its connections to this server between all visitors, and one with
+ * the rest of a body stuck in it makes the next visitor wait, or fail.
  */
-function limitedBody(req: Request, limit: number) {
-    const state = { tooLarge: false };
+function checkedBody(
+    req: Request,
+    limit: number,
+    fits: (chunk: Uint8Array) => boolean,
+) {
+    const state: { refused?: "size" | "parts" } = {};
     let size = 0;
     const body = req.body?.pipeThrough(
         new TransformStream<Uint8Array, Uint8Array>({
             transform(chunk, controller) {
+                if (state.refused) return;
                 size += chunk.byteLength;
-                if (size > limit) {
-                    state.tooLarge = true;
-                    controller.error(new Error("Upload too large"));
-                } else controller.enqueue(chunk);
+                if (size > limit) state.refused = "size";
+                else if (!fits(chunk)) state.refused = "parts";
+                else controller.enqueue(chunk);
+            },
+            flush(controller) {
+                if (state.refused)
+                    controller.error(new Error("Upload refused"));
             },
         }),
     );
@@ -157,22 +202,52 @@ export async function GET(req: NextRequest) {
  * creates a ScanJob and queues it for the Python worker.
  */
 export async function POST(req: NextRequest) {
+    const foreign = await refusal(() => sameOrigin(req));
+    if (foreign) return foreign;
     const session = await auth.api.getSession({ headers: req.headers });
     if (!session) return error("Unauthorized", 401);
     if (!session.user.approved) return approvalRequired();
     if (process.env.SCAN_BACKEND === "disabled")
         return error("Scan uploads are disabled on this server.", 503);
     const ownerId = session.user.id;
+    const tooOften = await refusal(() =>
+        rate(db, `${ownerId}:scan-upload`, SCAN_MAX_UPLOADS_PER_MINUTE),
+    );
+    if (tooOften) return tooOften;
 
     await expireScans(ownerId);
     const rejected = await admissionError(ownerId);
     if (rejected) return rejected;
 
-    // An upload that says it is too big is refused before any of it is read,
-    // and one that turns out to be is cut off.
-    if (Number(req.headers.get("content-length")) > SCAN_MAX_UPLOAD_BYTES)
-        return tooLarge();
+    // An upload that says it is too big is refused before any of it is read.
+    // One that does not say (browsers always do) may be as big as allowed.
+    const bytes =
+        Number(req.headers.get("content-length")) || SCAN_MAX_UPLOAD_BYTES;
+    if (bytes > SCAN_MAX_UPLOAD_BYTES) return tooLarge();
+    // The photos and the name.
+    const fits = multipartLimit(
+        req.headers.get("content-type"),
+        SCAN_MAX_PHOTOS + 1,
+    );
+    if (!fits) return unreadable();
 
+    const room = uploadRoom(ownerId, bytes);
+    if (room === "own") return stillUploading();
+    if (room === "all") return tooManyUploading();
+    try {
+        return await receive(req, ownerId, bytes, fits);
+    } finally {
+        room.release();
+    }
+}
+
+/** Takes in an upload of at most `bytes` that passed the checks above. */
+async function receive(
+    req: NextRequest,
+    ownerId: string,
+    bytes: number,
+    fits: (chunk: Uint8Array) => boolean,
+) {
     // Take the upload's place before reading it: the job is created now, and
     // counts towards the limits while its photos arrive. So a member's
     // uploads at the same moment hold at most SCAN_MAX_ACTIVE_PER_USER
@@ -185,7 +260,7 @@ export async function POST(req: NextRequest) {
     // member's uploads take turns here (a lock for this member that ends
     // with the transaction): each counts again and creates its job only if
     // the member is still within the limits. Exactly as many get through as
-    // there are places.
+    // there are places, now and in the day's allowance.
     const admitted = await db.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`scan-admission:${ownerId}`}))`;
         const [activeNow, storedNow] = await Promise.all([
@@ -196,24 +271,36 @@ export async function POST(req: NextRequest) {
         ]);
         if (activeNow >= SCAN_MAX_ACTIVE_PER_USER) return "active" as const;
         if (storedNow >= SCAN_MAX_STORED_PER_USER) return "stored" as const;
-        return tx.scanJob.create({
-            data: { name: "Untitled item", ownerId },
+        if (await usedUpDay(tx, ownerId)) return "day" as const;
+        const created = await tx.scanJob.create({
+            data: { name: scanName(undefined), ownerId },
         });
+        await countStarted(tx, ownerId, created.id);
+        return created;
     });
     if (admitted === "active") return tooManyActive();
     if (admitted === "stored") return tooManyStored();
+    if (admitted === "day") return tooManyToday();
     const job = admitted;
-    const drop = () =>
-        db.scanJob.delete({ where: { id: job.id } }).catch(() => undefined);
+    // An upload that becomes no scan does not use up the day's allowance.
+    const uncount = () =>
+        uncountStarted(db, ownerId, job.id).catch(() => undefined);
+    const drop = async () => {
+        await db.scanJob
+            .delete({ where: { id: job.id } })
+            .catch(() => undefined);
+        await uncount();
+    };
 
-    const upload = limitedBody(req, SCAN_MAX_UPLOAD_BYTES);
+    const upload = checkedBody(req, bytes, fits);
     let form: FormData;
     try {
         form = await upload.request.formData();
     } catch {
         await drop();
-        if (upload.state.tooLarge) return tooLarge();
-        return error("Could not read the upload.", 400);
+        if (upload.state.refused === "size") return tooLarge();
+        if (upload.state.refused === "parts") return wrongPhotoCount();
+        return unreadable();
     }
 
     const name = scanName(form.get("name"));
@@ -223,10 +310,7 @@ export async function POST(req: NextRequest) {
 
     if (photos.length < SCAN_MIN_PHOTOS || photos.length > SCAN_MAX_PHOTOS) {
         await drop();
-        return error(
-            `Upload between ${SCAN_MIN_PHOTOS} and ${SCAN_MAX_PHOTOS} photos.`,
-            400,
-        );
+        return wrongPhotoCount();
     }
 
     const extensions: string[] = [];
@@ -267,6 +351,7 @@ export async function POST(req: NextRequest) {
         });
         if (!attached.count) {
             await removeScanFiles(job.id);
+            await uncount();
             return canceledDuringUpload();
         }
         // Runpod's CPU dispatcher reads durable Pending rows directly.
@@ -280,13 +365,13 @@ export async function POST(req: NextRequest) {
         const current = await db.scanJob
             .findUnique({ where: { id: job.id }, select: { status: true } })
             .catch(() => undefined);
-        if (current === null || (current && current.status !== "Pending"))
+        if (current === null || (current && current.status !== "Pending")) {
+            await uncount();
             return canceledDuringUpload();
+        }
         console.error("Scan upload failed", err);
         // Don't leave a job that will never be picked up.
-        await db.scanJob
-            .delete({ where: { id: job.id } })
-            .catch(() => undefined);
+        await drop();
         return error("Could not save the upload. Please try again.", 500);
     }
 

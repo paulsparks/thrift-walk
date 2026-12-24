@@ -155,7 +155,12 @@ func _casino_poker(player: PlayerController) -> void:
 	var place := table.global_transform * Vector3(0, 0, 1.9)
 	check(await _walk_to(player, Vector3(place.x, 0, place.z)), "along to the poker table")
 	table.get_node("Body").emit_signal("triggered")
-	check(await _menu_button("Sit down with 20 chips") != null, "using the table opens its prompt")
+	# It opens on chips the player has the tokens for.
+	var offer := 20 if Tokens.balance >= 20 else 10
+	check(
+		await _menu_button("Sit down with %d chips" % offer) != null,
+		"using the table opens its prompt"
+	)
 	check((table.get("_view") as TableView).is_open(), "and the player looks at the table")
 	var panel := AppUI.find_children("*", "PokerPanel", true, false)[0] as PokerPanel
 	var moves: Array = table.get("_moves")
@@ -174,7 +179,7 @@ func _casino_poker(player: PlayerController) -> void:
 	var seats: Array = PokerGame.table.seats
 	var house := -1
 	for index in seats.size():
-		if str((seats[index] as Dictionary).name) == PokerGame.HOUSE_NAME:
+		if (seats[index] as Dictionary).house as bool:
 			house = index
 	check(house != -1 and house != PokerGame.seat, "the house's player has sat in")
 	var number := PokerGame.table.get("hand", 0) as int
@@ -224,6 +229,12 @@ func _casino_poker(player: PlayerController) -> void:
 			check((better >= 0) == (won > 0), "and the better hand is paid: %d" % won)
 		else:
 			check(theirs.is_empty() and won == 0, "a fold shows nothing and wins nothing")
+		if not PokerGame.seated():
+			# Ten chips can all be lost in one hand, which costs the seat too.
+			check(won == 0 and Tokens.balance == before - 10, "every chip is lost, and no more")
+			InputMode.set_mode(InputMode.Mode.PLAYING)
+			print("CASINO_POKER_PASS out of chips, balance=%d" % Tokens.balance)
+			return
 		var after := _poker_seat().chips as int
 		if action == Poker.Action.FOLD:
 			check(after < chips, "a fold costs the blind: %d, were %d" % [after, chips])

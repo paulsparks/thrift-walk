@@ -139,7 +139,10 @@ export function SubmitButton({
                     aria-hidden="true"
                 />
             )}
-            {busy ? busyLabel : label}
+            {/* In an element of its own: a browser that translates the page
+                swaps loose text for its own, and React then can't put the
+                spinner in front of it. */}
+            <span>{busy ? busyLabel : label}</span>
         </button>
     );
 }

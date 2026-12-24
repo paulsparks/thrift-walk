@@ -13,6 +13,8 @@ import {
 
 import { ItemThumbnail } from "@/components/item-thumbnail";
 import { fetchScans } from "@/components/scan-list";
+import { SessionEnded } from "@/components/session-ended";
+import { errorText } from "@/lib/error-text";
 import { formatPrice, itemThumbnailUrl } from "@/lib/format";
 import {
     SCAN_MAX_PHOTOS,
@@ -33,7 +35,6 @@ type Item = {
     placementId: string | null;
 };
 
-const SIGN_IN = "/sign-in?redirect=/my-store";
 // Limits enforced by the market service (lib/market/procedures.ts,
 // lib/market/service.ts, lib/market/media.ts).
 const STORE_LIMIT = 3;
@@ -60,10 +61,27 @@ async function readJson(r: Response) {
     }
 }
 
-/** A signed-out visitor goes to sign in and comes back here afterwards. */
+/**
+ * An answer of 401 leaves the page as it is, since there may be a half-typed
+ * item on it: ErrorText says how to sign in again without losing that.
+ */
+const SESSION_ENDED = "Your session ended.";
 function sessionEnded(): never {
-    window.location.assign(SIGN_IN);
-    throw new ApiError(401, "Your session ended. Sign in again.");
+    throw new ApiError(401, SESSION_ENDED);
+}
+function ErrorText({
+    message,
+    task = "try again",
+}: {
+    message: string;
+    /** What to come back for once signed in again. */
+    task?: string;
+}) {
+    return message === SESSION_ENDED ? (
+        <SessionEnded back="/my-store" task={task} />
+    ) : (
+        message
+    );
 }
 
 async function api(path: string, method = "GET", body?: unknown) {
@@ -84,17 +102,11 @@ async function api(path: string, method = "GET", body?: unknown) {
     return data;
 }
 
-function errorMessage(e: unknown) {
-    return e instanceof Error && e.message
-        ? e.message
-        : "Something went wrong. Try again.";
-}
-
 /**
  * The same rules the server applies to a listing link (listingUrl in
  * lib/market/validation.ts), checked first so the seller sees them inline.
  */
-function listingUrlProblem(value: string) {
+export function listingUrlProblem(value: string) {
     const raw = value.trim();
     if (!raw) return "Enter the link to your listing.";
     if (raw.length > URL_MAX)
@@ -109,6 +121,9 @@ function listingUrlProblem(value: string) {
         return "Use a secure link that starts with https://";
     if (url.username || url.password)
         return "Remove the username or password from the link.";
+    // The server stores this form, in which "é" becomes "%C3%A9".
+    if (url.href.length > URL_MAX)
+        return `This link is too long. Links can have ${URL_MAX} characters, and accented or non-Latin letters count as several.`;
     return "";
 }
 
@@ -132,7 +147,14 @@ function safeListing(url: string | null) {
     }
 }
 
-export function OwnerInventory({ name }: { name: string }) {
+export function OwnerInventory({
+    name,
+    itemLimit,
+}: {
+    name: string;
+    /** The most items one store may hold. */
+    itemLimit: number;
+}) {
     const [stores, setStores] = useState<Store[]>([]),
         [selected, setSelected] = useState("");
     // The items last loaded, and the store they belong to.
@@ -189,7 +211,7 @@ export function OwnerInventory({ name }: { name: string }) {
             } else setInventory(null);
             setLoadError("");
         } catch (e) {
-            if (version === generation.current) setLoadError(errorMessage(e));
+            if (version === generation.current) setLoadError(errorText(e));
         } finally {
             if (version === generation.current) setLoading(false);
         }
@@ -226,7 +248,7 @@ export function OwnerInventory({ name }: { name: string }) {
         try {
             await fn();
         } catch (e) {
-            setActionError(errorMessage(e));
+            setActionError(errorText(e));
             await onError?.();
         } finally {
             setBusy(false);
@@ -311,6 +333,7 @@ export function OwnerInventory({ name }: { name: string }) {
     // A failed load is not an empty store, so the two are kept apart.
     const itemsLoaded = !!selected && inventory?.storeId === selected;
     const items = itemsLoaded ? inventory.items : [];
+    const full = items.length >= itemLimit;
     const showEmpty = itemsLoaded && !loading && !items.length && !editing;
     const onDisplay = items.filter((item) => item.placementId).length;
     const needsLink = items.filter(
@@ -341,8 +364,9 @@ export function OwnerInventory({ name }: { name: string }) {
                         >
                             <span className="flex-1">
                                 {loaded
-                                    ? `Could not refresh your stores. ${loadError}`
-                                    : `Could not load your stores. ${loadError}`}
+                                    ? "Could not refresh your stores."
+                                    : "Could not load your stores."}{" "}
+                                <ErrorText message={loadError} />
                             </span>
                             <button
                                 type="button"
@@ -368,7 +392,9 @@ export function OwnerInventory({ name }: { name: string }) {
                             role="alert"
                             className="alert alert-error flex flex-wrap border-2 border-base-content"
                         >
-                            <span className="flex-1">{actionError}</span>
+                            <span className="flex-1">
+                                <ErrorText message={actionError} />
+                            </span>
                             <button
                                 type="button"
                                 className="btn btn-sm max-sm:h-11"
@@ -385,7 +411,7 @@ export function OwnerInventory({ name }: { name: string }) {
                             className="flex items-center gap-3 font-sign uppercase tracking-widest text-base-content/80"
                         >
                             <span className="loading loading-spinner" />
-                            Loading your stores…
+                            <span>Loading your stores…</span>
                         </p>
                     )}
 
@@ -530,7 +556,7 @@ export function OwnerInventory({ name }: { name: string }) {
                                     {busy && (
                                         <span className="loading loading-spinner loading-sm" />
                                     )}
-                                    Create store
+                                    <span>Create store</span>
                                 </button>
                             </div>
                             <p
@@ -561,11 +587,17 @@ export function OwnerInventory({ name }: { name: string }) {
                                     </h2>
                                     <p className="mt-1 text-sm text-base-content/80">
                                         {itemsLoaded
-                                            ? `${items.length} ${items.length === 1 ? "item" : "items"} · ${onDisplay} on display in the mall`
+                                            ? `${items.length} of ${itemLimit} items · ${onDisplay} on display in the mall`
                                             : "Items not loaded yet"}
                                         {needsLink > 0 &&
                                             ` · ${needsLink} ${needsLink === 1 ? "needs" : "need"} a listing link`}
                                     </p>
+                                    {full && (
+                                        <p className="mt-1 text-sm font-semibold">
+                                            This store is full. Remove an item
+                                            to add another.
+                                        </p>
+                                    )}
                                 </div>
                                 <div className="flex flex-wrap gap-3">
                                     <button
@@ -579,7 +611,9 @@ export function OwnerInventory({ name }: { name: string }) {
                                     <button
                                         type="button"
                                         className="btn btn-primary max-sm:h-11"
-                                        disabled={busy || loading || !!editing}
+                                        disabled={
+                                            busy || loading || !!editing || full
+                                        }
                                         onClick={() => {
                                             setActionError("");
                                             setEditing({});
@@ -596,6 +630,16 @@ export function OwnerInventory({ name }: { name: string }) {
                                     item={editing}
                                     storeId={selected}
                                     onCancel={() => setEditing(null)}
+                                    onGone={() =>
+                                        setInventory(
+                                            inventory && {
+                                                ...inventory,
+                                                items: items.filter(
+                                                    (i) => i.id !== editing.id,
+                                                ),
+                                            },
+                                        )
+                                    }
                                     onSaved={(title) => {
                                         const wasEdit = !!editing.id;
                                         setEditing(null);
@@ -615,7 +659,7 @@ export function OwnerInventory({ name }: { name: string }) {
                                     className="flex items-center gap-3 text-base-content/80"
                                 >
                                     <span className="loading loading-spinner loading-sm" />
-                                    Loading items…
+                                    <span>Loading items…</span>
                                 </p>
                             )}
 
@@ -711,9 +755,11 @@ export function OwnerInventory({ name }: { name: string }) {
                                             {busy && (
                                                 <span className="loading loading-spinner loading-sm" />
                                             )}
-                                            {busy
-                                                ? "Deleting…"
-                                                : "Delete store permanently"}
+                                            <span>
+                                                {busy
+                                                    ? "Deleting…"
+                                                    : "Delete store permanently"}
+                                            </span>
                                         </button>
                                         <button
                                             type="button"
@@ -839,7 +885,7 @@ function ItemCard({
                                     {disabled && (
                                         <span className="loading loading-spinner loading-xs" />
                                     )}
-                                    Remove item
+                                    <span>Remove item</span>
                                 </button>
                                 <button
                                     type="button"
@@ -958,11 +1004,14 @@ function ItemForm({
     item,
     storeId,
     onCancel,
+    onGone,
     onSaved,
 }: {
     item: Partial<Item>;
     storeId: string;
     onCancel: () => void;
+    /** The item was deleted somewhere else, such as in another tab. */
+    onGone: () => void;
     onSaved: (title: string) => void;
 }) {
     const ids = useId();
@@ -1092,7 +1141,8 @@ function ItemForm({
             });
             onSaved(title);
         } catch (e) {
-            setError(errorMessage(e));
+            setError(errorText(e));
+            if (e instanceof ApiError && e.status === 404) onGone();
         } finally {
             setBusy(false);
         }
@@ -1124,7 +1174,7 @@ function ItemForm({
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <h3
                     id={`${ids}-heading`}
-                    className="font-display text-2xl font-extrabold"
+                    className="min-w-0 font-display text-2xl font-extrabold wrap-anywhere"
                 >
                     {item.id ? `Edit “${item.name}”` : "Add an item"}
                 </h3>
@@ -1139,8 +1189,16 @@ function ItemForm({
                     role="alert"
                     className="alert alert-error mt-4 border-2 border-base-content"
                 >
-                    {error}
+                    <span>
+                        <ErrorText message={error} task="save" />
+                    </span>
                 </div>
+            )}
+            {!item.id && (
+                <p className={`mt-2 max-w-2xl ${helpClass}`}>
+                    Other members can see the items in your stores, on display
+                    or not.
+                </p>
             )}
             <fieldset disabled={busy} className="mt-6 grid gap-6">
                 <div className="grid gap-6 lg:grid-cols-2">
@@ -1421,11 +1479,13 @@ function ItemForm({
                         {busy && (
                             <span className="loading loading-spinner loading-sm" />
                         )}
-                        {busy
-                            ? "Saving…"
-                            : item.id
-                              ? "Save changes"
-                              : "Add item"}
+                        <span>
+                            {busy
+                                ? "Saving…"
+                                : item.id
+                                  ? "Save changes"
+                                  : "Add item"}
+                        </span>
                     </button>
                     <button
                         type="button"

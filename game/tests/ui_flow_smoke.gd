@@ -76,6 +76,7 @@ func _ready() -> void:
 	await _check_rate_limited_sign_in()
 	await _check_sign_in()
 	await _check_long_name()
+	await _check_long_host()
 	await _check_details_message()
 	await _check_store_form()
 	await _check_late_removal()
@@ -152,6 +153,12 @@ func _check_rate_limited_sign_in() -> void:
 	await _until(func() -> bool: return not _status().is_empty())
 	check(_status().begins_with("Too many sign-in attempts"), "a 429 says to wait: " + _status())
 	check(not (AppUI.get("_busy") as bool), "and the form can be sent again")
+	var words := "Too many wrong passwords. Wait 15 minutes, then try again."
+	var refusal := {"code": "TOO_MANY_WRONG_PASSWORDS", "message": words}
+	_route("POST /api/auth/sign-in/email", 429, refusal)
+	(AppUI.get("_password") as LineEdit).text = "secret"
+	AppUI._sign_in()
+	check(await _until(func() -> bool: return _status() == words), "a long wait says how long")
 
 
 ## Enter in the password field signs in, and the form stays locked until the
@@ -191,6 +198,44 @@ func _check_long_name() -> void:
 		panel.get_global_rect().position.x >= 0.0 and panel.get_global_rect().end.x <= screen.x,
 		"a long name stays inside the screen"
 	)
+	_hold_session_checks()
+
+
+## A listing whose web address has a very long host does not stretch the item
+## panel off the screen, so its Close button stays reachable.
+func _check_long_host() -> void:
+	_route("GET /api/market/wishlist", 200, {"saved": false})
+	get_viewport().get_window().size = Vector2i(1152, 648)
+	var host := "a".repeat(300) + ".example.com"
+	var item := {
+		"id": "p",
+		"itemId": "i",
+		"name": "A lamp",
+		"details": "Nice",
+		"storeName": "Shop",
+		"externalUrl": "https://" + host + "/x",
+		"imageAssetId": "",
+		"scanJobId": null,
+	}
+	Market.placements = {"p": item}
+	AppUI.show_details(item)
+	check(await _until(func() -> bool: return _button("Close") != null), "the item panel opens")
+	await _settle()
+	var panel := AppUI.get("_panel") as Control
+	var screen := get_viewport().get_visible_rect().size
+	var close := _button("Close")
+	check(
+		close != null and Rect2(Vector2.ZERO, screen).encloses(close.get_global_rect()),
+		"a long listing host keeps Close on screen"
+	)
+	check(panel.get_global_rect().end.x <= screen.x, "and the panel fits the screen")
+	var listing: Button = null
+	for found: Node in (AppUI.get("_box") as Node).find_children("*", "Button", true, false):
+		if (found as Button).text.begins_with("View listing on"):
+			listing = found as Button
+	check(listing != null and listing.text.length() < 80, "the listing button shows a short host")
+	Market.placements = {}
+	InputMode.set_mode(InputMode.Mode.PLAYING)
 	_hold_session_checks()
 
 

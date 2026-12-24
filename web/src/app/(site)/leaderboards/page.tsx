@@ -177,7 +177,7 @@ export default async function Leaderboards() {
                         lead="Your own row is highlighted. Outside the top 10, your place is shown under the board. Equal counts share a rank and are listed by name."
                         className="mb-12"
                     />
-                    <ul className="grid gap-8 md:grid-cols-2">
+                    <ul className="grid grid-cols-1 gap-8 md:grid-cols-2">
                         {boards.map((b) => (
                             <li key={b.title}>
                                 <BoardCard board={b} />
@@ -227,7 +227,7 @@ function TopPlayers({ board }: { board: Leaderboard }) {
     const ladder = rankLadder();
     return (
         <section className="section-dark border-t-2 border-base-content py-20">
-            <div className="mx-auto grid max-w-6xl gap-12 px-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:items-start">
+            <div className="mx-auto grid max-w-6xl grid-cols-1 gap-12 px-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:items-start">
                 <div>
                     <SectionHeading
                         eyebrow="Top players"
@@ -313,13 +313,19 @@ function TopPlayers({ board }: { board: Leaderboard }) {
                                     </span>
                                     <span className="min-w-0 flex-1">
                                         <span className="flex items-center gap-2">
-                                            <span className="truncate text-base font-bold uppercase tracking-wider">
+                                            <span
+                                                className="truncate text-base font-bold uppercase tracking-wider"
+                                                title={row.name}
+                                            >
                                                 {row.name}
                                             </span>
                                             {row.you && <YouTag label="You" />}
                                         </span>
                                         {row.detail && (
-                                            <span className="block truncate text-xs uppercase tracking-wider text-[#f4f1de]/70">
+                                            <span
+                                                className="block truncate text-xs uppercase tracking-wider text-[#f4f1de]/70"
+                                                title={row.detail}
+                                            >
                                                 {row.detail}
                                             </span>
                                         )}
@@ -403,7 +409,9 @@ function BoardCard({ board: b }: { board: Board }) {
                     </div>
                 ) : (
                     <ol
-                        className="grid gap-2"
+                        // grid-cols-1 lets a row be narrower than its name,
+                        // which is then cut short instead of the page growing.
+                        className="grid grid-cols-1 gap-2"
                         aria-label={`${b.title} rankings`}
                     >
                         {rows.map((row, i) => (
@@ -426,13 +434,19 @@ function BoardCard({ board: b }: { board: Board }) {
                                 </span>
                                 <span className="min-w-0 flex-1">
                                     <span className="flex items-center gap-2">
-                                        <span className="truncate font-semibold">
+                                        <span
+                                            className="truncate font-semibold"
+                                            title={row.name}
+                                        >
                                             {row.name}
                                         </span>
                                         {row.you && <YouTag label={b.mine} />}
                                     </span>
                                     {row.detail && (
-                                        <span className="block truncate text-xs opacity-75">
+                                        <span
+                                            className="block truncate text-xs opacity-75"
+                                            title={row.detail}
+                                        >
                                             {row.detail}
                                         </span>
                                     )}

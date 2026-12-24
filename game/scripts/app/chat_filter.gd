@@ -9,6 +9,9 @@ extends RefCounted
 ## contain a blocked one ("class", "Scunthorpe") are left alone. Add words to
 ## BLOCKED in lower case, and to ALLOWED any ordinary word that a blocked one
 ## plus an ending then spells.
+##
+## `tidy` is for the other texts people type for each other, on the website:
+## the names of players, stores and items, and what sellers write about them.
 
 const BLOCKED: Array[String] = [
 	"asshole",
@@ -47,8 +50,34 @@ const ENDINGS: Array[String] = ["", "s", "es", "ed", "er", "ers", "ing", "in", "
 # Digits and symbols commonly typed in place of letters.
 const LOOKALIKES := {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
 
+## The most accents one letter may carry, as in web/src/lib/text-rules.ts.
+## Godot lays out a letter and everything attached to it as one, and never
+## finishes when that is more than 255 characters, so one such text would
+## freeze the game of everyone who sees it.
+const MAX_ACCENTS := 8
+# What attaches to the character before it: accents (combining marks), a Thai
+# and a Lao vowel, the joiners inside emoji and some scripts, the half-width
+# voice marks of Japanese, skin tones, and the tags that spell some flags.
+const ATTACHED := (
+	"\\p{M}\\x{e33}\\x{eb3}\\x{200c}\\x{200d}\\x{ff9e}\\x{ff9f}"
+	+ "\\x{1f3fb}-\\x{1f3ff}\\x{e0020}-\\x{e007f}"
+)
+# HIDDEN_CHARACTERS in text-rules.ts: control characters, line and paragraph
+# separators, and the marks that turn the direction of text around.
+const HIDDEN := (
+	"\\x{0}-\\x{1f}\\x{7f}-\\x{9f}\\x{2028}\\x{2029}" + "\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}"
+)
+
 static var _words: RegEx
 static var _marks: RegEx
+# For `tidy`: whether a name, or a longer text, has anything to clean.
+static var _odd_name: RegEx
+static var _odd_prose: RegEx
+static var _breaks: RegEx
+static var _rare_breaks: RegEx
+static var _hidden: RegEx
+static var _pile: RegEx
+static var _chain: RegEx
 static var _blocked: Dictionary = {}
 
 
@@ -56,11 +85,46 @@ static var _blocked: Dictionary = {}
 ## runs of spaces collapsed, ends trimmed, cut to `limit` characters.
 static func clean(text: String, limit: int) -> String:
 	# Bound the work an oversized message can cause.
-	var line := _visible(text.left(limit * 4))
+	var line := _unpile(_visible(text.left(limit * 4)))
 	while line.contains("  "):
 		line = line.replace("  ", " ")
 	# The cut can split a flag (see _flag_length); its leftover tags go too.
 	return _visible(line.strip_edges().left(limit)).strip_edges()
+
+
+## `text`, a name someone typed on the website, safe to draw: on one line, with
+## no hidden characters and no more than MAX_ACCENTS accents on a letter. The
+## website refuses such texts now, but older ones may still have them. `prose`,
+## such as a description, keeps its line breaks and tabs.
+static func tidy(text: String, prose: bool = false) -> String:
+	_prepare()
+	# Nearly every text is fine as it is, and one quick look tells.
+	if (_odd_prose if prose else _odd_name).search(text) == null:
+		return text
+	var tidied := _rare_breaks.sub(text, "\n", true) if prose else _breaks.sub(text, " ", true)
+	return _unpile(_hidden.sub(tidied, "", true)).strip_edges()
+
+
+## Tidies what people typed in `entry`, an item, store, stall or account as the
+## backend sends it, and returns it. Do this once, when it arrives.
+static func tidy_entry(entry: Dictionary) -> Dictionary:
+	for key: String in ["name", "storeName", "details"]:
+		if entry.get(key) is String:
+			entry[key] = tidy(entry[key] as String, key == "details")
+	return entry
+
+
+static func tidy_entries(entries: Array) -> Array:
+	for entry: Dictionary in entries:
+		tidy_entry(entry)
+	return entries
+
+
+## `text` with no more than MAX_ACCENTS attached characters in a row, and no
+## more than that many emoji (or letters) joined into one.
+static func _unpile(text: String) -> String:
+	_prepare()
+	return _chain.sub(_pile.sub(text, "$1", true), "$1", true)
 
 
 ## `text` with control characters turned into spaces and invisible ones removed.
@@ -159,6 +223,18 @@ static func _prepare() -> void:
 	# between two letters does not split it.
 	_words = RegEx.create_from_string("[\\p{L}\\p{N}\\p{M}@$]+")
 	_marks = RegEx.create_from_string("\\p{M}")
+	# The look-ahead skips plain English quickly, which most texts are.
+	var odd := "(?:[%s]|[%s]{%d}|\\x{200d})" % [HIDDEN, ATTACHED, MAX_ACCENTS + 1]
+	_odd_name = RegEx.create_from_string("(?=[^ -~])" + odd)
+	_odd_prose = RegEx.create_from_string("(?=[^\\t\\n\\r -~])" + odd)
+	_breaks = RegEx.create_from_string("[\\t-\\r\\x{85}\\x{2028}\\x{2029}]+")
+	_rare_breaks = RegEx.create_from_string("[\\x{b}\\x{c}\\x{85}\\x{2028}\\x{2029}]")
+	_hidden = RegEx.create_from_string("(?![\\t\\n\\r])[%s]" % HIDDEN)
+	_pile = RegEx.create_from_string("([%s]{%d})[%s]+" % [ATTACHED, MAX_ACCENTS, ATTACHED])
+	var joined := "[^%s][%s]*" % [ATTACHED, ATTACHED]
+	_chain = RegEx.create_from_string(
+		"((?:%s\\x{200d}){%d}%s?)\\x{200d}+(?=[^%s])" % [joined, MAX_ACCENTS - 1, joined, ATTACHED]
+	)
 	for word in BLOCKED:
 		_blocked[word] = true
 

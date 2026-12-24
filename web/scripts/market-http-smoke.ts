@@ -130,6 +130,12 @@ async function main() {
         (await req("/api/model/item/deleteMany", { where: {} })).status,
         403,
     );
+    // No general queries, not even to read.
+    assert.equal((await req("/api/model/item/findMany")).status, 403);
+    const remove = `/api/model/wishlistItem/deleteMany?q=${encodeURIComponent(
+        JSON.stringify({ where: { itemId: item.data.id } }),
+    )}`;
+    assert.equal((await req(remove, undefined, "DELETE")).status, 200);
     console.log("HTTP_SMOKE_PASS", { itemId: item.data.id });
 }
 main().catch((error) => {

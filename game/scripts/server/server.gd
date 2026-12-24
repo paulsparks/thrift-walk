@@ -118,10 +118,10 @@ func _start_server() -> void:
 
 
 ## Dedicated server: starts taking connections on `port`. Every packet passes
-## PacketGuard first, which cuts off a connection that sends far more than a
-## player would (see packet_guard.gd).
+## PacketGuard first, which cuts off a connection that sends what a player's
+## client would not (see packet_guard.gd).
 func listen(port: int, address := "*") -> Error:
-	var guard := PacketGuard.new()
+	var guard := PacketGuard.new(self)
 	var error := guard.transport.create_server(port, address)
 	if error != OK:
 		return error
@@ -425,7 +425,7 @@ func _admit(ticket: String) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if _admitting.has(id) or _identities.has(id) or not _connected_at.has(id):
 		return
-	if ticket.length() != 64:
+	if ticket.length() != PacketGuard.TICKET_LENGTH:
 		multiplayer.multiplayer_peer.disconnect_peer(id)
 		return
 	_admitting[id] = true

@@ -276,7 +276,7 @@ func start(id: int, user_id: String, stake: int) -> Dictionary:
 	var game := Deal.new()
 	game.user_id = user_id
 	game.stake = stake
-	game.round_id = "blackjack-" + Api.request_id()
+	game.round_id = Casino.round_name("blackjack")
 	var taken: Dictionary = await Casino.bank.call(
 		&"debit", id, stake, "casino_bet", game.round_id + ":bet", game.round_id
 	)

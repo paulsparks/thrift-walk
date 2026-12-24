@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { validId } from "@/lib/market/validation";
 import { scanAssetResponse } from "@/lib/scan-storage";
 
 export const runtime = "nodejs";
@@ -10,6 +11,7 @@ export async function GET(
     { params }: { params: Promise<{ id: string }> },
 ) {
     const { id } = await params;
+    if (!validId(id)) return new Response("Model unavailable", { status: 404 });
     const scan = await db.scanJob.findFirst({
         where: {
             id,

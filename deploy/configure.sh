@@ -24,12 +24,21 @@ else
         echo "To create $deploy_dir/.env.production, supply a domain and certificate contact email." >&2
         exit 1
     fi
-    if [[ ! "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ || "$1" != *.* ]]; then
-        echo "Use a public domain name without a scheme, port or path." >&2
+    # Names separated by single dots; the last one starts with a letter, which
+    # an IP address does not.
+    label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    domain="($label\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    if [[ ! "$1" =~ ^$domain$ ]]; then
+        echo "Use a public domain name, such as market.example.com, without a scheme, port or path." >&2
         exit 1
     fi
-    if [[ ! "$2" =~ ^[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+    if [[ ! "$2" =~ ^[a-zA-Z0-9._+%-]+@$domain$ ]]; then
         echo "Enter a valid certificate contact email." >&2
+        exit 1
+    fi
+    # The name goes between single quotes in .env.production.
+    if [[ "$source_dir" == *\'* ]]; then
+        echo "Rename the folder $repo first: its name can't have an apostrophe." >&2
         exit 1
     fi
     command -v openssl >/dev/null
@@ -44,11 +53,14 @@ POSTGRES_PASSWORD=$database_password
 BETTER_AUTH_SECRET=$auth_secret
 GAME_SERVER_SECRET=$game_secret
 
+# Fill in passwords and keys between the single quotes: without them, Compose
+# changes a value that has a dollar sign in it.
+
 # Optional: password-reset email delivery and Google sign-in.
-RESET_EMAIL_WEBHOOK_URL=
-RESET_EMAIL_WEBHOOK_SECRET=
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
+RESET_EMAIL_WEBHOOK_URL=''
+RESET_EMAIL_WEBHOOK_SECRET=''
+GOOGLE_CLIENT_ID=''
+GOOGLE_CLIENT_SECRET=''
 
 # Optional: the site's own email (mailing list welcome email, and password
 # reset links when no webhook is set). Empty SMTP_HOST sends nothing. For the
@@ -56,8 +68,8 @@ GOOGLE_CLIENT_SECRET=
 # deploy/README.md.
 SMTP_HOST=
 SMTP_PORT=587
-SMTP_USER=
-SMTP_PASS=
+SMTP_USER=''
+SMTP_PASS=''
 EMAIL_FROM='ThriftWalk <thriftwalkcap@gmail.com>'
 EMAIL_DAILY_LIMIT=
 

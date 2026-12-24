@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { ScanThumbnail } from "@/components/scan-thumbnail";
+import { errorText } from "@/lib/error-text";
 import {
     isScanActive,
     SCAN_MAX_ACTIVE_PER_USER,
@@ -213,7 +214,7 @@ export function ScanList() {
                     className="mt-6 flex items-center gap-3 text-base-content/80"
                 >
                     <span className="loading loading-spinner loading-sm" />
-                    Loading your scans…
+                    <span>Loading your scans…</span>
                 </p>
             )}
 
@@ -222,7 +223,7 @@ export function ScanList() {
                     role="alert"
                     className="alert alert-error mt-6 flex flex-wrap border-2 border-base-content"
                 >
-                    <span className="flex-1">{error.message}</span>
+                    <span className="flex-1">{errorText(error)}</span>
                     <button
                         type="button"
                         className="btn btn-sm max-sm:h-11"
@@ -239,7 +240,7 @@ export function ScanList() {
                     role="alert"
                     className="alert alert-error mt-6 border-2 border-base-content"
                 >
-                    <span>{mutationError.message}</span>
+                    <span>{errorText(mutationError)}</span>
                 </div>
             )}
 
@@ -399,7 +400,7 @@ export function ScanList() {
                                             {remove.isPending && (
                                                 <span className="loading loading-spinner loading-xs" />
                                             )}
-                                            Delete scan
+                                            <span>Delete scan</span>
                                         </button>
                                         <button
                                             type="button"

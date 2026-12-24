@@ -20,6 +20,8 @@ const SIZE := Vector2(300, 500)
 const MOVES: Array[String] = ["FOLD", "CALL", "RAISE"]
 
 var _buy_in := Poker.BUY_INS[1]
+# Whether the player has settled on that themselves.
+var _chosen := false
 var _status: Label
 var _clock: Label
 var _mine: Label
@@ -31,8 +33,11 @@ var _moves: Array[TableButton] = []
 # A request sent and not yet answered, and when.
 var _waiting := false
 var _asked := 0
-# What the server last refused or said, shown until something changes.
+# What the server last refused, shown until something changes.
 var _notice := ""
+# What the table last told this player, such as why they were stood up: shown
+# until they next do something here.
+var _news := ""
 
 
 ## `moves` are the table's buttons for the moves, in Poker.Action order.
@@ -111,6 +116,8 @@ func gets_up() -> bool:
 
 func _choose(amount: int) -> void:
 	_buy_in = amount
+	_chosen = true
+	_news = ""
 	_refresh()
 
 
@@ -131,6 +138,9 @@ func _place() -> Dictionary:
 
 
 func _refresh() -> void:
+	if not _chosen:
+		# Chips they have the tokens for: the first day's 10 do not buy 20.
+		_buy_in = Poker.BUY_INS[1] if _affords(Poker.BUY_INS[1]) else Poker.BUY_INS[0]
 	var state := PokerGame.table
 	var place := _place()
 	var seated := not place.is_empty()
@@ -174,8 +184,8 @@ func _refresh() -> void:
 func _tell(state: Dictionary, seated: bool) -> void:
 	var seats: Array = state.get("seats", [])
 	var turn := state.get("turn", -1) as int
-	if not _notice.is_empty():
-		_say(_notice, WARNING)
+	if not _notice.is_empty() or not _news.is_empty():
+		_say(_news if _notice.is_empty() else _notice, WARNING)
 	elif state.get("over", false) as bool:
 		var mine := false
 		for result: Dictionary in state.get("results", []) as Array:
@@ -184,7 +194,7 @@ func _tell(state: Dictionary, seated: bool) -> void:
 	elif PokerGame.my_turn():
 		_say("Your move.")
 	elif turn >= 0 and turn < seats.size():
-		_say("%s to move." % str((seats[turn] as Dictionary).name), MarketTheme.MUTED)
+		_say("%s to move." % PokerGame.called(seats, turn, PokerGame.seat), MarketTheme.MUTED)
 	elif seated:
 		_say("You are in from the next hand.", MarketTheme.MUTED)
 	elif not _affords(_buy_in):
@@ -198,13 +208,15 @@ func _say(text: String, color: Color = MarketTheme.INK) -> void:
 	_status.add_theme_color_override("font_color", color)
 
 
-## The clock, which moves on by itself.
+## The clock, which moves on by itself, or what a newcomer is waiting for.
 func _tick() -> void:
 	var left := ceili(PokerGame.turn_left() / 1000.0)
 	var clock := ""
 	if PokerGame.my_turn() and left > 0:
 		var free := (PokerGame.table.get("call", 0) as int) == 0
 		clock = "You %s in %d" % ["check" if free else "fold", left]
+	elif _place().get("waits", false) as bool:
+		clock = "You are in when the big blind reaches you."
 	if clock != _clock.text:
 		_clock.text = clock
 
@@ -213,12 +225,14 @@ func _ask() -> void:
 	_waiting = true
 	_asked = Time.get_ticks_msec()
 	_notice = ""
+	_news = ""
 	_refresh()
 
 
 func _buy() -> void:
 	if _waiting:
 		return
+	_chosen = true
 	_ask()
 	if PokerGame.seated():
 		PokerGame.add_chips(_buy_in)
@@ -248,7 +262,7 @@ func _answered(reply: Dictionary) -> void:
 
 
 func _told(message: String) -> void:
-	_notice = message
+	_news = message
 	_refresh()
 
 

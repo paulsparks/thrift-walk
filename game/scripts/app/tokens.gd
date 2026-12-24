@@ -16,7 +16,7 @@ extends Node
 ## as open until it is settled: paid with `credit`, lost with `close_round`,
 ## or given back with `void_bet` or `refund_round`. The game server only holds
 ## a round in memory, so the open bets are what lets a round that never
-## finished be refunded: `refund_round()` at start-up returns them all.
+## finished be refunded: `refund_older_runs` returns them all at start-up.
 
 ## This player's tokens changed (or became known, or were forgotten).
 signal changed
@@ -89,7 +89,7 @@ func clear() -> void:
 ## A status that Api.is_outage() accepts means the backend could not be asked,
 ## and it is not known whether the tokens were taken. The same goes for a
 ## refusal with "uncertain" true: an earlier attempt at the same call went
-## unanswered, and may have taken them before the backend began to refuse.
+## unanswered, and may have taken them, or may yet if it is still on its way.
 ## The player's client is told its new balance.
 func debit(
 	id: int, amount: int, reason: String, request_id: String, round_id: String = ""
@@ -172,20 +172,38 @@ func close_round(round_id: String) -> Dictionary:
 	return answer
 
 
-## Server only. Gives back every bet still open on `round_id`, or, with none,
-## every open bet there is: what a game server that stopped in the middle of a
-## round left behind. Players in the mall are told their new balance.
+## Server only. Gives back every bet still open on `round_id`. Players in the
+## mall are told their new balance.
 ## Returns {"ok": bool, ...} and, when ok, {"bets": int, "refunded": Array} with
-## one {"playerId", "amount", "balance", "lifetimeEarned"} per player.
-func refund_round(round_id: String = "") -> Dictionary:
-	var result := await _backend(
-		"round:" + round_id, "casino-refund", {} if round_id.is_empty() else {"round": round_id}
-	)
+## one {"playerId", "amount", "balance", "lifetimeEarned"} per player, and
+## "failed": the players whose bets the backend could not give back.
+func refund_round(round_id: String) -> Dictionary:
+	return await _refund("round:" + round_id, {"round": round_id})
+
+
+## Server only. Gives back every open bet on a round of an older run of the game
+## server than `run` (Casino.round_name puts the run in a round's name): what a
+## game server that stopped in the middle of a round left behind. However late
+## this request arrives, it leaves the bets of this run and of later ones alone.
+## Returns what `refund_round` returns.
+##
+## A backend from before runs had IDs gives back every open bet there is, which
+## is right when a game server starts. Once it is `open` it asks in a way that
+## such a backend refuses.
+func refund_older_runs(run: String, open: bool) -> Dictionary:
+	var op := "casino-refund-older" if open else "casino-refund"
+	return await _refund("run:" + run, {"run": run}, op)
+
+
+func _refund(calls: String, body: Dictionary, op := "casino-refund") -> Dictionary:
+	var result := await _backend(calls, op, body)
 	var answer := _answer(result)
 	if answer.ok as bool:
 		var data: Dictionary = result.data
 		answer["bets"] = data.get("bets", 0) as int
 		answer["refunded"] = data.get("refunded", [])
+		if data.has("failed"):
+			answer["failed"] = data.failed
 		for player: Dictionary in answer.refunded:
 			_tell(str(player.get("playerId", "")), player, 0)
 	return answer
@@ -249,9 +267,9 @@ func _answer(result: Dictionary) -> Dictionary:
 		"status": result.status,
 		"code": code,
 		"message": Api.message(result),
-		# The backend looks for an earlier attempt before it looks at the
-		# balance, so too few tokens means that none were taken.
-		"uncertain": (result.get("unanswered", false) as bool) and code != "INSUFFICIENT_TOKENS"
+		# Whatever the refusal was, too few tokens as well: the attempt that
+		# went unanswered may still be on its way, and be taken when it arrives.
+		"uncertain": result.get("unanswered", false) as bool
 	}
 
 

@@ -53,6 +53,7 @@ func _ready() -> void:
 		"model centered on item"
 	)
 	check(absf(bounds.position.y) < 0.001, "model base rests on tabletop")
+	_check_hostile_models()
 	# A scan's front is its +Z (see worker/pipeline.py, front_turn): loading
 	# scales and moves it but must not turn it.
 	for child: MeshInstance3D in model.get_children():
@@ -226,6 +227,63 @@ func _ready() -> void:
 	await get_tree().process_frame
 	print("SCAN_MODEL_SMOKE_PASS" if not _failed else "SCAN_MODEL_SMOKE_FAIL")
 	get_tree().quit(1 if _failed else 0)
+
+
+## A model file that is nothing like a scan (far too many nodes, nodes in a
+## ring, or a lie about its size) is refused before Godot reads it, so it
+## cannot stall the game, and the item falls back to "Model unavailable".
+func _check_hostile_models() -> void:
+	var started := Time.get_ticks_msec()
+	check(ScanModel.from_glb(_node_chain_glb(5000)) == null, "a deep-node model is refused")
+	check(Time.get_ticks_msec() - started < 1000, "and refused quickly, not read node by node")
+	var ring := _glb({"asset": {"version": "2.0"}, "nodes": [{"children": [1]}, {"children": [0]}]})
+	check(ScanModel.from_glb(ring) == null, "a model whose nodes form a ring is refused")
+	var shared := _glb(
+		{"asset": {"version": "2.0"}, "nodes": [{"children": [2]}, {"children": [2]}, {}]}
+	)
+	check(ScanModel.from_glb(shared) == null, "a model with one node in two places is refused")
+	var lying := _node_chain_glb(1)
+	lying.encode_u32(12, 1 << 30)
+	check(ScanModel.from_glb(lying) == null, "a model that lies about its size is refused")
+
+
+## A GLB file whose description is `json`, with an optional binary chunk.
+func _glb(json: Dictionary, bin := PackedByteArray()) -> PackedByteArray:
+	var text := JSON.stringify(json).to_utf8_buffer()
+	while text.size() % 4 != 0:
+		text.push_back(0x20)
+	while bin.size() % 4 != 0:
+		bin.push_back(0)
+	var body := PackedByteArray()
+	body.resize(8)
+	body.encode_u32(0, text.size())
+	body.encode_u32(4, 0x4e4f534a)  # "JSON"
+	body.append_array(text)
+	if not bin.is_empty():
+		var head := PackedByteArray()
+		head.resize(8)
+		head.encode_u32(0, bin.size())
+		head.encode_u32(4, 0x004e4942)  # "BIN\0"
+		body.append_array(head)
+		body.append_array(bin)
+	var out := PackedByteArray()
+	out.resize(12)
+	out.encode_u32(0, 0x46546c67)  # "glTF"
+	out.encode_u32(4, 2)
+	out.append_array(body)
+	out.encode_u32(8, out.size())
+	return out
+
+
+## A GLB that is a straight chain of `count` empty nodes.
+func _node_chain_glb(count: int) -> PackedByteArray:
+	var nodes: Array = []
+	for index in count - 1:
+		nodes.append({"children": [index + 1]})
+	nodes.append({})
+	return _glb(
+		{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes}
+	)
 
 
 func check(ok: bool, description: String) -> void:

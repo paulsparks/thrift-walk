@@ -3,6 +3,8 @@
 import { IconMailForward } from "@tabler/icons-react";
 import { useState, useTransition } from "react";
 
+import { callAction } from "@/lib/call-action";
+
 import { sendTestWelcomeEmail } from "./actions";
 
 /** Sends the welcome email to the signed-in administrator only. */
@@ -18,7 +20,12 @@ export function TestEmailButton() {
                 disabled={pending}
                 onClick={() =>
                     startTransition(async () => {
-                        setResult(await sendTestWelcomeEmail());
+                        setResult(
+                            await callAction(
+                                sendTestWelcomeEmail,
+                                (message) => ({ ok: false, message }),
+                            ),
+                        );
                     })
                 }
             >

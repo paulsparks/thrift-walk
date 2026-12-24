@@ -1,3 +1,5 @@
+import { HIDDEN_CHARACTERS, MAX_ACCENTS, textProblem } from "./text-rules";
+
 /**
  * Shared by the browser (scan-dropzone, scan-list) and the server (api/scan).
  * Keep Node-only imports out of this file.
@@ -9,25 +11,31 @@ export const SCAN_MAX_PHOTOS = 20;
 export const SCAN_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export const SCAN_MAX_NAME_LENGTH = 80;
 
+const UNNAMED = "Untitled item";
+const HIDDEN = new RegExp(HIDDEN_CHARACTERS, "gu");
+const EXTRA_ACCENTS = new RegExp(`(\\p{M}{${MAX_ACCENTS}})\\p{M}+`, "gu");
+
 /**
- * The scan's name: trimmed and cut to SCAN_MAX_NAME_LENGTH characters,
- * counted as code points like every other text on the site, so an emoji is
- * never split in half. (Cut to twice that many UTF-16 units first, which
- * always holds that many code points, so a huge field is not split into
- * characters.) The database cannot store a NUL character, so those go.
+ * The scan's name: one line, trimmed and cut to SCAN_MAX_NAME_LENGTH
+ * characters, counted as code points like every other text on the site, so an
+ * emoji is never split in half. (Cut to a rough length first, so that a huge
+ * field is not worked through.)
+ *
+ * The photos are what matters in an upload, so a name others could not read
+ * (textProblem) does not stop it: what is wrong with the name is taken out,
+ * and if nothing readable is left the scan is called "Untitled item".
  */
 export function scanName(value: unknown) {
     const raw = typeof value === "string" ? value : "";
-    const name = [
-        ...raw
-            .trim()
-            .slice(0, SCAN_MAX_NAME_LENGTH * 2)
-            .replaceAll("\0", ""),
-    ]
-        .slice(0, SCAN_MAX_NAME_LENGTH)
-        .join("")
-        .trim();
-    return name || "Untitled item";
+    const line = raw
+        .trim()
+        .slice(0, SCAN_MAX_NAME_LENGTH * 10)
+        // Tabs and line breaks come along when a name is pasted.
+        .replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/g, " ")
+        .replace(HIDDEN, "")
+        .replace(EXTRA_ACCENTS, "$1");
+    const name = [...line].slice(0, SCAN_MAX_NAME_LENGTH).join("").trim();
+    return textProblem(name) ? UNNAMED : name;
 }
 
 /**
@@ -46,6 +54,17 @@ export const SCAN_MAX_UPLOAD_BYTES =
 export const SCAN_MAX_ACTIVE_PER_USER = 2; // waiting or being processed
 export const SCAN_MAX_QUEUED_TOTAL = 20; // across all users
 export const SCAN_MAX_STORED_PER_USER = 20; // scans a user can keep
+/**
+ * Scans a member can start in 24 hours, deleted ones included. Each one takes
+ * time on the graphics card and adds to a member's level, however often the
+ * same photos are sent.
+ */
+export const SCAN_MAX_PER_DAY = 30;
+/**
+ * Uploads a member can send in a minute, whatever comes of them. Taking in a
+ * full one keeps the server busy for a moment even if it is then refused.
+ */
+export const SCAN_MAX_UPLOADS_PER_MINUTE = 10;
 
 /** What the UI recommends for good results (not enforced). */
 export const SCAN_RECOMMENDED_MIN_PHOTOS = 5;

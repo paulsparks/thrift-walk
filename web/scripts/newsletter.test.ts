@@ -41,6 +41,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
     const pool = new Pool({ connectionString: process.env.DATABASE_URL });
     const { db, dbWithAuth } = await import("@/lib/db");
     const { auth } = await import("@/lib/auth");
+    const { afterResponsesSettled } = await import("@/lib/after-response");
     const newsletter = await import("@/lib/newsletter");
     const welcome = await import("@/lib/newsletter-welcome");
     const { MarketError } = await import("@/lib/market/validation");
@@ -513,7 +514,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
                 "DELETE FROM market_rate WHERE key NOT LIKE 'newsletter:rejoin:%'",
             );
         const rejoinMails = async () => {
-            await newsletter.welcomeEmailsSettled();
+            await afterResponsesSettled();
             const found = [];
             // File names start with the time, so this is oldest first.
             for (const name of (await readdir(outbox)).sort()) {
@@ -648,7 +649,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         process.env.EMAIL_OUTBOX_DIR = blocked;
         await allowMore();
         await join(address);
-        await newsletter.welcomeEmailsSettled();
+        await afterResponsesSettled();
         await rm(blocked);
         process.env.EMAIL_OUTBOX_DIR = outbox;
         process.env.EMAIL_DAILY_LIMIT = "2";
@@ -888,7 +889,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         });
         process.env.EMAIL_OUTBOX_DIR = outbox;
         const sentTo = async (email: string) => {
-            await newsletter.welcomeEmailsSettled();
+            await afterResponsesSettled();
             const found = [];
             for (const name of await readdir(outbox)) {
                 const mail = parseEml(
@@ -1008,7 +1009,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         await writeFile(blocked, "");
         process.env.EMAIL_OUTBOX_DIR = blocked;
         await join("blocked@example.test");
-        await newsletter.welcomeEmailsSettled();
+        await afterResponsesSettled();
         assert.equal(await welcomedAt("blocked@example.test"), null);
         process.env.EMAIL_OUTBOX_DIR = outbox;
 
@@ -1017,7 +1018,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         delete process.env.EMAIL_OUTBOX_DIR;
         const none = await join("later@example.test");
         assert.deepEqual(await none.json(), answer);
-        await newsletter.welcomeEmailsSettled();
+        await afterResponsesSettled();
         assert.ok((await rows()).some((r) => r.email === "later@example.test"));
         assert.equal(await welcomedAt("later@example.test"), null);
         assert.deepEqual(await newsletter.sendWelcome("later@example.test"), {
@@ -1101,6 +1102,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
             asResponse: true,
         });
         assert.equal(r.status, 200, await r.clone().text());
+        await afterResponsesSettled();
         const files = await readdir(outbox);
         assert.equal(files.length, 1);
         const mail = parseEml(
@@ -1138,6 +1140,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
                 asResponse: true,
             });
             assert.equal(r.status, 200);
+            await afterResponsesSettled();
         };
         const [, eve, fay] = others;
 
@@ -1155,7 +1158,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
         // for a later signup.
         for (const [i, who] of [eve, eve, eve, fay, fay, fay].entries())
             await newsletter.subscribe(`w${i}@example.test`, who.id, freshIp());
-        await newsletter.welcomeEmailsSettled();
+        await afterResponsesSettled();
         assert.equal(await sent(), 9);
         const waiting = (
             await pool.query(
@@ -1282,7 +1285,7 @@ test("newsletter: signup, unsubscribe, limits and access", async (t) => {
                 others[1].id,
                 freshIp(),
             );
-            await newsletter.welcomeEmailsSettled();
+            await afterResponsesSettled();
             assert.equal(await count("email:day:list"), 0);
             assert.equal(await count("email:day"), 0);
             // Once email works again the member's reset goes out.

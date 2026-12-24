@@ -1,3 +1,5 @@
+import { ORMError } from "@zenstackhq/orm";
+
 import { db } from "@/lib/db";
 import { resolveScanPath } from "@/lib/scan-storage";
 
@@ -112,6 +114,51 @@ async function filesOf(
     return { scans: scans.map((s) => s.id), images: images.map((i) => i.id) };
 }
 
+/**
+ * Deletes the account and everything with it in the database, and returns
+ * what it had on disk.
+ */
+async function deleteAccount(userId: string): Promise<Files> {
+    return db.$transaction(async (tx) => {
+        // New scans, pictures and stores need this row, so none can appear
+        // between listing the files and deleting the account.
+        await tx.$qb
+            .selectFrom("User")
+            .select("id")
+            .where("id", "=", userId)
+            .forUpdate()
+            .executeTakeFirstOrThrow();
+        const current = await filesOf(tx, userId);
+        await onDisk(current);
+        if (current.scans.length || current.images.length) {
+            await mkdir(mediaRoot, { recursive: true });
+            await writeFile(recordPath(userId), JSON.stringify(current), {
+                mode: 0o600,
+                flush: true,
+            });
+        }
+        // Stores first: an item keeps the scan it shows from being deleted.
+        await tx.store.deleteMany({ where: { ownerId: userId } });
+        await tx.user.delete({ where: { id: userId } });
+        return current;
+    });
+}
+
+// A bet of the member's being settled at this moment holds their tokens and
+// waits for the account, while the deletion holds the account and waits for
+// the tokens. The database then ends one of the two. If that is the deletion,
+// nothing was deleted, and it can simply be done again.
+const DEADLOCK = "40P01";
+async function untilNoDeadlock<T>(work: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++)
+        try {
+            return await work();
+        } catch (e) {
+            const code = e instanceof ORMError && e.dbErrorCode;
+            if (code !== DEADLOCK || attempt === 5) throw e;
+        }
+}
+
 async function main() {
     const { values } = parseArgs({
         options: {
@@ -148,29 +195,7 @@ async function main() {
         return;
     }
 
-    const removed = await db.$transaction(async (tx) => {
-        // New scans, pictures and stores need this row, so none can appear
-        // between listing the files and deleting the account.
-        await tx.$qb
-            .selectFrom("User")
-            .select("id")
-            .where("id", "=", user.id)
-            .forUpdate()
-            .executeTakeFirstOrThrow();
-        const current = await filesOf(tx, user.id);
-        await onDisk(current);
-        if (current.scans.length || current.images.length) {
-            await mkdir(mediaRoot, { recursive: true });
-            await writeFile(recordPath(user.id), JSON.stringify(current), {
-                mode: 0o600,
-                flush: true,
-            });
-        }
-        // Stores first: an item keeps the scan it shows from being deleted.
-        await tx.store.deleteMany({ where: { ownerId: user.id } });
-        await tx.user.delete({ where: { id: user.id } });
-        return current;
-    });
+    const removed = await untilNoDeadlock(() => deleteAccount(user.id));
     console.log(`Deleted account ${user.id}.`);
     try {
         await removeFiles(user.id, removed);

@@ -34,6 +34,9 @@ var _debit_status := "200 OK"
 var _debit_body := ""
 var _taken: Array[String] = []
 var _voided: Array[String] = []
+# What it was asked to refund, and what it says to that.
+var _refunds: Array[Dictionary] = []
+var _refund_body := ""
 
 
 func _ready() -> void:
@@ -266,11 +269,14 @@ func _check_lost_answers() -> void:
 	_debit_says("409 Conflict", '{"code":"INSUFFICIENT_TOKENS","message":"No."}')
 	_lost_debits = 1
 	result = await bank.debit(7, 5, "casino_bet", "b3", "round")
-	check(not (result.uncertain as bool), "too few tokens: none were taken")
+	check(result.uncertain as bool, "too few tokens, but the lost one may yet arrive and be taken")
+	result = await bank.debit(7, 5, "casino_bet", "b5", "round")
+	check(not (result.uncertain as bool), "too few tokens at the first attempt: none were taken")
 	_debit_says("200 OK", '{"balance":5,"lifetimeEarned":10}')
 	_lost_debits = 1
 	result = await bank.debit(7, 5, "casino_bet", "b4", "round")
 	check(result.ok as bool and not (result.uncertain as bool), "taken at the second attempt")
+	await _check_refunds()
 	# What the games do about it.
 	var machine := SLOT_MACHINE.instantiate() as SlotMachine
 	add_child(machine)
@@ -281,24 +287,11 @@ func _check_lost_answers() -> void:
 		await _check_called_off(
 			"roulette " + status, Casino.place_bet.bind(7, "user-7", Roulette.Spot.RED, 5)
 		)
-	await _check_called_off(
-		"a slot machine", Casino.play_slot.bind(7, "user-7", machine.number, Slots.BETS[0])
-	)
-	await _check_called_off(
-		"baccarat", BaccaratGame.place_bet.bind(7, "user-7", Baccarat.Spot.PLAYER, 5)
-	)
-	await _check_called_off("blackjack", BlackjackGame.start.bind(7, "user-7", Blackjack.BETS[0]))
-	var deal := BlackjackGame.Deal.new()
-	deal.user_id = "user-7"
-	deal.stake = 2
-	deal.round_id = "blackjack-test"
-	await _check_called_off(
-		"a double",
-		func() -> Dictionary: return await BlackjackGame.call("_raise", 7, deal, "double")
-	)
-	await _check_called_off(
-		"poker chips", PokerGame.take_seat.bind(7, "user-7", "Seven", Poker.BUY_INS[0])
-	)
+	await _check_games(machine.number, Casino.UNCONFIRMED)
+	# Refused for too few tokens, while the first request is still on its way:
+	# the player is told that, and the bet is called off all the same.
+	_debit_says("409 Conflict", '{"code":"INSUFFICIENT_TOKENS","message":"No."}')
+	await _check_games(machine.number, "You do not have enough tokens")
 	machine.queue_free()
 	Casino.set("_open", false)
 	Casino.bank = Tokens
@@ -307,12 +300,57 @@ func _check_lost_answers() -> void:
 	Api.base_url = base_url
 
 
-func _check_called_off(what: String, bet: Callable) -> void:
+## A bet at each of the games: refused with `message`, and called off.
+func _check_games(machine: int, message: String) -> void:
+	await _check_called_off(
+		"roulette", Casino.place_bet.bind(7, "user-7", Roulette.Spot.RED, 5), message
+	)
+	await _check_called_off(
+		"a slot machine", Casino.play_slot.bind(7, "user-7", machine, Slots.BETS[0]), message
+	)
+	await _check_called_off(
+		"baccarat", BaccaratGame.place_bet.bind(7, "user-7", Baccarat.Spot.PLAYER, 5), message
+	)
+	await _check_called_off(
+		"blackjack", BlackjackGame.start.bind(7, "user-7", Blackjack.BETS[0]), message
+	)
+	var deal := BlackjackGame.Deal.new()
+	deal.user_id = "user-7"
+	deal.stake = 2
+	deal.round_id = "blackjack-test"
+	await _check_called_off(
+		"a double",
+		func() -> Dictionary: return await BlackjackGame.call("_raise", 7, deal, "double"),
+		message
+	)
+	await _check_called_off(
+		"poker chips", PokerGame.take_seat.bind(7, "user-7", "Seven", Poker.BUY_INS[0]), message
+	)
+
+
+## What the backend is asked for a round's refund, and at the start.
+func _check_refunds() -> void:
+	_refund_body = '{"bets":0,"refunded":[]}'
+	var result := await Tokens.refund_round("round-1")
+	check(str(_refunds) == '[{ "round": "round-1" }]', "a round is refunded by its name")
+	check(result.ok as bool and not result.has("failed"), "by an older backend as well")
+	_refund_body = '{"bets":3,"refunded":[],"failed":[{"playerId":"p","code":"TOKEN_LIMIT"}]}'
+	result = await Tokens.refund_older_runs(Casino.run, false)
+	check(str(_refunds[1]) == str({"run": Casino.run}), "the bets of older runs by this run's ID")
+	check((result.bets as int) == 3, "with how many bets came back")
+	check((result.failed as Array).size() == 1, "and who could not be given theirs")
+	# This stand-in does not know the other name either.
+	result = await Tokens.refund_older_runs(Casino.run, true)
+	check(not (result.ok as bool), "an older backend refuses it once players bet")
+	check(_refunds.size() == 2, "and refunds nothing")
+
+
+func _check_called_off(what: String, bet: Callable, message := Casino.UNCONFIRMED) -> void:
 	_taken.clear()
 	_voided.clear()
 	_lost_debits = 1
 	var reply: Dictionary = await bet.call()
-	check(str(reply.get("message", "")) == Casino.UNCONFIRMED, what + ": the bet does not count")
+	check(str(reply.get("message", "")).contains(message), what + ": the bet does not count")
 	check(_taken.size() == 1, what + ": though the backend took it")
 	await _until(func() -> bool: return not _voided.is_empty(), 3000)
 	check(_voided == _taken, what + ": and it is called off")
@@ -369,6 +407,10 @@ func _answer(connection: StreamPeerTCP) -> void:
 		_voided.append(_request_id(received))
 		status = "200 OK"
 		body = '{"balance":10,"lifetimeEarned":10,"refunded":5}'
+	elif received.begins_with("POST /api/market/server/casino-refund "):
+		_refunds.append(_sent(received))
+		status = "200 OK"
+		body = _refund_body
 	var response := "HTTP/1.1 %s\r\nContent-Type: application/json\r\n" % status
 	response += "Content-Length: %d\r\nConnection: close\r\n\r\n%s" % [body.length(), body]
 	connection.put_data(response.to_utf8_buffer())
@@ -378,8 +420,12 @@ func _answer(connection: StreamPeerTCP) -> void:
 
 
 func _request_id(received: String) -> String:
+	return str(_sent(received).get("requestId", ""))
+
+
+func _sent(received: String) -> Dictionary:
 	var sent: Variant = JSON.parse_string(received.substr(received.find("\r\n\r\n") + 4))
-	return str((sent as Dictionary).get("requestId", "")) if sent is Dictionary else ""
+	return sent if sent is Dictionary else {}
 
 
 func _content_length(head: String) -> int:

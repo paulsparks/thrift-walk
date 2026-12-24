@@ -48,6 +48,7 @@ func _ready() -> void:
 	await _check_shared()
 	await _check_decode_turns()
 	await _check_unchanged_world()
+	_check_read_log()
 	Market.clear()
 	_backend.stop()
 	_backend = null
@@ -103,6 +104,18 @@ func _check_big_picture() -> void:
 	preview.fill_rect(Rect2i(200, 100, 300, 600), Color(0.3, 0.2, 0.1))
 	var cut := Market.picture_texture(preview.save_png_to_buffer(), true, true)
 	check(cut != null and cut.get_size() == Vector2(60, 120), "a small one is cut to the item")
+	# A thumbnail that is one pixel tall once hung the game: it cannot be halved
+	# any further, so the shrinking loop never ended.
+	var thin := Image.create(256, 256, false, Image.FORMAT_RGBA8)
+	for x in 256:
+		thin.set_pixel(x, 0, Color(0.9, 0.2, 0.2))
+	var began := Time.get_ticks_msec()
+	var line := Market.picture_texture(thin.save_png_to_buffer(), true, true)
+	check(Time.get_ticks_msec() - began < 2000, "a one-pixel-tall thumbnail does not hang")
+	check(
+		line != null and line.get_width() <= Market.SMALL_TEXTURE_SIZE,
+		"and becomes a small texture"
+	)
 
 
 ## Pictures download a few at a time, and every one arrives.
@@ -245,6 +258,21 @@ func _check_unchanged_world() -> void:
 	Market.clear()
 	get_tree().current_scene = scene
 	world.free()
+
+
+## The dedicated server says in its log when it can no longer read the items
+## and stalls, and only when that changes. (The ERROR line it prints here is
+## the message under test, not a failed check.)
+func _check_read_log() -> void:
+	Market.set("_read_problem", "")
+	var oversized := {"status": 0, "data": {}, "reason": "the answer is bigger than 8.0 MiB"}
+	Market._log_read(oversized)
+	check(not str(Market.get("_read_problem")).is_empty(), "a failed world read is noted")
+	var noted := str(Market.get("_read_problem"))
+	Market._log_read(oversized)
+	check(str(Market.get("_read_problem")) == noted, "the same failure is not noted again")
+	Market._log_read({"status": 200, "data": {"revision": "7", "placements": []}})
+	check(str(Market.get("_read_problem")).is_empty(), "a read that works again clears the note")
 
 
 ## The stand-in's answer to GET /api/market/world.

@@ -87,7 +87,8 @@
       ALTER USER "postgres" CREATEDB;
       GRANT CREATE ON SCHEMA public TO "postgres";
     '';
-    listen_addresses = "0.0.0.0";
+    # This computer only: other machines have no business with this database.
+    listen_addresses = "127.0.0.1";
     port = 5432;
   };
 

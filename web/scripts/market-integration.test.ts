@@ -1,15 +1,21 @@
 import { NextRequest } from "next/server";
 import { Client, Pool } from "pg";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 
 import {
+    boundedBody,
+    description,
     GAME_PROTOCOL,
+    ITEM_LIMIT,
     listingUrl,
     placement,
+    STALL_COUNT,
     stallSurfaces,
     text,
+    title,
     WORLD_ID,
 } from "@/lib/market/validation";
+import { multipartLimit } from "@/lib/multipart-limit";
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -24,6 +30,8 @@ import {
     utimes,
     writeFile,
 } from "node:fs/promises";
+import { Agent, createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -72,7 +80,11 @@ test("marketplace authorization, persistence and races", async (t) => {
     process.env.DATABASE_URL = url.href;
     // Separate driver access is confined to migration fixtures and lock probes.
     const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    // As Next.js sets it for the website, so that everything here runs under the
+    // website's time limit for database statements.
+    process.env.NEXT_RUNTIME = "nodejs";
     const { db, dbWithAuth } = await import("@/lib/db");
+    delete process.env.NEXT_RUNTIME;
     const { auth } = await import("@/lib/auth");
     const { clientOperation, serverOperation, snapshot } = await import(
         "@/lib/market/service"
@@ -1338,6 +1350,8 @@ test("marketplace authorization, persistence and races", async (t) => {
                 [extra.id, "stall-5-wall-right", 0, 0, 0.06, 0],
             ]);
             await release(a);
+            // On a fast computer this test would use up the minute's claims.
+            await db.marketRate.deleteMany({ where: { key: `${a.id}:stall` } });
 
             // An item that can no longer stand where it was stays in the
             // inventory: one was deleted, the other was saved on a wall and
@@ -2018,7 +2032,7 @@ test("marketplace authorization, persistence and races", async (t) => {
             const req = (id: string, method: string, cookie = b.cookie) =>
                 new NextRequest(`${origin}/api/scan/${id}`, {
                     method,
-                    headers: { cookie },
+                    headers: { cookie, origin },
                 });
             try {
                 for (const status of ["Pending", "Processing"] as const) {
@@ -2304,7 +2318,7 @@ test("marketplace authorization, persistence and races", async (t) => {
                     new NextRequest(`${origin}/api/scan`, {
                         method: "POST",
                         ...init,
-                        headers: { cookie: b.cookie, ...init.headers },
+                        headers: { cookie: b.cookie, origin, ...init.headers },
                     } as ConstructorParameters<typeof NextRequest>[1]),
                 );
             const photos = (name = "Upload test") => {
@@ -2415,7 +2429,10 @@ test("marketplace authorization, persistence and races", async (t) => {
                     post({
                         body: slow(),
                         duplex: "half",
-                        headers: { "content-type": type },
+                        headers: {
+                            "content-type": type,
+                            "content-length": String(bytes.length),
+                        },
                     } as RequestInit),
                 );
                 const refusedEarly = await Promise.race([
@@ -2437,6 +2454,65 @@ test("marketplace authorization, persistence and races", async (t) => {
                     5 - SCAN_MAX_ACTIVE_PER_USER,
                 );
                 assert.equal(await jobs(), before + SCAN_MAX_ACTIVE_PER_USER);
+                await db.scanJob.deleteMany({
+                    where: { ownerId: b.id, name: "Upload test" },
+                });
+
+                // The whole server takes in only so many bytes at once, and
+                // one member's uploads at most half of them.
+                await db.marketRate.deleteMany({
+                    where: { key: `${b.id}:scan-upload` },
+                });
+                const { uploadBytesAtOnce, uploadRoom, UPLOAD_BYTES_AT_ONCE } =
+                    await import("@/lib/scan-request");
+                const GB = 1024 ** 3;
+                const largest = (ceiling: number) =>
+                    Math.floor(
+                        uploadBytesAtOnce(ceiling, 16 * GB) /
+                            SCAN_MAX_UPLOAD_BYTES,
+                    );
+                assert.deepEqual(
+                    [0.5, 1, 2, 4].map((size) => largest(size * GB)),
+                    [1, 1, 2, 5],
+                );
+                // No ceiling: Node answers 0 or a number beyond any computer.
+                assert.deepEqual([0, 2 ** 64].map(largest), [2, 2]);
+                const fill = (who: string) => {
+                    const room = uploadRoom(who, SCAN_MAX_UPLOAD_BYTES);
+                    assert.ok(typeof room === "object", String(room));
+                    return room;
+                };
+                const small = (length = bytes.length) =>
+                    post({
+                        body: bytes,
+                        headers: {
+                            "content-type": type,
+                            "content-length": String(length),
+                        },
+                    });
+                const own = fill(b.id);
+                assert.equal((await small()).status, 429);
+                own.release();
+                // How many fit depends on the memory this test may use.
+                let left = UPLOAD_BYTES_AT_ONCE;
+                const others: { release(): void }[] = [];
+                while (left > 0) {
+                    const size = Math.min(left, SCAN_MAX_UPLOAD_BYTES);
+                    const room = uploadRoom(`other-${left}`, size);
+                    assert.ok(typeof room === "object", String(room));
+                    others.push(room);
+                    left -= size;
+                }
+                assert.equal(uploadRoom("another", 1), "all");
+                assert.equal((await small()).status, 503);
+                assert.equal(await jobs(), before);
+                others.shift()?.release();
+                // More than it said: cut off, and its room is given back.
+                assert.equal((await small(bytes.length - 1)).status, 413);
+                assert.equal(await jobs(), before);
+                assert.equal((await small()).status, 201);
+                fill(b.id).release();
+                for (const other of others) other.release();
                 await db.scanJob.deleteMany({
                     where: { ownerId: b.id, name: "Upload test" },
                 });
@@ -2493,7 +2569,7 @@ test("marketplace authorization, persistence and races", async (t) => {
             );
             const deleteRequest = new NextRequest(
                 `${origin}/api/scan/${scan.id}`,
-                { method: "DELETE", headers: { cookie: b.cookie } },
+                { method: "DELETE", headers: { cookie: b.cookie, origin } },
             );
             const body = {
                 storeId: duplicated[0].id,
@@ -2752,6 +2828,731 @@ test("marketplace authorization, persistence and races", async (t) => {
             }
         },
     );
+    await t.test(
+        "the model API only takes an item off the member's own wishlist",
+        async () => {
+            const model = await import("@/app/api/model/[...path]/route");
+            const ask = (
+                path: string,
+                query?: unknown,
+                init: { method?: string; origin?: string; who?: typeof a } = {},
+            ) => {
+                const method = init.method ?? "GET";
+                const url = new URL(`${origin}/api/model/${path}`);
+                const inBody = method === "POST";
+                if (query !== undefined && !inBody)
+                    url.searchParams.set("q", JSON.stringify(query));
+                return model.GET(
+                    new Request(url, {
+                        method,
+                        headers: {
+                            cookie: (init.who ?? a).cookie,
+                            origin: init.origin ?? origin,
+                            "content-type": "application/json",
+                        },
+                        body: inBody ? JSON.stringify(query) : undefined,
+                    }),
+                    { params: Promise.resolve({ path: path.split("/") }) },
+                );
+            };
+            const store = await db.store.create({
+                data: { ownerId: b.id, name: "Private store" },
+            });
+            const [item, other] = await Promise.all(
+                ["Wanted", "Also wanted"].map((name) =>
+                    db.item.create({
+                        data: { name, details: "Secret", storeId: store.id },
+                    }),
+                ),
+            );
+            const save = (who: typeof a, itemId: string) =>
+                db.wishlistItem.create({ data: { userId: who.id, itemId } });
+            await save(a, item.id);
+            await save(a, other.id);
+            await save(b, item.id);
+            const saved = async () =>
+                (
+                    await db.wishlistItem.findMany({
+                        where: { itemId: { in: [item.id, other.id] } },
+                        orderBy: [{ userId: "asc" }, { itemId: "asc" }],
+                        select: { userId: true, itemId: true },
+                    })
+                ).map((row) => `${row.userId} ${row.itemId}`);
+            const everything = await saved();
+            assert.equal(everything.length, 3);
+            try {
+                // Reads nest without end (each level multiplies the rows by
+                // the size of the store), so there are none, for any model.
+                const nested = {
+                    where: { id: item.id },
+                    select: {
+                        store: {
+                            select: {
+                                items: {
+                                    select: {
+                                        store: { select: { items: true } },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                };
+                for (const name of ["item", "wishlistItem", "user", "store"])
+                    for (const operation of [
+                        "findMany",
+                        "findUnique",
+                        "findFirst",
+                        "count",
+                        "aggregate",
+                        "groupBy",
+                        "exists",
+                    ]) {
+                        const refused = await ask(
+                            `${name}/${operation}`,
+                            nested,
+                        );
+                        assert.equal(refused.status, 403, operation);
+                        assert.doesNotMatch(await refused.text(), /Secret/);
+                    }
+                // Nor does it write, but for the one thing the site needs.
+                for (const [path, method] of [
+                    ["wishlistItem/create", "POST"],
+                    ["wishlistItem/delete", "DELETE"],
+                    ["wishlistItem/deleteMany", "POST"],
+                    ["item/deleteMany", "DELETE"],
+                    ["$transaction/sequential", "POST"],
+                    ["item/wishlistItem/deleteMany", "DELETE"],
+                ])
+                    assert.equal(
+                        (
+                            await ask(
+                                path,
+                                method === "POST"
+                                    ? { data: { itemId: item.id, id: "mine" } }
+                                    : { where: { itemId: item.id } },
+                                { method },
+                            )
+                        ).status,
+                        403,
+                        path,
+                    );
+                const remove = (query?: unknown, init = {}) =>
+                    ask("wishlistItem/deleteMany", query, {
+                        method: "DELETE",
+                        ...init,
+                    });
+                const one = { where: { itemId: item.id } };
+                // A filter may reach into other tables, at any depth.
+                for (const query of [
+                    undefined,
+                    null,
+                    [],
+                    {},
+                    { where: {} },
+                    { where: { itemId: { not: "" } } },
+                    { where: { itemId: item.id, item: { store: {} } } },
+                    { where: { OR: [{ itemId: item.id }] } },
+                    { ...one, limit: 1 },
+                    { ...one, include: { item: true } },
+                ])
+                    assert.equal(
+                        (await remove(query)).status,
+                        422,
+                        JSON.stringify(query),
+                    );
+                assert.equal(
+                    (await remove(one, { origin: "https://other.test" }))
+                        .status,
+                    403,
+                );
+                assert.equal(
+                    (await remove(one, { who: { ...a, cookie: "" } })).status,
+                    401,
+                );
+                assert.deepEqual(await saved(), everything);
+
+                // What the button on the profile page sends.
+                const removed = await remove(one);
+                assert.equal(removed.status, 200);
+                assert.deepEqual(await removed.json(), { data: { count: 1 } });
+                assert.equal(removed.headers.get("cache-control"), "no-store");
+                // Only that item, and only from this member's list.
+                assert.deepEqual(
+                    await saved(),
+                    everything.filter((row) => row !== `${a.id} ${item.id}`),
+                );
+                assert.deepEqual(await (await remove(one)).json(), {
+                    data: { count: 0 },
+                });
+            } finally {
+                await db.store.delete({ where: { id: store.id } });
+            }
+        },
+    );
+    await t.test(
+        "the website's database statements have a time limit",
+        async () => {
+            const [{ limit }] = await db.$queryRaw<
+                { limit: string }[]
+            >`SELECT current_setting('statement_timeout') AS limit`;
+            assert.equal(limit, "15s");
+            // A connection the database closes while nobody uses it (it was
+            // restarted, say) is replaced, not taken for a crash.
+            const lost = t.mock.method(console, "error", () => {});
+            const [{ pid }] = await db.$queryRaw<
+                { pid: number }[]
+            >`SELECT pg_backend_pid() AS pid`;
+            await pool.query("SELECT pg_terminate_backend($1)", [pid]);
+            for (let i = 0; i < 200 && !lost.mock.callCount(); i++)
+                await new Promise((r) => setTimeout(r, 10));
+            assert.equal(lost.mock.callCount(), 1);
+            lost.mock.restore();
+            assert.ok(await db.user.count());
+            // The maintenance scripts use the same client without one: a cleanup
+            // of a long backlog may take longer.
+            const script = spawnSync(
+                "node_modules/.bin/tsx",
+                [
+                    "-e",
+                    `import("@/lib/db").then(async ({ db }) => {
+                    console.log(await db.$queryRaw\`SHOW statement_timeout\`);
+                    await db.$disconnect();
+                });`,
+                ],
+                { encoding: "utf8", env: process.env },
+            );
+            assert.match(
+                script.stdout,
+                /statement_timeout: '0'/,
+                script.stderr,
+            );
+        },
+    );
+    await t.test("a store holds a limited number of items", async () => {
+        await db.marketRate.deleteMany({});
+        const store = await db.store.create({
+            data: { ownerId: a.id, name: "Full store" },
+        });
+        const body = {
+            storeId: store.id,
+            name: "One more",
+            details: "Item limit",
+            externalUrl: "https://example.com/item",
+            imageAssetId: image,
+        };
+        const save = (more = {}) =>
+            clientOperation(request(a.cookie), "item", {
+                ...body,
+                requestId: randomUUID(),
+                ...more,
+            }) as Promise<{ id: string }>;
+        const count = () => db.item.count({ where: { storeId: store.id } });
+        try {
+            await pool.query(
+                `INSERT INTO item(id,name,details,"storeId")
+                 SELECT gen_random_uuid(),'Filler','Filler',$1
+                 FROM generate_series(1,$2::int)`,
+                [store.id, ITEM_LIMIT - 1],
+            );
+            // One place left, and ten items for it at the same moment.
+            const results = await Promise.allSettled(
+                Array.from({ length: 10 }, () => save()),
+            );
+            const made = results.filter((r) => r.status === "fulfilled");
+            assert.equal(made.length, 1);
+            for (const result of results)
+                if (result.status === "rejected") {
+                    assert.equal(result.reason.status, 409);
+                    assert.equal(result.reason.code, "ITEM_LIMIT");
+                }
+            assert.equal(await count(), ITEM_LIMIT);
+            // A store from before the limit may hold more. Its items can
+            // still be changed and deleted, and make room once below it.
+            await db.item.create({
+                data: { name: "Extra", details: "Extra", storeId: store.id },
+            });
+            const { id } = made[0].value;
+            await save({ id, name: "Renamed" });
+            assert.equal(
+                (await db.item.findUniqueOrThrow({ where: { id } })).name,
+                "Renamed",
+            );
+            const drop = async () => {
+                const { id } = await db.item.findFirstOrThrow({
+                    where: { storeId: store.id },
+                });
+                await clientOperation(request(a.cookie, "DELETE"), "item", {
+                    id,
+                    storeId: store.id,
+                    requestId: randomUUID(),
+                });
+            };
+            await drop();
+            await rejects(() => save(), 409);
+            await drop();
+            await save();
+            assert.equal(await count(), ITEM_LIMIT);
+        } finally {
+            await db.store.delete({ where: { id: store.id } });
+        }
+    });
+    await t.test(
+        "reading a whole list or the world has a rate limit",
+        async () => {
+            await db.marketRate.deleteMany({});
+            const store = await db.store.findFirstOrThrow({
+                where: { ownerId: a.id },
+            });
+            const { revision } = await snapshot();
+            for (const [op, query, limit] of [
+                ["inventory", { storeId: store.id }, 120],
+                ["world", {}, 300],
+            ] as const) {
+                const ask = (body: Record<string, unknown> = query) =>
+                    clientOperation(request(a.cookie, "GET"), op, body);
+                await ask();
+                await db.marketRate.update({
+                    where: { key: `${a.id}:${op}` },
+                    data: { count: limit - 1 },
+                });
+                await ask();
+                await rejects(() => ask(), 429);
+            }
+            // The game's regular question, whether anything changed, is not
+            // counted, and neither is what the game server reads.
+            await clientOperation(request(a.cookie, "GET"), "world", {
+                revision,
+                viewer: a.id,
+            });
+            await serverOperation(serverRequest(), "world", {});
+            await db.marketRate.deleteMany({});
+        },
+    );
+    await t.test(
+        "one member's reads of the world take turns, and hold up nobody else",
+        async () => {
+            const read = (who: typeof a) =>
+                clientOperation(request(who.cookie, "GET"), "world", {});
+            // Makes every read of the world wait halfway.
+            const lock = await pool.connect();
+            try {
+                await lock.query("BEGIN");
+                await lock.query(
+                    "LOCK TABLE stall_claim IN ACCESS EXCLUSIVE MODE",
+                );
+                const reads = [read(a), read(a), read(a), read(b)];
+                const halfway = async () =>
+                    (
+                        await lock.query(
+                            `SELECT 1 FROM pg_stat_activity
+                             WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))`,
+                        )
+                    ).rowCount;
+                for (let i = 0; i < 200 && (await halfway()) !== 2; i++)
+                    await new Promise((r) => setTimeout(r, 10));
+                await new Promise((r) => setTimeout(r, 200));
+                assert.equal(await halfway(), 2);
+                await lock.query("COMMIT");
+                assert.equal((await Promise.all(reads)).length, 4);
+            } finally {
+                await lock.query("ROLLBACK");
+                lock.release();
+            }
+            // One that fails does not hold up the next.
+            const inventory = (storeId: string) =>
+                clientOperation(request(a.cookie, "GET"), "inventory", {
+                    storeId,
+                });
+            const own = await db.store.findFirstOrThrow({
+                where: { ownerId: a.id },
+            });
+            const [missing, found] = await Promise.allSettled([
+                inventory("missing"),
+                inventory(own.id),
+            ]);
+            assert.equal(missing.status, "rejected");
+            assert.equal(found.status, "fulfilled");
+        },
+    );
+    await t.test(
+        "names and descriptions cannot hide, reverse or freeze text",
+        async () => {
+            await db.marketRate.deleteMany({});
+            const store = await db.store.create({
+                data: { ownerId: a.id, name: "Texts" },
+            });
+            const refused = [
+                "\u202Eerots s'boB",
+                "\u200b\u200b",
+                "a\u0001b",
+                "a\0b",
+                `a${"\u0301".repeat(200)}`,
+            ];
+            const item = async (fields: Record<string, unknown>) => {
+                const { id } = (await clientOperation(
+                    request(a.cookie),
+                    "item",
+                    {
+                        storeId: store.id,
+                        name: "Lamp",
+                        details: "Works",
+                        externalUrl: "https://example.com/item",
+                        imageAssetId: image,
+                        requestId: randomUUID(),
+                        ...fields,
+                    },
+                )) as { id: string };
+                return db.item.findUniqueOrThrow({ where: { id } });
+            };
+            try {
+                for (const bad of refused) {
+                    await rejects(
+                        () =>
+                            clientOperation(request(b.cookie), "stores", {
+                                name: bad,
+                                requestId: randomUUID(),
+                            }),
+                        422,
+                    );
+                    await rejects(() => item({ name: bad }), 422);
+                    await rejects(() => item({ details: bad }), 422);
+                    // The procedures check for themselves, too.
+                    await rejects(
+                        async () =>
+                            db.$setAuth({ id: b.id }).$procs.marketCreateStore({
+                                args: {
+                                    name: bad,
+                                    receipt: {
+                                        key: randomUUID(),
+                                        fingerprint: "f",
+                                    },
+                                },
+                            }),
+                        422,
+                    );
+                }
+                // A name pasted with a tab or line breaks becomes one line. A
+                // description keeps its lines, and emoji made of several
+                // characters are left whole.
+                const kept = await item({
+                    name: " Brass\tlamp\r\n1970s ",
+                    details: "Works.\n\n\tSmall dent 👩‍👩‍👧\u2028Pick up only",
+                });
+                assert.equal(kept.name, "Brass lamp 1970s");
+                assert.equal(
+                    kept.details,
+                    "Works.\n\n\tSmall dent 👩‍👩‍👧\nPick up only",
+                );
+            } finally {
+                await db.store.delete({ where: { id: store.id } });
+            }
+        },
+    );
+    await t.test(
+        "the game server's world stays small when every stall is full of long texts",
+        async () => {
+            const PER_STALL = 102;
+            const owners = `full-${randomUUID()}-`;
+            await pool.query(
+                `INSERT INTO "user"(id,name,email,"updatedAt")
+                 SELECT $1||n,'Full',$1||n||'@example.test',now()
+                 FROM generate_series(1,$2::int) n`,
+                [owners, STALL_COUNT],
+            );
+            try {
+                await pool.query(
+                    `INSERT INTO store(id,"ownerId",name)
+                     SELECT $1||n,$1||n,repeat('🏪',120)
+                     FROM generate_series(1,$2::int) n`,
+                    [owners, STALL_COUNT],
+                );
+                await pool.query(
+                    `INSERT INTO stall_claim("stallId","userId","storeId")
+                     SELECT 'stall-'||n,$1||n,$1||n
+                     FROM generate_series(1,$2::int) n`,
+                    [owners, STALL_COUNT],
+                );
+                await pool.query(
+                    `INSERT INTO item(id,name,details,"externalUrl","storeId")
+                     SELECT $1||n||'-'||i,repeat('🧸',120),repeat('🧸',5000),
+                            'https://example.com/'||repeat('a',2028),$1||n
+                     FROM generate_series(1,$2::int) n, generate_series(1,$3::int) i`,
+                    [owners, STALL_COUNT, PER_STALL],
+                );
+                await pool.query(
+                    `INSERT INTO item_placement(id,"itemId","worldId","surfaceId",x,y,z,yaw)
+                     SELECT gen_random_uuid(),$1||n||'-'||i,$4,
+                            'stall-'||n||'-wall-back',0,0,0.06,0
+                     FROM generate_series(1,$2::int) n, generate_series(1,$3::int) i`,
+                    [owners, STALL_COUNT, PER_STALL, WORLD_ID],
+                );
+                const world = await snapshot();
+                assert.equal(world.placements.length, STALL_COUNT * PER_STALL);
+                assert.equal(world.stalls.length, STALL_COUNT);
+                assert.ok(world.placements[0].name);
+                assert.ok(world.placements[0].storeName);
+                for (const entry of world.placements) {
+                    assert.ok(!("details" in entry));
+                    assert.ok(!("externalUrl" in entry));
+                }
+                // The most the game's HTTP client takes (api.gd).
+                const size = Buffer.byteLength(JSON.stringify(world));
+                assert.ok(size < 2 * 1024 * 1024, `${size} bytes`);
+                // Players are still sent both.
+                const seen = (await clientOperation(
+                    request(a.cookie, "GET"),
+                    "world",
+                    {},
+                )) as {
+                    placements: { details: string; externalUrl: string }[];
+                };
+                assert.equal([...seen.placements[0].details].length, 5000);
+                assert.equal(seen.placements[0].externalUrl.length, 2048);
+            } finally {
+                await pool.query(`DELETE FROM "user" WHERE id LIKE $1`, [
+                    `${owners}%`,
+                ]);
+            }
+        },
+    );
+    await t.test(
+        "uploads are few at a time, and the daily limit holds in a rush",
+        async () => {
+            const {
+                cleanupMedia,
+                DAILY_UPLOAD_LIMIT,
+                upload,
+                UPLOADS_AT_ONCE,
+            } = await import("@/lib/market/media");
+            const previousRoot = process.env.MEDIA_ROOT;
+            const mediaRoot = await mkdtemp(join(tmpdir(), "thrift-rush-"));
+            process.env.MEDIA_ROOT = mediaRoot;
+            const picture = async (width: number, height: number) =>
+                new File(
+                    [
+                        new Uint8Array(
+                            await sharp({
+                                create: {
+                                    width,
+                                    height,
+                                    channels: 3,
+                                    background: "teal",
+                                },
+                            })
+                                .png()
+                                .toBuffer(),
+                        ),
+                    ],
+                    "p.png",
+                );
+            const formWith = (file: File) => {
+                const form = new FormData();
+                form.set("image", file);
+                return form;
+            };
+            const small = formWith(await picture(1500, 1200));
+            const send = (owner: string, body: FormData = small) =>
+                upload(
+                    new Request(`${origin}/api/market/upload`, {
+                        method: "POST",
+                        body,
+                    }),
+                    owner,
+                );
+            const members = await Promise.all(
+                Array.from({ length: 5 }, (_, i) =>
+                    db.user.create({
+                        data: {
+                            name: "Rush",
+                            email: `rush-${i}-${randomUUID()}@example.test`,
+                        },
+                    }),
+                ),
+            );
+            const ids = members.map(({ id }) => id);
+            const codes = (results: PromiseSettledResult<unknown>[]) =>
+                results
+                    .map((r) =>
+                        r.status === "fulfilled" ? "ok" : r.reason.code,
+                    )
+                    .sort();
+            const toBuffer = sharp.prototype.toBuffer;
+            try {
+                // Bodies that have not arrived yet: one member's third upload
+                // is refused before a byte of it is read.
+                let arrive = () => {};
+                const arrived = new Promise<void>((go) => {
+                    arrive = go;
+                });
+                const encoded = new Response(small);
+                const type = encoded.headers.get("content-type") as string;
+                const bytes = new Uint8Array(await encoded.arrayBuffer());
+                let started = 0;
+                const slowly = (owner: string) =>
+                    upload(
+                        new Request(`${origin}/api/market/upload`, {
+                            method: "POST",
+                            headers: { "content-type": type },
+                            body: new ReadableStream<Uint8Array>(
+                                {
+                                    async pull(controller) {
+                                        started++;
+                                        await arrived;
+                                        controller.enqueue(bytes);
+                                        controller.close();
+                                    },
+                                },
+                                { highWaterMark: 0 },
+                            ),
+                            duplex: "half",
+                        } as RequestInit),
+                        owner,
+                    );
+                // And no more than two pictures are worked on at once,
+                // whoever sent them.
+                let working = 0;
+                let most = 0;
+                sharp.prototype.toBuffer = async function (
+                    this: Sharp,
+                    ...args: unknown[]
+                ) {
+                    most = Math.max(most, ++working);
+                    try {
+                        return await Reflect.apply(toBuffer, this, args);
+                    } finally {
+                        working--;
+                    }
+                } as typeof toBuffer;
+                const rush = Promise.allSettled(
+                    ids.flatMap((id) => [slowly(id), slowly(id), slowly(id)]),
+                );
+                while (started < ids.length * UPLOADS_AT_ONCE)
+                    await new Promise((r) => setTimeout(r, 10));
+                arrive();
+                assert.deepEqual(
+                    codes(await rush),
+                    [
+                        ...ids.map(() => "UPLOADS_BUSY"),
+                        ...ids.flatMap(() => ["ok", "ok"]),
+                    ].sort(),
+                );
+                assert.equal(started, ids.length * UPLOADS_AT_ONCE);
+                assert.equal(most, 2);
+                sharp.prototype.toBuffer = toBuffer;
+                // Places are given back, after a refused upload as well.
+                const broken = formWith(new File(["not a picture"], "p.png"));
+                for (let i = 0; i < 3; i++)
+                    await rejects(() => send(ids[0], broken), 422);
+                await send(ids[0]);
+
+                // One picture left for today, and two on their way.
+                await pool.query(
+                    `INSERT INTO image_asset
+                     SELECT gen_random_uuid(),$1,gen_random_uuid(),'image/webp',1,1,1,
+                            timezone('utc',now())
+                     FROM generate_series(1,$2::int)`,
+                    [
+                        ids[1],
+                        DAILY_UPLOAD_LIMIT -
+                            1 -
+                            (await db.imageAsset.count({
+                                where: { ownerId: ids[1] },
+                            })),
+                    ],
+                );
+                const files = (await readdir(mediaRoot)).length;
+                assert.deepEqual(
+                    codes(
+                        await Promise.allSettled([send(ids[1]), send(ids[1])]),
+                    ),
+                    ["UPLOAD_LIMIT", "ok"],
+                );
+                assert.equal(
+                    await db.imageAsset.count({ where: { ownerId: ids[1] } }),
+                    DAILY_UPLOAD_LIMIT,
+                );
+                // The refused one leaves no files behind.
+                assert.equal((await readdir(mediaRoot)).length, files + 3);
+
+                // The game cannot shrink a picture that is 1 pixel wide.
+                for (const [width, height] of [
+                    [4096, 1],
+                    [1, 4096],
+                    [250, 1],
+                    [4096, 90],
+                ]) {
+                    const { id } = await send(
+                        ids[2],
+                        formWith(await picture(width, height)),
+                    );
+                    for (const copy of [".frame", ".thumb"]) {
+                        const file = join(mediaRoot, `${id}${copy}.webp`);
+                        if (copy === ".frame" && Math.max(width, height) < 1024)
+                            continue;
+                        const made = await sharp(
+                            await readFile(file),
+                        ).metadata();
+                        assert.ok(
+                            Math.min(made.width, made.height) >= 2,
+                            `${width}x${height}${copy}`,
+                        );
+                        assert.equal(
+                            Math.max(made.width, made.height),
+                            copy === ".frame"
+                                ? 1024
+                                : Math.min(256, Math.max(width, height)),
+                        );
+                    }
+                    await db.imageAsset.delete({ where: { id } });
+                }
+
+                // A form with too much in it is refused unparsed.
+                const crowded = new FormData();
+                for (let i = 0; i < 1000; i++)
+                    crowded.append("image", new File([], "p.png"));
+                const parse = t.mock.method(Response.prototype, "formData");
+                await rejects(() => send(ids[3], crowded), 422);
+                await rejects(
+                    () =>
+                        upload(
+                            new Request(`${origin}/api/market/upload`, {
+                                method: "POST",
+                                body: new URLSearchParams("a&".repeat(1000)),
+                            }),
+                            ids[3],
+                        ),
+                    422,
+                );
+                assert.equal(parse.mock.callCount(), 0);
+                parse.mock.restore();
+
+                // A long backlog: more pictures than one statement can name.
+                await pool.query(
+                    `INSERT INTO image_asset
+                     SELECT gen_random_uuid(),$1,gen_random_uuid(),'image/webp',1,1,1,
+                            timezone('utc',now())-interval '2 days'
+                     FROM generate_series(1,70000)`,
+                    [ids[4]],
+                );
+                await cleanupMedia();
+                assert.equal(
+                    await db.imageAsset.count({
+                        where: {
+                            ownerId: ids[4],
+                            createdAt: { lt: new Date(Date.now() - 86400000) },
+                        },
+                    }),
+                    0,
+                );
+            } finally {
+                sharp.prototype.toBuffer = toBuffer;
+                await db.user.deleteMany({ where: { id: { in: ids } } });
+                if (previousRoot === undefined) delete process.env.MEDIA_ROOT;
+                else process.env.MEDIA_ROOT = previousRoot;
+                await rm(mediaRoot, { recursive: true, force: true });
+            }
+        },
+    );
     await t.test("query-builder rate increments remain atomic", async () => {
         const { rate } = await import("@/lib/market/service");
         const key = `test:${randomUUID()}`;
@@ -2927,6 +3728,10 @@ test("marketplace authorization, persistence and races", async (t) => {
                     });
                 assert.equal(await status(images, imageId), 404);
                 assert.equal(await status(models, scan.id), 404);
+                // Nor can anything have an ID the database would refuse.
+                for (const id of ["\0", `${scan.id}\0`, "a/b", "x".repeat(99)])
+                    for (const route of [images, models])
+                        assert.equal(await status(route, id), 404);
                 assert.equal(logged.mock.callCount(), 0);
                 // A folder opens, but cannot be read as a file.
                 await mkdir(join(folder, `${imageId}.webp`));
@@ -3043,6 +3848,191 @@ test("text limits count characters as the game and database do", () => {
             (e: unknown) => (e as { status: number }).status === 422,
         );
     assert.throws(() => text("a\0b", "Store name"));
+});
+
+test("names are one visible line, and descriptions keep their lines", () => {
+    assert.equal(
+        title("Brass\t lamp\r\n\u2028 1970s", "Title"),
+        "Brass  lamp  1970s",
+    );
+    assert.equal(description("a\nb\r\nc\td\u2029e\vf"), "a\nb\r\nc\td\ne\nf");
+    // Emoji of several characters, and scripts written with marks or joiners.
+    for (const good of ["👩‍👩‍👧", "❤️", "می‌خواهم", "क्ष्म", "שָׁלוֹם", "ẵ"]) {
+        assert.equal(title(good, "Title"), good);
+        assert.equal(description(good), good);
+    }
+    for (const bad of [
+        "\t\n",
+        "\u200b",
+        "\u3164",
+        "a\u0007",
+        "a\u202eb",
+        "a\u2066b",
+        `Z${"\u0301".repeat(9)}`,
+        "a\0b",
+        "x".repeat(5001),
+        7,
+        null,
+    ])
+        for (const check of [() => title(bad, "Title"), () => description(bad)])
+            assert.throws(
+                check,
+                (e: unknown) =>
+                    (e as { code: string }).code === "INVALID_INPUT",
+                JSON.stringify(bad)?.slice(0, 40),
+            );
+});
+
+test("a listing link is limited in the form it is stored in", () => {
+    // "é" is stored as "%C3%A9".
+    const base = `https://example.com/${"é".repeat(300)}`;
+    const longest = base + "a".repeat(2048 - new URL(base).href.length);
+    const stored = listingUrl(longest);
+    assert.equal(stored.length, 2048);
+    // What is stored can be saved again when the item is edited.
+    assert.equal(listingUrl(stored), stored);
+    assert.ok(`${longest}a`.length < 2048);
+    assert.throws(
+        () => listingUrl(`${longest}a`),
+        (e: unknown) => (e as { code: string }).code === "INVALID_URL",
+    );
+});
+
+test("the parts of a form are counted as it arrives", async () => {
+    const encode = async (form: FormData) => {
+        const response = new Response(form);
+        return {
+            type: response.headers.get("content-type") as string,
+            bytes: new Uint8Array(await response.arrayBuffer()),
+        };
+    };
+    const form = (parts: number, data = "\r\n\r\n--x\r\n--") => {
+        const form = new FormData();
+        for (let i = 0; i < parts; i++)
+            form.append("image", new File([data], `${"é".repeat(120)}.jpg`));
+        return form;
+    };
+    const fits = (
+        { type, bytes }: { type: string; bytes: Uint8Array },
+        limit: number,
+        step = bytes.length,
+    ) => {
+        const check = multipartLimit(type, limit);
+        assert.ok(check, type);
+        let answer = true;
+        for (let at = 0; at < bytes.length; at += step)
+            answer = check(bytes.subarray(at, at + step));
+        return answer;
+    };
+    // However the body is cut up on its way.
+    const three = await encode(form(3));
+    for (const step of [1, 2, 7, 31, 64, 1000, three.bytes.length]) {
+        assert.equal(fits(three, 3, step), true, `${step}`);
+        assert.equal(fits(three, 2, step), false, `${step}`);
+    }
+    // Header lines cost the parser as much as parts do.
+    const type = "multipart/form-data; boundary=b";
+    const headers = (lines: number) => ({
+        type,
+        bytes: Buffer.from(
+            `--b\r\nContent-Disposition: form-data; name="image"\r\n${"a:\r\n".repeat(lines)}\r\nx\r\n--b--\r\n`,
+        ),
+    });
+    for (const step of [1, 500, 1e6]) {
+        assert.equal(fits(headers(100), 1, step), true);
+        assert.equal(fits(headers(5000), 1, step), false);
+    }
+    // Only a header that leaves no doubt about the boundary will do.
+    for (const plain of [
+        "multipart/form-data; boundary=----WebKitFormBoundaryAbC123",
+        'multipart/form-data; boundary="b"',
+        "Multipart/Form-Data;boundary=b",
+    ])
+        assert.ok(multipartLimit(plain, 1), plain);
+    for (const other of [
+        null,
+        "",
+        "multipart/form-data",
+        "multipart/form-data; boundary=",
+        "multipart/form-data; boundary=a; boundary=b",
+        "multipart/form-data; boundary=a,b",
+        "multipart/form-data; charset=utf-8; boundary=b",
+        'multipart/form-data; boundary="b',
+        "application/x-www-form-urlencoded",
+        "text/plain",
+    ])
+        assert.equal(multipartLimit(other, 1), undefined, `${other}`);
+});
+
+test("a refused body leaves the connection fit for the next request", async () => {
+    const limit = 1024 * 1024;
+    const server = createServer(async (req, res) => {
+        const status = await boundedBody(
+            new Request("http://localhost/", {
+                method: "POST",
+                headers: req.headers as Record<string, string>,
+                // Read only when asked, as Next.js hands it on.
+                body: req,
+                duplex: "half",
+            } as unknown as RequestInit),
+            limit,
+        ).then(
+            () => 200,
+            (e: { status: number }) => e.status,
+        );
+        res.writeHead(status).end();
+    });
+    await new Promise<void>((ready) =>
+        server.listen(0, "127.0.0.1", () => ready()),
+    );
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const { port } = server.address() as AddressInfo;
+    const post = (size: number, chunked: boolean) =>
+        new Promise<{ status?: number; reused: boolean; ms: number }>(
+            (done, failed) => {
+                const from = Date.now();
+                const req = httpRequest(
+                    {
+                        agent,
+                        port,
+                        host: "127.0.0.1",
+                        method: "POST",
+                        timeout: 5000,
+                        headers: chunked
+                            ? { "transfer-encoding": "chunked" }
+                            : { "content-length": size },
+                    },
+                    (res) => {
+                        res.resume();
+                        res.on("end", () =>
+                            done({
+                                status: res.statusCode,
+                                reused: req.reusedSocket,
+                                ms: Date.now() - from,
+                            }),
+                        );
+                    },
+                );
+                req.on("timeout", () => req.destroy(new Error("Stuck")));
+                req.on("error", failed);
+                for (let left = size; left > 0; left -= 65536)
+                    req.write(Buffer.alloc(Math.min(left, 65536), 97));
+                req.end();
+            },
+        );
+    try {
+        assert.equal((await post(10, false)).status, 200);
+        for (const chunked of [true, false]) {
+            assert.equal((await post(limit * 3, chunked)).status, 422);
+            const next = await post(10, false);
+            assert.equal(next.status, 200);
+            assert.ok(next.reused, "The connection was closed");
+            assert.ok(next.ms < 1000, `${next.ms} ms`);
+        }
+    } finally {
+        agent.destroy();
+        server.close();
+    }
 });
 
 test("reject unsafe links and forged geometry", () => {

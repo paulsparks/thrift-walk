@@ -22,6 +22,8 @@ const nextConfig: NextConfig = {
     output: "standalone",
     // Allow an isolated build directory for development smoke tests.
     distDir: process.env.NEXT_DIST_DIR || ".next",
+    // No "X-Powered-By: Next.js" on every page: visitors have no use for it.
+    poweredByHeader: false,
     experimental: {
         // Next reads the whole body of every non-GET request that proxy.ts
         // sees into memory, up to this size, before the route runs (anything

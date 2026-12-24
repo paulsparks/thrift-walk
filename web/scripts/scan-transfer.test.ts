@@ -1,3 +1,4 @@
+import { SCAN_MAX_NAME_LENGTH, scanName } from "../src/lib/scan-config";
 import { validTransferToken } from "../src/lib/scan-transfer";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -46,4 +47,27 @@ test("expired and excessively long-lived signatures fail", () => {
             false,
         );
     }
+});
+test("a scan's name is one readable line, whatever was typed", () => {
+    for (const [typed, name] of [
+        ["  Teapot ", "Teapot"],
+        ["Blue\r\n\tvase\u2028two", "Blue vase two"],
+        // Persian and joined emoji keep the invisible letters they need.
+        ["\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", undefined],
+        ["Vase \u{1f469}\u200d\u{1f33e}", undefined],
+        // Text that runs backwards, and a letter under a pile of accents.
+        ["Vase \u202egnp.exe", "Vase gnp.exe"],
+        ["Two\0 words", "Two words"],
+        [`Z${"\u0301".repeat(300)}!`, `Z${"\u0301".repeat(8)}!`],
+        // Cut to length without splitting an emoji.
+        [`${"a".repeat(79)}\u{1f600}b`, `${"a".repeat(79)}\u{1f600}`],
+        ["b".repeat(5_000_000), "b".repeat(SCAN_MAX_NAME_LENGTH)],
+        ...["", " ", "\n", "\u200b\u3164", "\u202e", "\u0301"].map((blank) => [
+            blank,
+            "Untitled item",
+        ]),
+        [undefined, "Untitled item"],
+        [new File([], "name"), "Untitled item"],
+    ] as [unknown, string | undefined][])
+        assert.equal(scanName(typed), name ?? typed);
 });

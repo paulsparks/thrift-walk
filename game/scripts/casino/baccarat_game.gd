@@ -285,12 +285,13 @@ func _ask(spot: int, request: Callable) -> void:
 		_reply.rpc_id(id, answer)
 	if not CasinoPeers.hears(id, refused):
 		return
-	var reply := {"ok": false, "spot": spot, "message": Casino.TOO_FAST}
+	var reply := Casino.refusal(Casino.TOO_FAST)
 	if Casino.allowed(id):
 		if Casino.near(id, _seat(), REACH):
-			reply.merge(await request.call(id) as Dictionary, true)
+			reply = await request.call(id)
 		else:
-			reply.message = "Walk up to the baccarat table to bet."
+			reply = Casino.refusal("Walk up to the baccarat table to bet.")
+	reply["spot"] = spot
 	if CasinoPeers.present(id):
 		_reply.rpc_id(id, reply)
 
@@ -502,7 +503,7 @@ func _enter(next: Phase, length_ms: int) -> void:
 ## Clears the table for the next round, which waits for its first bet.
 func _new_round() -> void:
 	round_number += 1
-	_round = "baccarat-" + Api.request_id()
+	_round = Casino.round_name("baccarat")
 	phase = Phase.OPEN
 	player = PackedInt32Array()
 	banker = PackedInt32Array()

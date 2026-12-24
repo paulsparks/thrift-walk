@@ -2,6 +2,7 @@ import { type NextRequest, NextResponse } from "next/server";
 
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
+import { validId } from "@/lib/market/validation";
 import { scanAssetResponse } from "@/lib/scan-storage";
 
 export const runtime = "nodejs";
@@ -17,6 +18,9 @@ export async function GET(
     }
 
     const { id } = await params;
+    if (!validId(id)) {
+        return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
     const job = await db.scanJob.findFirst({
         where: { id, ownerId: session.user.id, status: "Completed" },
         select: { name: true, glbPath: true },
